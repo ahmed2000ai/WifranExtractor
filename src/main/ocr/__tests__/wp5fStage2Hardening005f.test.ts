@@ -20,6 +20,7 @@ import {
 import {
   V3_EXTRACTION_PROFILE_DEFINITION,
   V3_PROMPT_VERSION,
+  V3_PROMPT_VERSION_BASELINE,
   buildV3PageExtractionSystemPrompt,
   resolveSafeExtractionProfile
 } from '../geminiV3PromptBuilder';
@@ -455,10 +456,16 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005F (WP4 Stage 2 Hardening)', () => {
         'retailer_checkout_multibuy_qty'
       );
 
-      expect(V3_PROMPT_VERSION).toBe('extraction_v3_stage2_r1');
-      const prompt = buildV3PageExtractionSystemPrompt();
-      expect(prompt).toContain('EGG TRAY RULE');
-      expect(prompt).toContain('NEVER fabricate or infer unprinted variant names');
+      // Active default is promoted R2, while baseline remains available and intact for rollback
+      expect(V3_PROMPT_VERSION).toBe('extraction_v3_b1_opt_r2');
+      expect(V3_PROMPT_VERSION_BASELINE).toBe('extraction_v3_stage2_r1');
+      const activePrompt = buildV3PageExtractionSystemPrompt();
+      expect(activePrompt).toContain('Special egg-tray rule');
+      expect(activePrompt).toContain('Never invent unprinted variant names');
+
+      const baselinePrompt = buildV3PageExtractionSystemPrompt(V3_PROMPT_VERSION_BASELINE);
+      expect(baselinePrompt).toContain('EGG TRAY RULE');
+      expect(baselinePrompt).toContain('NEVER fabricate or infer unprinted variant names');
     });
 
     it('rejects Persil omitted nulls strictly when tolerateOmittedNullableFields=false and decodes cleanly when true without fabricating fields', () => {

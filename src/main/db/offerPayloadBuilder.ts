@@ -9,6 +9,7 @@ import {
   calculateDataQualityScore
 } from '../../shared/utils/offerCalculations'
 import { validateCanPublishOffer } from '../../shared/utils/publishValidation'
+import { detectItemDomainFromTitle } from '../../shared/utils/priceAndUnitNormalizer'
 
 export function buildPreparedOfferPayload(input: {
   normalizedData: any
@@ -84,8 +85,19 @@ export function buildPreparedOfferPayload(input: {
   const packSizeValue = offer.pack_size_value ? Number(offer.pack_size_value) : null
   const packSizeUnit = offer.pack_size_unit || null
   const packQuantity = offer.pack_quantity ? Number(offer.pack_quantity) : null
-  
-  const unitPrice = calculateUnitPrice({ offerPrice, packSizeValue, packQuantity })
+  const resolvedOfferDomain = detectItemDomainFromTitle(
+    titleEn,
+    titleAr,
+    offer.item_domain || normalizedData.canonical?.product?.item_domain || null,
+    {
+      commodityTag: offer.commodity_tag || normalizedData.canonical?.product?.commodity_tag || null,
+      categoryHint: offer.category_hint || normalizedData.canonical?.product?.category_hint || null
+    }
+  )
+  const unitPrice =
+    resolvedOfferDomain === 'grocery'
+      ? calculateUnitPrice({ offerPrice, packSizeValue, packQuantity })
+      : null
   const unitPriceUnit = unitPrice !== null ? packSizeUnit : null
 
   // Evaluate images (crop or already uploaded)

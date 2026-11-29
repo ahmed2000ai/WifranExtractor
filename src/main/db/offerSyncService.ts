@@ -140,7 +140,7 @@ export async function syncPreparedOffers(
           id: gateCheckConfirmedRecord.retailer.resolvedRetailerId || effectiveSupermarketId,
           slug: gateCheckConfirmedRecord.retailer.resolvedSlug || effectiveSupermarketSlug,
           name_en: gateCheckConfirmedRecord.retailer.resolvedNameEn || gateCheckConfirmedRecord.retailer.detectedName || null,
-          name_ar: gateCheckConfirmedRecord.retailer.resolvedNameAr || gateCheckConfirmedRecord.retailer.detectedName || null
+          name_ar: gateCheckConfirmedRecord.retailer.resolvedNameAr || null
         },
         { supabaseClient: (input.options as any)?.supabaseClient }
       )

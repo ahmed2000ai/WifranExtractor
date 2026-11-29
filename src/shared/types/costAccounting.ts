@@ -36,9 +36,13 @@ export interface GeminiUsageLedgerEntry {
   requestPurpose: string;
   modelId: string;
   modelVersion?: string | null;
+  promptVersion?: string | null;
+  schemaVersion?: string | null;
   apiProvider: 'vertex_ai' | 'gemini_developer' | 'mock' | 'cache';
   requestedTier: 'flex' | 'standard' | 'batch';
   actualTier?: string | null;
+  pricingAssumedTier?: 'flex' | 'standard' | null;
+  tierVerificationStatus?: 'confirmed' | 'confirmed_mismatch' | 'unconfirmed_assumed' | 'cache';
   startedAt: string;
   completedAt: string;
   durationMs: number;
@@ -63,11 +67,16 @@ export interface GeminiUsageLedgerEntry {
    * Not an independently confirmed Google billing invoice figure.
    */
   measuredCostUsd: number | null;
+  reservedEstimatedCostUsd?: number | null;
   cacheHit: boolean;
   retryOfRequestId?: string | null;
   recoveryParentRequestId?: string | null;
   errorMessage?: string | null;
   rawUsageMetadata?: Record<string, unknown> | null;
+  fallbackActivated?: boolean;
+  attemptNumber?: number;
+  logicalOperationId?: string | null;
+  errorClassification?: string | null;
 }
 
 export interface GeminiCostCategoryBreakdown {
@@ -76,6 +85,8 @@ export interface GeminiCostCategoryBreakdown {
   catalog_matching: number;
   metadata_discovery: number;
   other_gemini: number;
+  b2_routine_crop?: number;
+  hydrogen_high_recovery?: number;
 }
 
 export interface PerLeafletCostSummary {
@@ -106,6 +117,24 @@ export interface PerPageCostSummary {
   b2CostUsd: number;
   recoveryCostUsd: number;
   otherCostUsd: number;
+  metadataCostUsd?: number;
+  metadataCallsCount?: number;
+  b2CallsCount?: number;
+  recoveryCallsCount?: number;
+  fallbackAttempts?: number;
+  status?:
+    | 'completed'
+    | 'capacity_unavailable'
+    | 'deadline_exceeded'
+    | 'failed'
+    | 'in_progress'
+    | 'queued'
+    | 'pending'
+    | 'not_attempted';
+  retryAttempts?: number;
+  elapsedTimeMs?: number;
+  provider?: 'vertex_ai' | 'gemini_developer' | 'cache' | 'mock';
+  fallbackActivated?: boolean;
 }
 
 export interface PerOfferCostAllocation {
@@ -117,6 +146,11 @@ export interface PerOfferCostAllocation {
   directOfferCostUsd: number;
   totalAllocatedCostUsd: number;
 }
+
+export const DEFAULT_AUXILIARY_AI_CAP_USD = 0.10;
+export const DEFAULT_MATCHING_AI_CAP_USD = 0.50;
+
+export type GeminiBudgetCategory = 'primary_b1' | 'auxiliary' | 'matching';
 
 export interface BatchExtractionCostSummary {
   schemaVersion: 'wifran.gemini_cost_summary/1.0';
@@ -151,10 +185,43 @@ export interface BatchExtractionCostSummary {
   priorSessionsCostUsd: number;
   latestSessionCostUsd: number;
   maxAuthorizedSpendingUsd: number | null;
+  overallBudgetRemainingUsd?: number | null;
+  overallBudgetReservedOrUncertainUsd?: number;
+  overallPreventedRequestsCount?: number;
+  overallBudgetExhausted?: boolean;
+  auxiliaryAiBudgetUsd?: number;
+  auxiliaryAiSpentUsd?: number;
+  auxiliaryAiReservedOrUncertainUsd?: number;
+  auxiliaryAiRemainingUsd?: number;
+  auxiliaryAiPreventedRequestsCount?: number;
+  auxiliaryAiBudgetExhausted?: boolean;
+  auxiliaryAiLedgerIntegrityValid?: boolean;
+  auxiliaryAiLedgerIntegrityError?: string | null;
+  matchingAiBudgetUsd?: number;
+  matchingAiSpentUsd?: number;
+  matchingAiReservedOrUncertainUsd?: number;
+  matchingAiRemainingUsd?: number;
+  matchingAiPreventedRequestsCount?: number;
+  matchingAiBudgetExhausted?: boolean;
+  lastCapStopReason?: string | null;
   unallocatedSharedOrFailedCostUsd: number;
   perLeaflet: PerLeafletCostSummary[];
   perPage: PerPageCostSummary[];
   perOfferAllocations?: PerOfferCostAllocation[];
+  b1Model?: string;
+  actualModel?: string | null;
+  thinkingLevel?: string;
+  requestedTier?: string;
+  actualTier?: string | null;
+  hasUnconfirmedTier?: boolean;
+  pricingAssumptionNote?: string | null;
+  actualProvider?: 'vertex_ai' | 'gemini_developer' | 'fallback_used' | 'cache' | 'mock' | null;
+  fallbackActivated?: boolean;
+  b1PromptVersion?: string | null;
+  b1SchemaVersion?: string | null;
+  b2PromptVersion?: string | null;
+  renderDpi?: number;
+  transmittedImageDimensions?: { width: number; height: number } | null;
   measurementNote: string;
   updatedAt: string;
 }

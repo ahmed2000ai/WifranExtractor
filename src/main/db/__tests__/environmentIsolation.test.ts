@@ -130,10 +130,11 @@ describe('WIFRAN-ENV-ISOLATION-001: Strict Environment Separation', () => {
     const requiredTables = [
       'products',
       'offers',
+      'offer_sources',
       'product_aliases',
-      'product_alias_proposals',
-      'product_alias_audit_log',
       'brands',
+      'brand_aliases',
+      'migration_applied_repairs',
       'categories',
       'cities',
       'regions',
@@ -142,11 +143,51 @@ describe('WIFRAN-ENV-ISOLATION-001: Strict Environment Separation', () => {
       'units',
       'legacy_id_crosswalk',
       'product_images',
-      'offer_display_images'
+      'offer_display_images',
+      'publication_operations',
+      'publication_journal_mutations',
+      'publication_duplicate_skips',
+      'publication_storage_operations'
     ]
 
     for (const req of requiredTables) {
       expect(tables.has(req)).toBe(true)
+    }
+
+    // Legacy 009 alias staging/audit tables were retired by 016/017 in favor of offline proposals + migration_applied_repairs
+    expect(tables.has('product_alias_proposals')).toBe(false)
+    expect(tables.has('product_alias_audit_log')).toBe(false)
+
+    const readinessRes = await client.query(`SELECT public.check_wifran_schema_readiness() AS readiness;`)
+    const readiness = readinessRes.rows[0]?.readiness
+    expect(['option_a_plus_017_018', 'option_a_plus_retired_019', 'option_a_plus_final_020']).toContain(readiness?.schema_era)
+    expect(readiness?.legacy_alias_proposals_retired).toBe(true)
+    expect(readiness?.has_parent_offer_sources).toBe(true)
+    expect(readiness?.has_authoritative_pricing_fn_and_trigger).toBe(true)
+
+    if (readiness?.schema_era === 'option_a_plus_final_020') {
+      expect(readiness?.legacy_product_default_columns_retired).toBe(true)
+      const colCountsRes = await client.query<{ table_name: string; col_count: number }>(`
+        SELECT table_name, COUNT(*)::int AS col_count
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name IN ('offers', 'products', 'offer_sources')
+        GROUP BY table_name
+      `)
+      const counts = Object.fromEntries(colCountsRes.rows.map((r) => [r.table_name, r.col_count]))
+      expect(counts.offers).toBe(48)
+      expect(counts.products).toBe(29)
+      expect(counts.offer_sources).toBe(18)
+      expect(counts.offers + counts.products + counts.offer_sources).toBe(95)
+
+      const retiredProdColsRes = await client.query<{ column_name: string }>(`
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'products'
+          AND column_name IN ('default_pack_size_value', 'default_pack_size_unit', 'default_unit_type')
+      `)
+      expect(retiredProdColsRes.rows).toEqual([])
     }
 
     const viewsRes = await client.query(`

@@ -17,7 +17,7 @@ export async function findDuplicateOffer(input: {
 }): Promise<DuplicateOfferMatch | null> {
   const supabase = getSupabaseAdminClient()
 
-  let query = supabase.from('offers').select('id').eq('supermarket_id', input.supermarketId)
+  let query = supabase.from('v_consumer_offers').select('id').eq('supermarket_id', input.supermarketId)
 
   // 1. Geography check
   if (input.cityId) {
@@ -34,11 +34,11 @@ export async function findDuplicateOffer(input: {
   query = query.eq('offer_price', input.offerPrice)
 
   // 4. Pack sizes (handle nulls carefully using is/eq)
-  if (input.packSizeValue !== null) query = query.eq('pack_size_value', input.packSizeValue)
-  else query = query.is('pack_size_value', null)
+  if (input.packSizeValue !== null) query = query.eq('each_size_value', input.packSizeValue)
+  else query = query.is('each_size_value', null)
 
-  if (input.packQuantity !== null) query = query.eq('pack_quantity', input.packQuantity)
-  else query = query.is('pack_quantity', null)
+  if (input.packQuantity !== null) query = query.eq('inner_pack_count', input.packQuantity)
+  else query = query.is('inner_pack_count', null)
 
   // 5. Product vs Titles
   if (input.productId) {

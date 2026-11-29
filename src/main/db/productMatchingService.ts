@@ -153,8 +153,8 @@ export async function matchOrCreateProduct(
       description_en: input.descriptionEn || null,
       brand_id: input.brandId,
       category_id: input.categoryId,
-      default_pack_size_value: input.packSizeValue || null,
-      default_pack_size_unit: input.packSizeUnit || null,
+      each_size_value: input.packSizeValue ?? null,
+      each_size_unit: input.packSizeUnit ?? null,
       slug: uniqueSlug,
       is_normalized: false,
       is_active: true

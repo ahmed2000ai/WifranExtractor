@@ -244,6 +244,7 @@ export interface ReconciledV3CardResult {
     | 'not_needed'
     | 'executed'
     | 'cache_hit'
+    | 'skipped_policy'
     | 'skipped_budget'
     | 'missing_offline_archive'
     | 'failed'
@@ -306,25 +307,40 @@ export interface HybridCostLatencyTelemetry {
   budgetStopReason: string | null;
 }
 
+export interface RecoverySplitCachedResult {
+  regionName: 'top' | 'bottom';
+  regionBox: [number, number, number, number];
+  cacheKey: string;
+  promptSha256?: string | null;
+  model?: string | null;
+  thinkingLevel?: string | null;
+  offersCount: number;
+  parsedJson: Record<string, any>;
+  recordedAt: string;
+}
+
 export interface HybridCheckpointState {
   checkpointVersion: 'wifran.v3.hybrid.checkpoint/1.0';
   runId: string;
   leafletId: string;
   pageNumber: number;
-  stage: 'init' | 'page_failed' | 'page_done' | 'page_context_done' | 'crops_in_progress' | 'completed';
+  stage: 'init' | 'page_failed' | 'capacity_unavailable' | 'deadline_exceeded' | 'page_done' | 'page_context_done' | 'crops_in_progress' | 'completed';
   completedPageKey: string | null;
   pageContextDone: boolean;
   completedCropKeys: string[];
   failedCropKeys: string[];
+  recoverySplitResults?: Record<string, RecoverySplitCachedResult>;
   cumulativeCostUsd: number;
   cumulativeRequests: number;
   failedAttemptsCount?: number;
+  failureCategory?: 'capacity_unavailable' | 'permanent_error';
   lastError?: string | null;
   lastFinishReason?: string | null;
   updatedAt: string;
 }
 
 export interface HybridExtractionRequestPayload {
+  batchId?: string;
   requestKind: 'full_page' | 'card_crop' | 'page_context';
   cacheKey: string;
   leafletId: string;
@@ -338,10 +354,23 @@ export interface HybridExtractionRequestPayload {
   requestPurpose?: string;
   retryOfRequestId?: string | null;
   recoveryParentRequestId?: string | null;
+  recoveryRegionLabel?: string | null;
+  recoveryRegionBox?: [number, number, number, number] | null;
+  retryReason?: string | null;
+  recoveryReason?: string | null;
+  logicalRequestId?: string | null;
+  thinkingLevelOverride?: 'LOW' | 'MEDIUM' | 'HIGH';
+  maxOutputTokensOverride?: number;
+  explicitLedgerPath?: string;
+  preReservedAuxiliaryId?: string | null;
+  overallCapUsd?: number | null;
 }
 
 export interface HybridExtractionProviderResponse {
   ok: boolean;
+  capacityUnavailable?: boolean;
+  recoverableTimeout?: boolean;
+  httpAttempts?: number;
   requestId?: string;
   rawText?: string;
   parsedJson?: unknown;
@@ -354,6 +383,13 @@ export interface HybridExtractionProviderResponse {
   tier?: 'flex' | 'standard';
   actualTier?: string | null;
   apiProvider?: 'vertex_ai' | 'gemini_developer' | 'mock';
+  fallbackActivated?: boolean;
+  primaryError?: string | null;
+  requestedMaxOutputTokens?: number | null;
+  effectiveMaxOutputTokens?: number | null;
+  offersReturned?: number | null;
+  validationOutcome?: string | null;
+  ledgerEntries?: any[];
   promptVersion?: string;
   schemaVersion?: string;
   promptSha256?: string;
@@ -376,6 +412,13 @@ export interface HybridExtractionProviderResponse {
 export interface HybridExtractionProvider {
   providerId: string;
   isOfflineOrMock: boolean;
+  model?: string;
+  tier?: 'flex' | 'standard';
+  thinkingLevel?: string;
+  promptVersion?: string;
+  schemaVersion?: string;
+  b2PromptVersion?: string;
+  b2SchemaVersion?: string;
   extractPage(req: HybridExtractionRequestPayload): Promise<HybridExtractionProviderResponse>;
   extractCardCrop(req: HybridExtractionRequestPayload): Promise<HybridExtractionProviderResponse>;
   verifyPageContext?(req: HybridExtractionRequestPayload): Promise<{
@@ -403,12 +446,16 @@ export interface HybridP2AuditSummary {
 
 export interface HybridPageRunResult {
   ok: boolean;
+  capacityUnavailable?: boolean;
+  recoverableTimeout?: boolean;
   abortedReason: string | null;
   featureEnabled: boolean;
   databaseWritesEnabled: false;
   leafletId: string;
   pageNumber: number;
   retailer: string;
+  apiProvider?: 'vertex_ai' | 'gemini_developer' | 'mock';
+  fallbackActivated?: boolean;
   totalSourceCards: number;
   p0FlaggedCount: number;
   p1FlaggedCount: number;
@@ -417,6 +464,7 @@ export interface HybridPageRunResult {
   cropsExecutedCount: number;
   cropsCacheHitCount: number;
   cropsSkippedBudgetCount: number;
+  cropsSkippedPolicyCount?: number;
   cropsFailedOrInvalidCount: number;
   pageContextVerificationNeed: PageContextVerificationNeed;
   pageContextApplied: PageContextVerificationEvidence | null;

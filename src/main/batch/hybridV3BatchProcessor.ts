@@ -30,7 +30,7 @@ import {
 } from '../ocr/hybrid/hybridWorkflowOrchestrator';
 import { createHybridGeminiLiveProvider } from '../ocr/hybrid/hybridGeminiLiveProvider';
 import { auditHybridSafetyInvariants } from '../ocr/hybrid/hybridSafetyInvariants';
-import { buildLedgerEntryFromProviderCall } from '../ocr/geminiCostLedgerService';
+import { buildLedgerEntryFromProviderCall, sharedGeminiCostLedgerService } from '../ocr/geminiCostLedgerService';
 import type { GeminiUsageLedgerEntry } from '../../shared/types/costAccounting';
 import {
   canAttachProductImageToCatalogSku,
@@ -47,6 +47,7 @@ import {
   computeDocumentIdFromFingerprint,
   computeOfferAnchorSignature
 } from '../../shared/utils/sourceIdentityAndDuplicateUtils';
+import { sharedLiveActivityTraceService } from '../trace/liveActivityTraceService';
 
 function annotateSingleDayOfferException(params: {
   promoNotes: string | null | undefined;
@@ -104,10 +105,16 @@ export interface HybridV3LeafletRunInput {
   enforceNonExpiredForPublication?: boolean;
   publicationReferenceDateIso?: string | null;
   approvedMaxBudgetUsd?: number | null;
+  overallCapUsd?: number | null;
   forceReextract?: boolean;
   historyService?: DocumentExtractionHistoryService;
   provider?: HybridExtractionProvider;
   cacheStore?: HybridResponseCacheStore;
+  model?: string;
+  thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH';
+  tier?: 'flex' | 'standard';
+  renderDpi?: number;
+  waitForPageRender?: (pageNumber: number) => Promise<string | boolean | void>;
   isCancelled?: () => boolean;
   onPageProgress?: (info: {
     pageNumber: number;
@@ -117,14 +124,20 @@ export interface HybridV3LeafletRunInput {
     costUsdSoFar: number;
     message: string;
   }) => void;
+  preflightVerified?: boolean;
 }
 
 export interface HybridV3LeafletRunOutput {
   ok: boolean;
+  partialSuccess?: boolean;
+  capacityUnavailable?: boolean;
+  recoverableTimeout?: boolean;
   cancelled: boolean;
   error?: string | null;
   pagesProcessed: number;
   completedPageNumbers: number[];
+  failedPageNumbers?: number[];
+  failedPageDetails?: Array<{ pageNumber: number; error: string; category?: string; attempts?: number }>;
   reusedPageNumbers?: number[];
   offersCount: number;
   estimatedCostUsd: number;
@@ -137,7 +150,7 @@ interface HybridV3LeafletProgressCheckpoint {
   schemaVersion: 'wifran.hybrid_v3.leaflet_progress/1.0';
   leafletId: string;
   completedPages: number[];
-  failedPages?: Record<number, { attempts: number; lastError: string; updatedAt: string }>;
+  failedPages?: Record<number, { attempts: number; lastError: string; category?: string; updatedAt: string }>;
   totalCostUsd: number;
   updatedAt: string;
 }
@@ -176,6 +189,16 @@ function computeDiscountPercent(promo: number | null, orig: number | null): numb
   if (promo == null || orig == null || orig <= 0 || promo >= orig) return null;
   return Math.round(((orig - promo) / orig) * 100);
 }
+
+const DEFERRED_LEAFLET_LEVEL_CODES = new Set([
+  'MISSING_SUPERMARKET_PROVENANCE',
+  'MISSING_CRITICAL_OFFER_DATES',
+  'MISSING_OR_INVALID_VALIDITY_DATES',
+  'INVALID_LOCATION_SCOPE',
+  'WEIGHT_RANGE_UNPAIRED',
+  'MULTIPLE_PRODUCT_VARIANTS_DETECTED',
+  'INCOMPLETE_VISIBLE_ASSORTMENT'
+]);
 
 function createExtendedStagedItem(params: {
   itemId: string;
@@ -225,17 +248,8 @@ function createExtendedStagedItem(params: {
   const discountPercent = computeDiscountPercent(params.priceAfter, params.priceBefore);
   // Supermarket provenance & leaflet validity dates are verified in Step 3 and dynamically
   // re-checked in Step 5 publication preflight; do not freeze them as stale item blockingErrors.
-  const deferredLeafletCodes = new Set([
-    'MISSING_SUPERMARKET_PROVENANCE',
-    'MISSING_CRITICAL_OFFER_DATES',
-    'MISSING_OR_INVALID_VALIDITY_DATES',
-    'INVALID_LOCATION_SCOPE',
-    'WEIGHT_RANGE_UNPAIRED',
-    'MULTIPLE_PRODUCT_VARIANTS_DETECTED',
-    'INCOMPLETE_VISIBLE_ASSORTMENT'
-  ]);
   const itemLevelQuarantineReasons = params.quarantineReasons.filter(
-    (code) => !deferredLeafletCodes.has(code)
+    (code) => !DEFERRED_LEAFLET_LEVEL_CODES.has(code)
   );
 
   const isAssortedOffer =
@@ -320,6 +334,14 @@ function createExtendedStagedItem(params: {
       brandEn: params.brandEn ?? params.brand,
       variantOrFlavor: params.variantOrFlavor ?? null,
       promo_condition_quantity: params.promoConditionQty,
+      retailer_checkout_multibuy_qty:
+        params.promoConditionQty ??
+        params.reconciled.reconciledCard.quantity_and_promo.retailer_checkout_multibuy_qty ??
+        null,
+      factory_bonus_paid_qty:
+        params.reconciled.reconciledCard.quantity_and_promo.factory_bonus_paid_qty ?? null,
+      factory_bonus_free_qty:
+        params.reconciled.reconciledCard.quantity_and_promo.factory_bonus_free_qty ?? null,
       promotion_mechanic: params.promotionMechanic,
       quantity_semantics: params.quantitySemantics,
       assortment_status: params.assortmentStatus,
@@ -384,11 +406,24 @@ export async function runHybridV3LeafletExtraction(
     };
   }
 
-  const allPages = listRenderedPageNumbers(input.workspacePath, input.pageCount);
+  if (input.preflightVerified === false) {
+    return {
+      ok: false,
+      cancelled: false,
+      error: 'PREFLIGHT_INVARIANT_VIOLATION: No Gemini calls may begin while mandatory verification is pending or failed.',
+      pagesProcessed: 0,
+      completedPageNumbers: [],
+      offersCount: 0,
+      estimatedCostUsd: 0,
+      pageResults: [],
+      safetyViolationsCount: 0
+    };
+  }
+
   const targetPages =
     input.pagesToProcess && input.pagesToProcess.length > 0
-      ? allPages.filter((p) => input.pagesToProcess!.includes(p))
-      : allPages;
+      ? [...input.pagesToProcess]
+      : listRenderedPageNumbers(input.workspacePath, input.pageCount);
 
   const checkpointDir = path.join(input.workspacePath, 'hybrid_v3_checkpoints');
   const resultsDir = path.join(input.workspacePath, 'hybrid_v3_results');
@@ -413,12 +448,18 @@ export async function runHybridV3LeafletExtraction(
     }
   }
 
+  const effectiveBatchId = input.batchId || input.leafletId;
+
   const provider: HybridExtractionProvider =
     input.provider ||
     createHybridGeminiLiveProvider({
+      batchId: effectiveBatchId,
       executionContext: input.executionContext || 'normal_app',
       featureEnabled: input.featureEnabled,
       explicitLiveAuthorization: input.explicitLiveAuthorization === true,
+      model: input.model,
+      thinkingLevel: input.thinkingLevel,
+      tier: input.tier || 'flex',
       archiveDir
     });
 
@@ -426,7 +467,6 @@ export async function runHybridV3LeafletExtraction(
   const historyService = input.historyService || sharedDocumentExtractionHistoryService;
   const documentId = computeDocumentIdFromFingerprint(input.fileFingerprint, input.fileName);
   const collectedLedgerEntries: GeminiUsageLedgerEntry[] = [];
-  const effectiveBatchId = input.batchId || input.leafletId;
   const effectiveSessionRunId = input.ledgerSessionRunId || `run_${Date.now()}`;
   const draftPath = path.join(input.workspacePath, 'staged-draft.json');
   const existingDraft = fs.existsSync(draftPath)
@@ -454,7 +494,8 @@ export async function runHybridV3LeafletExtraction(
           targetPages,
           expectedProfile: {
             ...CURRENT_HYBRID_COMPATIBILITY_PROFILE,
-            pipelineMode: 'hybrid_v3'
+            pipelineMode: 'hybrid_v3',
+            ...(input.renderDpi ? { renderDpi: input.renderDpi } : {})
           },
           expectedMetadata: input.metadata
         })
@@ -485,6 +526,7 @@ export async function runHybridV3LeafletExtraction(
 
     const nowIso = new Date().toISOString();
     const stagedDraft: StagedLeafletDraft = {
+      ...(existingDraft || {}),
       schemaVersion: 'wifran.staged.draft/1.0',
       jobDir: input.workspacePath,
       leafletHash: input.fileFingerprint || existingDraft?.leafletHash || undefined,
@@ -494,6 +536,7 @@ export async function runHybridV3LeafletExtraction(
       updatedAt: nowIso,
       status: 'draft',
       header: {
+        ...(existingDraft?.header || {}),
         supermarketId: input.metadata.supermarketId ?? existingDraft?.header?.supermarketId ?? null,
         region: input.metadata.locationLabel ?? existingDraft?.header?.region ?? null,
         locationScope: input.metadata.locationScope ?? existingDraft?.header?.locationScope ?? null,
@@ -502,12 +545,18 @@ export async function runHybridV3LeafletExtraction(
         locationSlug: input.metadata.locationSlug ?? existingDraft?.header?.locationSlug ?? null,
         validFrom: input.metadata.offerStartDate ?? existingDraft?.header?.validFrom ?? null,
         validTo: input.metadata.offerEndDate ?? existingDraft?.header?.validTo ?? null,
-        localPreviewPages: targetPages.map((p) => ({
-          pageNumber: p,
-          imagePath: resolvePageImagePath(input.workspacePath, p)
-        })),
+        localPreviewPages:
+          targetPages.length > 0
+            ? targetPages.map((p) => ({
+                pageNumber: p,
+                imagePath: resolvePageImagePath(input.workspacePath, p)
+              }))
+            : existingDraft?.header?.localPreviewPages || [],
         headerModifiedByOperator: Boolean(input.metadata.verified)
       },
+      ...(Array.isArray((existingDraft as any)?.archivalParents) && (existingDraft as any).archivalParents.length > 0
+        ? { archivalParents: (existingDraft as any).archivalParents }
+        : {}),
       items: allStagedItems
     } as StagedLeafletDraft;
 
@@ -532,7 +581,7 @@ export async function runHybridV3LeafletExtraction(
       };
     }
 
-    const pageImagePath = resolvePageImagePath(input.workspacePath, pageNumber);
+    let pageImagePath = resolvePageImagePath(input.workspacePath, pageNumber);
 
     if (!input.forceReextract && checkpoint.completedPages.includes(pageNumber) && itemsByPage.has(pageNumber)) {
       reusedPageNumbers.push(pageNumber);
@@ -630,11 +679,60 @@ export async function runHybridV3LeafletExtraction(
           });
           collectedLedgerEntries.push(cacheEntry);
           input.onLedgerEntry?.(cacheEntry);
+          sharedLiveActivityTraceService.record({
+            batchId: effectiveBatchId,
+            leafletId: input.leafletId,
+            pageNumber,
+            category: 'cache',
+            eventType: 'cache_hit',
+            status: 'success',
+            durationMs: 0,
+            message: `Reused validated historical extraction for page ${pageNumber} ($0.00 cost)`,
+            details: {
+              pageNumber,
+              documentId,
+              offersCount: histPageItems.length,
+              reusedFromWorkspace: historicalRec.workspacePath
+            }
+          });
           continue;
         }
       } catch {
         // Fall through cleanly to normal extraction if historical payload cannot be hydrated
       }
+    }
+
+    const prePageIntegrity = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(effectiveBatchId, {
+      overallCapUsd: input.overallCapUsd ?? input.approvedMaxBudgetUsd ?? null
+    });
+    if (!prePageIntegrity.ledgerIntegrityValid) {
+      const offersSoFar = persistStagedDraft();
+      return {
+        ok: false,
+        cancelled: false,
+        error:
+          prePageIntegrity.ledgerIntegrityError ||
+          `FINANCIAL_INTEGRITY_HOLD: Batch financial integrity hold active before page ${pageNumber}.`,
+        pagesProcessed: checkpoint.completedPages.length,
+        completedPageNumbers: [...checkpoint.completedPages],
+        failedPageNumbers: Object.keys(checkpoint.failedPages || {})
+          .map(Number)
+          .filter((n) => Number.isFinite(n) && !checkpoint.completedPages.includes(n))
+          .sort((a, b) => a - b),
+        failedPageDetails: Object.entries(checkpoint.failedPages || {})
+          .map(([pKey, info]) => ({
+            pageNumber: Number(pKey),
+            error: info.lastError,
+            category: info.category,
+            attempts: info.attempts
+          }))
+          .filter((x) => Number.isFinite(x.pageNumber) && !checkpoint.completedPages.includes(x.pageNumber))
+          .sort((a, b) => a.pageNumber - b.pageNumber),
+        offersCount: offersSoFar,
+        estimatedCostUsd: Number(checkpoint.totalCostUsd.toFixed(6)),
+        pageResults,
+        safetyViolationsCount
+      };
     }
 
     if (
@@ -664,8 +762,31 @@ export async function runHybridV3LeafletExtraction(
         ? Math.max(0.0001, input.approvedMaxBudgetUsd - checkpoint.totalCostUsd)
         : undefined;
 
+    if (!fs.existsSync(pageImagePath) && input.waitForPageRender) {
+      await input.waitForPageRender(pageNumber);
+      pageImagePath = resolvePageImagePath(input.workspacePath, pageNumber);
+    }
+
     const cropOutputDir = path.join(input.workspacePath, 'crops', 'hybrid_v3', `page_${pageNumber}`);
     const pageCheckpointPath = path.join(checkpointDir, `page_${pageNumber}.checkpoint.json`);
+
+    sharedLiveActivityTraceService.record({
+      batchId: effectiveBatchId,
+      leafletId: input.leafletId,
+      pageNumber,
+      category: 'workflow',
+      eventType: 'page_extraction_started',
+      status: 'running',
+      message: `Starting page ${pageNumber} extraction workflow (${input.model || 'gemini-3.8-flash'}, ${input.thinkingLevel || 'MEDIUM'})`,
+      details: {
+        pageNumber,
+        leafletId: input.leafletId,
+        model: input.model,
+        thinkingLevel: input.thinkingLevel,
+        tier: input.tier,
+        pageImagePath
+      }
+    });
 
     const pageResult = await runHybridPageWorkflow({
       executionContext: input.executionContext || 'normal_app',
@@ -693,6 +814,7 @@ export async function runHybridV3LeafletExtraction(
       enforceNonExpiredForPublication: input.enforceNonExpiredForPublication ?? false,
       publicationReferenceDateIso: input.publicationReferenceDateIso ?? null,
       budgetPolicy: remainingLeafletBudgetUsd ? { maxSpendUsdPerJob: remainingLeafletBudgetUsd } : undefined,
+      overallCapUsd: input.overallCapUsd ?? input.approvedMaxBudgetUsd ?? null,
       provider,
       cacheStore
     });
@@ -701,31 +823,61 @@ export async function runHybridV3LeafletExtraction(
 
     if (!pageResult.ok) {
       checkpoint.totalCostUsd = Number(
-        (checkpoint.totalCostUsd + (pageResult.telemetry?.totalEstimatedCostUsd || 0)).toFixed(6)
+        (checkpoint.totalCostUsd + (pageResult.telemetry?.pageCostUsd || 0)).toFixed(6)
       );
       checkpoint.failedPages = checkpoint.failedPages || {};
       const prevFail = checkpoint.failedPages[pageNumber];
+      const isCap = Boolean(pageResult.capacityUnavailable);
+      const isDeadline = Boolean(pageResult.recoverableTimeout);
+      const failErrMsg = pageResult.abortedReason || `Hybrid V3 page ${pageNumber} failed.`;
+      const failCategory = isCap ? 'capacity_unavailable' : isDeadline ? 'deadline_exceeded' : 'failed';
       checkpoint.failedPages[pageNumber] = {
         attempts: (prevFail?.attempts || 0) + 1,
-        lastError: pageResult.abortedReason || `Hybrid V3 page ${pageNumber} failed.`,
+        lastError: failErrMsg,
+        category: failCategory,
         updatedAt: new Date().toISOString()
       };
       checkpoint.updatedAt = new Date().toISOString();
       fs.writeFileSync(progressFile, JSON.stringify(checkpoint, null, 2), 'utf8');
       persistStagedDraft();
-      return {
-        ok: false,
-        cancelled: false,
-        error: pageResult.abortedReason || `Hybrid V3 page ${pageNumber} failed.`,
-        pagesProcessed: checkpoint.completedPages.length,
-        completedPageNumbers: [...checkpoint.completedPages],
-        reusedPageNumbers,
-        offersCount: Array.from(itemsByPage.values()).reduce((sum, a) => sum + a.length, 0),
-        estimatedCostUsd: Number(checkpoint.totalCostUsd.toFixed(6)),
-        pageResults,
-        ledgerEntries: collectedLedgerEntries,
-        safetyViolationsCount
-      };
+      sharedLiveActivityTraceService.record({
+        batchId: effectiveBatchId,
+        leafletId: input.leafletId,
+        pageNumber,
+        category: 'error',
+        eventType: isCap
+          ? 'page_capacity_unavailable'
+          : isDeadline
+            ? 'page_deadline_exceeded'
+            : 'page_extraction_failed',
+        status: isDeadline || isCap ? 'warning' : 'error',
+        message: isCap
+          ? `Hybrid V3 page ${pageNumber} paused due to temporary capacity exhaustion. Completed pages are preserved; continuing remaining pages.`
+          : isDeadline
+            ? `Hybrid V3 page ${pageNumber} paused due to provider deadline exceeded (HTTP 504). Completed pages are preserved; continuing remaining pages.`
+            : `${failErrMsg} (Page ${pageNumber} retained for targeted retry; continuing remaining pages.)`,
+        details: {
+          pageNumber,
+          error: failErrMsg,
+          category: failCategory,
+          attempts: (prevFail?.attempts || 0) + 1,
+          retainedForTargetedRetry: true
+        }
+      });
+
+      const isGlobalBudgetStop =
+        failErrMsg.includes('BUDGET_CAP_EXCEEDED') ||
+        failErrMsg.includes('OVERALL_BUDGET_CAP_REACHED') ||
+        failErrMsg.includes('SPENDING_CAP_EXCEEDED') ||
+        failErrMsg.includes('FINANCIAL_INTEGRITY_HOLD') ||
+        failErrMsg.includes('AUXILIARY_LEDGER_INTEGRITY_ERROR') ||
+        failErrMsg.includes('SETTLEMENT_PERSISTENCE_FAILED') ||
+        failErrMsg.includes('HYBRID_V3_NOT_AUTHORIZED');
+      if (isGlobalBudgetStop) {
+        break;
+      }
+      // Continue processing unrelated remaining target pages while retaining failed page checkpoint
+      continue;
     }
 
     if (checkpoint.failedPages && checkpoint.failedPages[pageNumber]) {
@@ -747,6 +899,9 @@ export async function runHybridV3LeafletExtraction(
       const cardDir = path.join(input.workspacePath, 'crops', `page_${pageNumber}`, reconciled.sourceOfferId);
       const conflictCodes = Array.from(new Set([...card.evidence_conflicts, ...reconciled.decomposition.conflict_codes]));
       const quarantineReasons = reconciled.publicationAssessment.quarantineReasons || [];
+      const itemLevelQuarantineReasons = quarantineReasons.filter(
+        (code) => !DEFERRED_LEAFLET_LEVEL_CODES.has(code)
+      );
 
       const matchingAdapted = adaptV3DecompositionToOfflineMatching(reconciled.decomposition, {
         batchId: input.leafletId
@@ -897,7 +1052,12 @@ export async function runHybridV3LeafletExtraction(
           bboxNorm: cardBboxNorm,
           fallbackRawId: reconciled.sourceOfferId
         });
-        pageItems.push(
+          const isItemLevelQuarantined =
+            itemLevelQuarantineReasons.length > 0 ||
+            (reconciled.overallStatus === 'quarantined_conflict' && quarantineReasons.length === 0) ||
+            reconciled.overallStatus === 'held_unverified_p0_budget_or_failure';
+
+          pageItems.push(
           createExtendedStagedItem({
             itemId: reconciled.sourceOfferId,
             sourceOfferId: reconciled.sourceOfferId,
@@ -943,10 +1103,7 @@ export async function runHybridV3LeafletExtraction(
             originalPageImagePath: pageImagePath,
             imageSubjectScope: cropPair.imageSubjectScope,
             canUseProductThumbForCatalogSku:
-              cropPair.canUseProductThumbForCatalogSku &&
-              quarantineReasons.length === 0 &&
-              reconciled.overallStatus !== 'quarantined_conflict' &&
-              reconciled.overallStatus !== 'held_unverified_p0_budget_or_failure',
+              cropPair.canUseProductThumbForCatalogSku && !isItemLevelQuarantined,
             conflictCodes: parentSingleDay.conflictCodes,
             quarantineReasons:
               quarantineReasons.length > 0
@@ -1021,16 +1178,61 @@ export async function runHybridV3LeafletExtraction(
       costUsdSoFar: Number(checkpoint.totalCostUsd.toFixed(6)),
       message: `Hybrid V3 page ${pageNumber} reconciled (${pageItems.length} offers, cost $${checkpoint.totalCostUsd.toFixed(4)})`
     });
+
+    sharedLiveActivityTraceService.record({
+      batchId: effectiveBatchId,
+      leafletId: input.leafletId,
+      pageNumber,
+      category: 'workflow',
+      eventType: 'page_reconciled',
+      status: 'success',
+      durationMs: pageResult.telemetry?.totalLatencyMs,
+      message: `Hybrid V3 page ${pageNumber} reconciled (${pageItems.length} offers, cost $${(pageResult.telemetry?.totalEstimatedCostUsd || 0).toFixed(4)})`,
+      details: {
+        pageNumber,
+        offersExtracted: pageItems.length,
+        totalOffersSoFar,
+        pageCostUsd: pageResult.telemetry?.totalEstimatedCostUsd || 0,
+        cumulativeCostUsd: checkpoint.totalCostUsd
+      }
+    });
   }
 
   // Write consolidated staged-draft.json preserving full page ordering
   const totalPersistedOffers = persistStagedDraft();
 
+  const failedEntries = Object.entries(checkpoint.failedPages || {})
+    .map(([pKey, info]) => ({
+      pageNumber: Number(pKey),
+      error: info.lastError,
+      category: info.category,
+      attempts: info.attempts
+    }))
+    .filter((x) => Number.isFinite(x.pageNumber) && targetPages.includes(x.pageNumber))
+    .sort((a, b) => a.pageNumber - b.pageNumber);
+  const failedPageNumbers = failedEntries.map((f) => f.pageNumber);
+  const hasFailures = failedEntries.length > 0;
+  const anyCapFailed = failedEntries.some((f) => f.category === 'capacity_unavailable');
+  const anyDeadlineFailed = failedEntries.some((f) => f.category === 'deadline_exceeded');
+  const partialSuccess = hasFailures && checkpoint.completedPages.length > 0;
+
   return {
-    ok: true,
+    ok: !hasFailures,
+    partialSuccess,
+    ...(anyCapFailed ? { capacityUnavailable: true } : {}),
+    ...(anyDeadlineFailed ? { recoverableTimeout: true } : {}),
+    ...(hasFailures
+      ? {
+          error:
+            failedEntries.length === 1
+              ? failedEntries[0].error
+              : `Failed pages [${failedPageNumbers.join(', ')}]: ${failedEntries.map((f) => `p${f.pageNumber}: ${f.error}`).join(' | ')}`
+        }
+      : {}),
     cancelled: false,
     pagesProcessed: checkpoint.completedPages.length,
     completedPageNumbers: [...checkpoint.completedPages],
+    ...(hasFailures ? { failedPageNumbers, failedPageDetails: failedEntries } : {}),
     reusedPageNumbers,
     offersCount: totalPersistedOffers,
     estimatedCostUsd: Number(checkpoint.totalCostUsd.toFixed(6)),

@@ -23,6 +23,7 @@ export interface SqlQueryable {
 
 export interface SchemaCompatibilityReport {
   compatible: boolean
+  connectivityVerified?: boolean
   context: DatabaseContext
   projectRef: string
   checkedAt: string
@@ -88,8 +89,7 @@ export async function assessSchemaCompatibility(params: {
           'offers',
           'product_images',
           'offer_display_images',
-          'product_alias_proposals',
-          'product_alias_audit_log',
+          'offer_sources',
           'publication_operations',
           'publication_journal_mutations',
           'publication_duplicate_skips',
@@ -105,8 +105,7 @@ export async function assessSchemaCompatibility(params: {
       'offers',
       'product_images',
       'offer_display_images',
-      'product_alias_proposals',
-      'product_alias_audit_log',
+      'offer_sources',
       'publication_operations',
       'publication_journal_mutations',
       'publication_duplicate_skips',
@@ -120,21 +119,59 @@ export async function assessSchemaCompatibility(params: {
       }
     }
 
-    const colRes = await client.query<{ column_name: string }>(
-      `SELECT column_name
+    const colRes = await client.query<{ column_name: string; is_nullable: string }>(
+      `SELECT column_name, is_nullable
        FROM information_schema.columns
        WHERE table_schema = 'public'
-         AND table_name = 'offers'
-         AND column_name = ANY($1::text[])`,
-      [['source_offer_id', 'source_document_id', 'source_pdf_sha256', 'source_page_hash', 'source_offer_anchor', 'last_publish_operation_id']]
+         AND table_name = 'offers'`,
+      []
     )
     const colSet = new Set(colRes.rows.map((r) => r.column_name))
-    for (const col of ['source_offer_id', 'source_document_id', 'source_pdf_sha256', 'source_page_hash', 'source_offer_anchor', 'last_publish_operation_id']) {
+    const colNullMap = new Map(colRes.rows.map((r) => [r.column_name, r.is_nullable]))
+    const srcColRes = await client.query<{ column_name: string; is_nullable: string }>(
+      `SELECT column_name, is_nullable
+       FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND table_name = 'offer_sources'`,
+      []
+    )
+    const srcColSet = new Set(srcColRes.rows.map((r) => r.column_name))
+    const srcColNullMap = new Map(srcColRes.rows.map((r) => [r.column_name, r.is_nullable]))
+    const usesNormalizedParentSource =
+      colSet.has('source_id') && srcColSet.has('source_document_id') && srcColSet.has('pdf_sha256')
+
+    for (const col of ['source_offer_id', 'source_offer_anchor', 'last_publish_operation_id']) {
       const present = colSet.has(col)
       details[`col:offers.${col}`] = present
       if (!present) {
         missingDependencies.push(`Missing column public.offers.${col}`)
       }
+    }
+    const baseQuantityCols = [
+      'price_basis',
+      'unit_price',
+      'unit_price_unit',
+      'sale_unit_type',
+      'inner_pack_count',
+      'each_size_value',
+      'each_size_unit',
+      'is_indivisible_sale_unit',
+      'assortment_status'
+    ]
+    for (const qCol of baseQuantityCols) {
+      const present = colSet.has(qCol)
+      details[`col:offers.${qCol}`] = present
+      if (!present) {
+        missingDependencies.push(`Missing quantity column public.offers.${qCol}`)
+      }
+    }
+    details['col:offers.source_document_id'] = colSet.has('source_document_id') || usesNormalizedParentSource
+    details['col:offers.source_pdf_sha256'] = colSet.has('source_pdf_sha256') || usesNormalizedParentSource
+    if (!details['col:offers.source_document_id']) {
+      missingDependencies.push('Missing column public.offers.source_document_id (and normalized offer_sources.source_document_id)')
+    }
+    if (!details['col:offers.source_pdf_sha256']) {
+      missingDependencies.push('Missing column public.offers.source_pdf_sha256 (and normalized offer_sources.pdf_sha256)')
     }
 
     const idxRes = await client.query<{ indexdef: string }>(
@@ -160,6 +197,44 @@ export async function assessSchemaCompatibility(params: {
     details['view:v_consumer_offers'] = hasConsumerView
     if (!hasConsumerView) {
       missingDependencies.push('Missing consumer view public.v_consumer_offers')
+    } else {
+      const viewColRes = await client.query<{ column_name: string }>(
+        `SELECT column_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND table_name = 'v_consumer_offers'`
+      )
+      const viewColSet = new Set(viewColRes.rows.map((r) => r.column_name))
+      for (const reqViewCol of [
+        'id',
+        'source_offer_id',
+        'supermarket_id',
+        'offer_price',
+        'price_basis',
+        'exact_identity_status',
+        'scoped_assessments',
+        'offer_start_date',
+        'offer_end_date'
+      ]) {
+        const present = viewColSet.has(reqViewCol)
+        details[`view_col:v_consumer_offers.${reqViewCol}`] = present
+        if (!present) {
+          missingDependencies.push(`Missing consumer view column v_consumer_offers.${reqViewCol}`)
+        }
+      }
+      details['view:v_consumer_offers_option_a_plus'] = [
+        'source_id',
+        'retailer_checkout_multibuy_qty',
+        'factory_bonus_paid_qty',
+        'factory_bonus_free_qty',
+        'effective_price_per_retail_unit',
+        'comparison_unit_price',
+        'comparison_denominator_qty',
+        'comparison_denominator_unit',
+        'comparison_denominator_basis',
+        'approved_primary_image_id'
+      ].every((c) => viewColSet.has(c))
+      details['view:v_consumer_offers_original_price_basis'] = viewColSet.has('original_price_basis')
     }
 
     const fnRes = await client.query<{ routine_name: string }>(
@@ -167,10 +242,10 @@ export async function assessSchemaCompatibility(params: {
        FROM information_schema.routines
        WHERE routine_schema = 'public'
          AND routine_name = ANY($1::text[])`,
-      [['approve_product_alias_atomic', 'check_wifran_schema_readiness']]
+      [['check_wifran_schema_readiness', 'compute_authoritative_offer_unit_pricing', 'fn_validate_offer_parent_inheritance']]
     )
     const fnSet = new Set(fnRes.rows.map((r) => r.routine_name))
-    for (const fn of ['approve_product_alias_atomic', 'check_wifran_schema_readiness']) {
+    for (const fn of ['check_wifran_schema_readiness']) {
       const present = fnSet.has(fn)
       details[`fn:${fn}`] = present
       if (!present) {
@@ -187,10 +262,173 @@ export async function assessSchemaCompatibility(params: {
       }
     }
 
-    const hasMigration009 =
-      details['table:product_alias_proposals'] &&
-      details['table:product_alias_audit_log'] &&
-      details['fn:approve_product_alias_atomic']
+    const aliasCheck = await client.query<{ reg: string | null }>(
+      `SELECT to_regclass('public.product_alias_proposals')::text AS reg`
+    )
+    const auditCheck = await client.query<{ reg: string | null }>(
+      `SELECT to_regclass('public.audit_logs')::text AS reg`
+    )
+    const repairsRegCheck = await client.query<{ reg: string | null }>(
+      `SELECT to_regclass('public.migration_applied_repairs')::text AS reg`
+    )
+    const fnReadinessRes = details['fn:check_wifran_schema_readiness']
+      ? await client.query<{ out: Record<string, any> | null }>(
+          `SELECT public.check_wifran_schema_readiness() AS out`
+        ).catch(() => ({ rows: [] as Array<{ out: Record<string, any> | null }> }))
+      : { rows: [] as Array<{ out: Record<string, any> | null }> }
+    const fnOut = fnReadinessRes.rows[0]?.out || null
+    const hasLegacyAliasProposals = Boolean(aliasCheck.rows[0]?.reg)
+    const hasAuditLogsTable = Boolean(auditCheck.rows[0]?.reg)
+    const hasRetiredAliasModel = Boolean(
+      hasAuditLogsTable &&
+        (fnOut?.legacy_alias_proposals_retired === true ||
+          fnOut?.has_migration_009_alias_proposals === true)
+    )
+    const hasMigration009 = hasLegacyAliasProposals || hasRetiredAliasModel
+    if (!hasMigration009) {
+      missingDependencies.push('Missing migration 009 audit / alias tables (product_alias_proposals or audit_logs)')
+    }
+    if (fnOut) {
+      for (const [k, v] of Object.entries(fnOut)) {
+        if (typeof v === 'boolean') {
+          details[`rpc:${k}`] = v
+        }
+      }
+    }
+
+    const isOptionAPlusEra =
+      fnOut?.schema_era === 'option_a_plus_017_018' ||
+      fnOut?.schema_era === 'option_a_plus_retired_019' ||
+      fnOut?.schema_era === 'option_a_plus_final_020' ||
+      colSet.has('retailer_checkout_multibuy_qty') ||
+      Boolean(repairsRegCheck.rows[0]?.reg)
+    const isPhase4RetiredEra =
+      fnOut?.schema_era === 'option_a_plus_retired_019' ||
+      fnOut?.schema_era === 'option_a_plus_final_020' ||
+      !colSet.has('supermarket_id')
+    const isFinal020Era = fnOut?.schema_era === 'option_a_plus_final_020'
+
+    details['era:option_a_plus_017_018'] = isOptionAPlusEra
+    details['era:option_a_plus_retired_019'] = isPhase4RetiredEra
+    details['era:option_a_plus_final_020'] = isFinal020Era
+
+    // Fail closed on required RPC flags for the detected schema era (never leak false flags under compatible: true)
+    if (fnOut) {
+      const baselineRequiredRpcFlags = [
+        'has_migration_010_pub_ops',
+        'has_migration_010_journal_mutations',
+        'has_migration_010_duplicate_skips',
+        'has_migration_010_storage_ops',
+        'has_consumer_view_v_consumer_offers',
+        'has_offers_source_unique_idx',
+        ...(isPhase4RetiredEra ? [] : ['has_offers_source_document_col']),
+        ...(Object.prototype.hasOwnProperty.call(fnOut, 'has_offer_sources_unique_doc_id')
+          ? ['has_offer_sources_unique_doc_id']
+          : [])
+      ]
+      for (const flag of baselineRequiredRpcFlags) {
+        if (fnOut[flag] === false) {
+          missingDependencies.push(`Schema readiness RPC reported ${flag}=false`)
+        }
+      }
+    }
+
+    if (isOptionAPlusEra) {
+      for (const optCol of [
+        'source_id',
+        'retailer_checkout_multibuy_qty',
+        'factory_bonus_paid_qty',
+        'factory_bonus_free_qty',
+        'override_start_date',
+        'override_end_date',
+        'override_location_scope'
+      ]) {
+        const present = colSet.has(optCol)
+        details[`col:offers.${optCol}`] = present
+        if (!present) {
+          missingDependencies.push(`Missing Option A+ offers column public.offers.${optCol}`)
+        }
+      }
+      if (!details['view:v_consumer_offers_option_a_plus']) {
+        missingDependencies.push('Consumer view public.v_consumer_offers is missing required Option A+ comparison/source columns')
+      }
+      if (!fnSet.has('compute_authoritative_offer_unit_pricing') || !fnSet.has('fn_validate_offer_parent_inheritance')) {
+        missingDependencies.push('Missing Option A+ authoritative PostgreSQL pricing function or parent-inheritance trigger function')
+      }
+      if (fnOut) {
+        for (const optFlag of [
+          'has_parent_offer_sources',
+          'has_option_a_plus_multibuy_col',
+          'has_option_a_plus_override_cols',
+          'has_option_a_plus_brand_aliases',
+          'has_approved_primary_image_fk',
+          'has_current_quantity_fields',
+          'has_authoritative_pricing_fn_and_trigger',
+          'has_option_a_plus_constraints',
+          'has_consumer_contract_columns'
+        ]) {
+          if (Object.prototype.hasOwnProperty.call(fnOut, optFlag) && fnOut[optFlag] === false) {
+            missingDependencies.push(`Option A+ readiness RPC reported ${optFlag}=false`)
+          }
+        }
+      }
+    }
+
+    if (isPhase4RetiredEra) {
+      if (colNullMap.get('source_id') !== 'NO') {
+        missingDependencies.push('Phase 4 retirement incomplete: public.offers.source_id must be NOT NULL')
+      }
+      if (srcColNullMap.get('supermarket_id') !== 'NO') {
+        missingDependencies.push('Phase 4 retirement incomplete: public.offer_sources.supermarket_id must be NOT NULL')
+      }
+      const retiredColsStillPresent = [
+        'supermarket_id',
+        'city_id',
+        'region_id',
+        'location_scope',
+        'offer_start_date',
+        'offer_end_date',
+        'source_document_id',
+        'source_pdf_sha256'
+      ].filter((c) => colSet.has(c))
+      if (retiredColsStillPresent.length > 0) {
+        missingDependencies.push(
+          `Phase 4 retirement incomplete: legacy duplicate offer columns still exist (${retiredColsStillPresent.join(', ')})`
+        )
+      }
+      if (fnOut && Object.prototype.hasOwnProperty.call(fnOut, 'has_phase4_retired_legacy_duplicates') && fnOut.has_phase4_retired_legacy_duplicates === false) {
+        missingDependencies.push('Phase 4 readiness RPC reported has_phase4_retired_legacy_duplicates=false')
+      }
+    }
+
+    if (isFinal020Era) {
+      const prodColsRes = await client.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'products'`
+      )
+      const prodColSet = new Set(prodColsRes.rows.map((r) => r.column_name))
+      const legacyProdColsStillPresent = [
+        'default_pack_size_value',
+        'default_pack_size_unit',
+        'default_unit_type'
+      ].filter((c) => prodColSet.has(c))
+      details['products:legacy_default_pack_cols_retired'] = legacyProdColsStillPresent.length === 0
+      if (legacyProdColsStillPresent.length > 0) {
+        missingDependencies.push(
+          `Migration 020 retirement incomplete: obsolete product columns still exist (${legacyProdColsStillPresent.join(', ')})`
+        )
+      }
+      if (!colSet.has('original_price_basis')) {
+        missingDependencies.push('Missing offers column public.offers.original_price_basis')
+      }
+      if (!details['view:v_consumer_offers_original_price_basis']) {
+        missingDependencies.push('Consumer view public.v_consumer_offers is missing original_price_basis')
+      }
+      if (fnOut && fnOut.legacy_product_default_columns_retired === false) {
+        missingDependencies.push('Migration 020 readiness RPC reported legacy_product_default_columns_retired=false')
+      }
+    }
+
     const hasMigration010 =
       details['table:publication_operations'] &&
       details['table:publication_journal_mutations'] &&
@@ -202,8 +440,8 @@ export async function assessSchemaCompatibility(params: {
       details['col:offers.source_offer_id'] &&
       details['col:offers.source_document_id'] &&
       details['col:offers.source_pdf_sha256'] &&
-      details['col:offers.source_page_hash'] &&
-      details['col:offers.source_offer_anchor']
+      details['col:offers.source_offer_anchor'] &&
+      baseQuantityCols.every((c) => details[`col:offers.${c}`] === true)
 
     if (missingDependencies.length > 0) {
       blockingReasons.push(
@@ -213,6 +451,7 @@ export async function assessSchemaCompatibility(params: {
 
     return {
       compatible: blockingReasons.length === 0 && missingDependencies.length === 0,
+      connectivityVerified: true,
       context: params.context,
       projectRef,
       checkedAt,
@@ -230,6 +469,7 @@ export async function assessSchemaCompatibility(params: {
     blockingReasons.push(`SCHEMA_CHECK_FAILED: ${err?.message || String(err)}`)
     return {
       compatible: false,
+      connectivityVerified: false,
       context: params.context,
       projectRef: projectRef || 'unconfigured',
       checkedAt,

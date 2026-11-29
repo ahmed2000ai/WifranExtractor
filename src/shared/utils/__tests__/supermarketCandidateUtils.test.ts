@@ -10,6 +10,8 @@ import {
   extractApiDetectedRetailerCandidate,
   getDefaultNewSupermarketPromptValue,
   mergeSupermarketCatalogLists,
+  suggestRetailerFromPdfFilename,
+  resolveAddNewSupermarketPrefill,
   type SupermarketCatalogCandidate
 } from '../supermarketCandidateUtils';
 
@@ -227,5 +229,65 @@ describe('supermarketCandidateUtils', () => {
       )
     ).toBeNull();
     expect(getDefaultNewSupermarketPromptValue(null)).toBe('');
+  });
+
+  it('extracts clean English retailer suggestions from PDF filenames without IDs, city suffixes, or extensions', () => {
+    expect(suggestRetailerFromPdfFilename('makkah-hypermarket-796804069-jeddah.pdf')).toBe('Makkah Hypermarket');
+    expect(suggestRetailerFromPdfFilename('C:\\leaflets\\makkah-hypermarket-796804069-jeddah (1).pdf')).toBe(
+      'Makkah Hypermarket'
+    );
+    expect(suggestRetailerFromPdfFilename('lulu-hypermarket-63803769-jeddah.pdf')).toBe('Lulu Hypermarket');
+    expect(suggestRetailerFromPdfFilename('al-wafa-hypermarket-12-jeddah.pdf')).toBe('Al Wafa Hypermarket');
+    expect(suggestRetailerFromPdfFilename('scan_001.pdf')).toBeNull();
+    expect(suggestRetailerFromPdfFilename('leaflet.pdf')).toBeNull();
+    expect(suggestRetailerFromPdfFilename('offers-nov-2026.pdf')).toBeNull();
+    expect(suggestRetailerFromPdfFilename('jeddah.pdf')).toBeNull();
+  });
+
+  it('resolves Add New Supermarket prefill by precedence without inventing Arabic or falling back to unrelated catalog entries', () => {
+    const catalog = [
+      { id: 'cat-1', name_en: 'Panda', name_ar: 'بنده', slug: 'panda' },
+      { id: 'cat-last', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة', slug: 'al-nokhba' }
+    ];
+
+    // Precedence 3: Makkah PDF filename suggestion when metadata is unresolved; Arabic remains blank
+    const makkahPrefill = resolveAddNewSupermarketPrefill({
+      fileName: 'makkah-hypermarket-796804069-jeddah.pdf',
+      metadata: {
+        supermarketId: null,
+        supermarketName: null,
+        discoverySource: 'package_discovery'
+      },
+      existingCatalog: catalog
+    });
+    expect(makkahPrefill.source).toBe('filename_suggestion');
+    expect(makkahPrefill.nameEn).toBe('Makkah Hypermarket');
+    expect(makkahPrefill.nameAr).toBe('');
+
+    // Precedence 4: Uninformative filename -> blank English and blank Arabic
+    const blankPrefill = resolveAddNewSupermarketPrefill({
+      fileName: 'scan_001.pdf',
+      metadata: { supermarketId: null, supermarketName: null },
+      existingCatalog: catalog
+    });
+    expect(blankPrefill).toEqual({
+      nameEn: '',
+      nameAr: '',
+      source: 'blank',
+      suggestionNotice: null
+    });
+
+    // preserveBlankArabic avoids inventing or mirroring English into name_ar
+    const pendingNoAr = buildPendingSupermarketCatalogEntry({
+      detectedName: 'Makkah Hypermarket',
+      resolvedNameEn: 'Makkah Hypermarket',
+      resolvedNameAr: '',
+      preferExplicitNames: true,
+      preserveBlankArabic: true,
+      existingCatalog: catalog
+    });
+    expect(pendingNoAr.alreadyInCatalog).toBe(false);
+    expect(pendingNoAr.entry.name_en).toBe('Makkah Hypermarket');
+    expect(pendingNoAr.entry.name_ar).toBe('');
   });
 });

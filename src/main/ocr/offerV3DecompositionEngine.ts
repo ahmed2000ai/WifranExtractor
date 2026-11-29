@@ -45,7 +45,7 @@ const CHECKOUT_PROMO_PHRASE_REGEX =
   /\b(?:at\s+checkout|checkout\s+promo|buy\s+\d+\s+get\s+\d+|max\s+\d+\s+per\s+customer|customer\s+limit)\b|عند\s*الدفع|اشتري\s*\d+\s*واحصل/i;
 
 const POSITIVE_BONUS_PACK_TEXT_REGEX =
-  /\b\d+\s*\+\s*\d+\s*(?:free|bonus|مجانا)?\b|\+\s*\d+\s*(?:free|مجانا)\b|factory\s*bonus|عبوة\s*مجانية/i;
+  /\b\d+\s*\+\s*\d+\s*(?:free|bonus|مجانا)?\b|\+\s*\d+\s*(?:free|مجانا)\b|\+\s*[\w\u0600-\u06FF]+|factory\s*bonus|عبوة\s*مجانية|هدية|مجانا|مجاني|\bfree\b|\bbonus\b|\bgift\b/i;
 
 const POSITIVE_MULTIPACK_TEXT_REGEX =
   /\b\d+\s*[x×*]\s*\d+|\d+(?:[.,،٫]\d+)?\s*(?:ml|l|ltr|litre|liter|g|gm|gms|gram|kg|pcs|مل|لتر|جم|جرام|كجم)?\s*[x×*]\s*\d+|\b\d+\s*\+\s*\d+\b|\b(?:pack\s+of\s+\d+|multipack|carton)\b|شد|كرتون/i;
@@ -180,6 +180,134 @@ function resolveEffectiveFieldValue(
   };
 }
 
+export function evaluateFactoryBonusPackConsistency(
+  card: OfferContractV3Record,
+  effectiveMfgPackCount: number | null,
+  rawCombinedPromoAndTitle: string
+): {
+  isValid: boolean;
+  isHeterogeneous: boolean;
+  notes: string[];
+} {
+  const paid = card.quantity_and_promo.factory_bonus_paid_qty;
+  const free = card.quantity_and_promo.factory_bonus_free_qty;
+  const mfgPack = effectiveMfgPackCount;
+
+  // 1. Evidence check: must have source packaging evidence or printed text bonus markings
+  const hasLedgerBonusSupport = card.evidence_ledger.some(
+    (entry) =>
+      POSITIVE_PACKAGING_EVIDENCE_TYPES.has(entry.evidence_type) &&
+      (entry.confidence === 'high' || entry.confidence === 'medium') &&
+      !CHECKOUT_PROMO_PHRASE_REGEX.test(entry.original_source_evidence || '') &&
+      (entry.target_field.includes('factory_bonus') ||
+        entry.target_field.includes('manufacturer_pack_count') ||
+        POSITIVE_BONUS_PACK_TEXT_REGEX.test(entry.original_source_evidence || ''))
+  );
+  const hasRawTextBonusSupport =
+    POSITIVE_BONUS_PACK_TEXT_REGEX.test(rawCombinedPromoAndTitle) &&
+    !CHECKOUT_PROMO_PHRASE_REGEX.test(rawCombinedPromoAndTitle);
+
+  if (!hasLedgerBonusSupport && !hasRawTextBonusSupport) {
+    return {
+      isValid: false,
+      isHeterogeneous: false,
+      notes: [
+        'factory_bonus_pack requires non-checkout source packaging evidence in evidence_ledger[] or printed text.'
+      ]
+    };
+  }
+
+  // Basic sanity on paid and free numbers
+  if (paid === null || free === null || paid < 1 || free < 1 || mfgPack === null || mfgPack < 1) {
+    return {
+      isValid: false,
+      isHeterogeneous: false,
+      notes: [
+        'factory_bonus_pack requires numeric paid >= 1, free >= 1, and manufacturer_pack_count >= 1.'
+      ]
+    };
+  }
+
+  // 2. Check for heterogeneous composition: distinct physical products in sub_items
+  const subItems = card.sub_items || [];
+  if (subItems.length >= 2) {
+    const primaryItem = subItems[0];
+    const bonusItems = subItems.slice(1);
+
+    const primaryName = normalizeTokenText(`${primaryItem.product_name_en || ''} ${primaryItem.product_name_ar || ''}`);
+    const primaryUnit = canonicalizeUnit(primaryItem.each_size_unit) || (primaryItem.each_size_unit || '').toLowerCase().trim();
+
+    // Check if any bonus sub-item represents a distinct physical product (different name or incompatible unit)
+    const hasDistinctProduct = bonusItems.some((b) => {
+      const bonusName = normalizeTokenText(`${b.product_name_en || ''} ${b.product_name_ar || ''}`);
+      const bonusUnit = canonicalizeUnit(b.each_size_unit) || (b.each_size_unit || '').toLowerCase().trim();
+      const distinctName = Boolean(bonusName && primaryName && bonusName !== primaryName);
+      const distinctUnit = Boolean(bonusUnit && primaryUnit && bonusUnit !== primaryUnit);
+      return distinctName || distinctUnit;
+    });
+
+    if (hasDistinctProduct) {
+      // For heterogeneous bundles:
+      // - Primary product's packaging count must match paid quantity: primaryItem.manufacturer_pack_count === paid and mfgPack === paid
+      // - Bonus item(s) packaging count must account for free quantity: sum(bonusItems.manufacturer_pack_count) === free
+      // - Neither sub-item carries an independent price tier (the promo price applies to the bundle)
+      const primaryCount = primaryItem.manufacturer_pack_count ?? mfgPack;
+      const bonusCountTotal = bonusItems.reduce((acc, b) => acc + (b.manufacturer_pack_count ?? 1), 0);
+      const hasIndependentPrices = subItems.some(
+        (s) => s.independent_promo_price !== null && s.independent_promo_price !== undefined
+      );
+
+      const primaryConsistent = primaryCount === paid && mfgPack === paid;
+      const bonusConsistent = bonusCountTotal === free;
+
+      if (primaryConsistent && bonusConsistent && !hasIndependentPrices) {
+        return {
+          isValid: true,
+          isHeterogeneous: true,
+          notes: []
+        };
+      }
+
+      const conflictNotes: string[] = [];
+      if (!primaryConsistent) {
+        conflictNotes.push(
+          `Heterogeneous bonus pack primary pack count (${primaryCount}/${mfgPack}) does not match paid quantity (${paid}).`
+        );
+      }
+      if (!bonusConsistent) {
+        conflictNotes.push(
+          `Heterogeneous bonus pack bonus items count (${bonusCountTotal}) does not match free quantity (${free}).`
+        );
+      }
+      if (hasIndependentPrices) {
+        conflictNotes.push('Heterogeneous bonus pack contains independent prices on sub-items.');
+      }
+      return {
+        isValid: false,
+        isHeterogeneous: true,
+        notes: conflictNotes
+      };
+    }
+  }
+
+  // 3. Homogeneous bonus pack: paid + free must equal mfgPack
+  if (paid + free === mfgPack) {
+    return {
+      isValid: true,
+      isHeterogeneous: false,
+      notes: []
+    };
+  }
+
+  return {
+    isValid: false,
+    isHeterogeneous: false,
+    notes: [
+      `Homogeneous factory_bonus_pack arithmetic mismatch: paid (${paid}) + free (${free}) !== manufacturer_pack_count (${mfgPack}).`
+    ]
+  };
+}
+
 /**
  * Normalizes a V3 offer card without overwriting `evidence_ledger[].extracted_value`
  * or `original_source_evidence`, and evaluates domain, price/currency, EN/AR quantity,
@@ -190,11 +318,25 @@ export function normalizeV3OfferCard(card: OfferContractV3Record): {
   conflictCodes: V3ConflictCode[];
   notes: string[];
 } {
+  const isCompoundIndependentlyPriced =
+    Array.isArray(card.sub_items) &&
+    card.sub_items.length >= 2 &&
+    card.sub_items.every(
+      (s) => typeof s.independent_promo_price === 'number' && s.independent_promo_price > 0
+    );
+
   const conflicts = new Set<V3ConflictCode>(
-    (card.evidence_conflicts || []).filter((code) => code !== 'CURRENCY_UNVERIFIED_OR_CONFLICT')
+    (card.evidence_conflicts || []).filter(
+      (code) =>
+        code !== 'CURRENCY_UNVERIFIED_OR_CONFLICT' &&
+        (!isCompoundIndependentlyPriced || code !== 'PRICE_ROLE_AMBIGUOUS')
+    )
   );
   for (const pc of card.pricing.price_conflict_flags || []) {
-    if (pc !== 'CURRENCY_UNVERIFIED_OR_CONFLICT') {
+    if (
+      pc !== 'CURRENCY_UNVERIFIED_OR_CONFLICT' &&
+      (!isCompoundIndependentlyPriced || pc !== 'PRICE_ROLE_AMBIGUOUS')
+    ) {
       conflicts.add(pc);
     }
   }
@@ -209,7 +351,7 @@ export function normalizeV3OfferCard(card: OfferContractV3Record): {
   const normalizedCurrency = 'SAR';
 
   // 1. Price & currency integrity (§4)
-  if (effectivePromoPrice === null || !(effectivePromoPrice > 0)) {
+  if (!isCompoundIndependentlyPriced && (effectivePromoPrice === null || !(effectivePromoPrice > 0))) {
     conflicts.add('PRICE_ROLE_AMBIGUOUS');
     notes.push('Promotional price is missing or non-positive.');
   }
@@ -446,32 +588,17 @@ export function normalizeV3OfferCard(card: OfferContractV3Record): {
     }
   }
 
-  // Factory bonus pack (e.g., 5+1 Free) MUST NOT self-verify without arithmetic consistency + source packaging evidence
+  // Factory bonus pack (homogeneous e.g. 5+1 Free, or heterogeneous e.g. Oil 2s + Tuna Free)
+  // MUST NOT self-verify without arithmetic consistency + source packaging evidence
   if (effectiveSaleBasis === 'factory_bonus_pack') {
-    const paid = card.quantity_and_promo.factory_bonus_paid_qty;
-    const free = card.quantity_and_promo.factory_bonus_free_qty;
-    const mfgPack = effectiveMfgPackCount;
-    const arithmeticValid =
-      paid !== null && free !== null && paid >= 1 && free >= 1 && mfgPack !== null && paid + free === mfgPack;
-
-    const hasLedgerBonusSupport = card.evidence_ledger.some(
-      (entry) =>
-        POSITIVE_PACKAGING_EVIDENCE_TYPES.has(entry.evidence_type) &&
-        (entry.confidence === 'high' || entry.confidence === 'medium') &&
-        !CHECKOUT_PROMO_PHRASE_REGEX.test(entry.original_source_evidence || '') &&
-        (entry.target_field.includes('factory_bonus') ||
-          entry.target_field.includes('manufacturer_pack_count') ||
-          POSITIVE_BONUS_PACK_TEXT_REGEX.test(entry.original_source_evidence || ''))
+    const bonusCheck = evaluateFactoryBonusPackConsistency(
+      card,
+      effectiveMfgPackCount,
+      rawCombinedPromoAndTitle
     );
-    const hasRawTextBonusSupport =
-      POSITIVE_BONUS_PACK_TEXT_REGEX.test(rawCombinedPromoAndTitle) &&
-      !CHECKOUT_PROMO_PHRASE_REGEX.test(rawCombinedPromoAndTitle);
-
-    if (!arithmeticValid || (!hasLedgerBonusSupport && !hasRawTextBonusSupport)) {
+    if (!bonusCheck.isValid) {
       conflicts.add('PROMO_QTY_VS_MFG_PACK_CONFLICT');
-      notes.push(
-        'factory_bonus_pack requires valid paid+free sum and non-checkout source packaging evidence in evidence_ledger[] or printed text.'
-      );
+      notes.push(...bonusCheck.notes);
     }
   }
 
@@ -951,15 +1078,14 @@ export function decomposeV3OfferCard(rawCard: OfferContractV3Record): V3Decompos
   const domain = normalizedCard.non_grocery_specs.domain;
   const rejectionReasons: string[] = [...notes];
 
-  if (normalizedCard.non_grocery_specs.excluded_from_default_grocery_feed) {
-    const hasNonGroceryNote = rejectionReasons.some((r) => /non[-_\s]?grocery|excluded/i.test(r));
-    if (!hasNonGroceryNote) {
-      rejectionReasons.push(
-        `Non-grocery exclusion: domain '${domain || 'other_non_grocery'}' is excluded from the default consumer grocery feed.`
-      );
-    }
-  }
-  if (normalizedCard.pricing.promo_price === null) {
+  const isCompoundIndependentlyPriced =
+    Array.isArray(normalizedCard.sub_items) &&
+    normalizedCard.sub_items.length >= 2 &&
+    normalizedCard.sub_items.every(
+      (s) => typeof s.independent_promo_price === 'number' && s.independent_promo_price > 0
+    );
+
+  if (normalizedCard.pricing.promo_price === null && !isCompoundIndependentlyPriced) {
     const hasPriceNote = rejectionReasons.some((r) => /promo_price|price/i.test(r));
     if (!hasPriceNote) {
       rejectionReasons.push('Missing promo price: a numeric SAR promo_price is required for publication.');
@@ -967,8 +1093,7 @@ export function decomposeV3OfferCard(rawCard: OfferContractV3Record): V3Decompos
   }
 
   const hasFactualPublicationConflict =
-    normalizedCard.pricing.promo_price === null ||
-    normalizedCard.non_grocery_specs.excluded_from_default_grocery_feed ||
+    (normalizedCard.pricing.promo_price === null && !isCompoundIndependentlyPriced) ||
     conflictCodes.some((code) => FACTUAL_PUBLICATION_CONFLICT_CODES.has(code));
 
   if (hasFactualPublicationConflict) {
@@ -1010,6 +1135,22 @@ export function decomposeV3OfferCard(rawCard: OfferContractV3Record): V3Decompos
     };
   }
 
+  // Factory bonus packs (both homogeneous and heterogeneous) are single bundled promotions;
+  // they must NOT decompose into independent child offers
+  if (normalizedCard.quantity_and_promo.sale_basis === 'factory_bonus_pack') {
+    return {
+      parent_source_offer_id: parentId,
+      decomposed: false,
+      decomposition_basis: null,
+      parent_offer_retention_mode: 'unsplit_single_sku',
+      children: [],
+      unresolved_sub_items: [],
+      rejection_reasons: [],
+      conflict_codes: [],
+      normalized_card: normalizedCard
+    };
+  }
+
   // Single-SKU confirmed cards do not fan out into multi-child decompositions
   if (normalizedCard.assortment.status === 'confirmed_single_sku') {
     return {
@@ -1047,9 +1188,7 @@ export function decomposeV3OfferCard(rawCard: OfferContractV3Record): V3Decompos
       parent_source_offer_id: parentId,
       decomposed: false,
       decomposition_basis: null,
-      parent_offer_retention_mode: normalizedCard.non_grocery_specs.excluded_from_default_grocery_feed
-        ? 'quarantined_do_not_publish'
-        : 'unsplit_non_catalog_candidate',
+      parent_offer_retention_mode: 'unsplit_non_catalog_candidate',
       children: [],
       unresolved_sub_items: normalizedCard.sub_items,
       rejection_reasons: rejectionReasons,

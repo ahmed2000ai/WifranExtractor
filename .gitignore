@@ -1,23 +1,52 @@
+# ==================================================
+# WIFRAN OFFERS EXTRACTOR — MVP v1.0.0
+# ==================================================
+
 # Environment & Secrets
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
+!.env.local.example
 keys/
+credentials/
+secrets/
 Supabase.txt
+*service-account*.json
+*service_account*.json
+*serviceAccount*.json
 
 # Local Processing, Leaflets & Large Extracts
+Extracts/
+Extracts_QA/
+Leaflets/
+workspaces_uat/
+*.pdf
+ocr-test-output/
+json/
+metadata/
 
 # Dependencies & Python Runtimes
 node_modules/
 .ml-runtime/
 venv/
 .venv/
+__pycache__/
+*.pyc
+*.pyo
 
 # Build caches & outputs
 dist/
 out/
+build/
+release/
 *.tsbuildinfo
 electron.vite.config.*.mjs
+coverage/
+.vitest/
+.next/
+.cache/
 
 # Local debug & temporary files
 files.txt
@@ -25,27 +54,59 @@ scratch-*.js
 test-*.ts
 test_query.ts
 mistral-ocr-test.json
+temp/
+tmp/
+*.tmp
+*.log
 
 # System files
 .DS_Store
 Thumbs.db
+desktop.ini
 
-# Testing Backups
+# Testing & Database Backups
 My_Backups/
+backups/
+*.dump
+*.backup
+*.bak
+*.sql.gz
 
 # Temporary files and test data
-temp/
-tmp/
 test-fixtures/
 tests/
 training_data/
 training-data/
-workspaces_uat/
-Extracts/
-Extracts_QA/
-Leaflets/
-*.pdf
-ocr-test-output/
-release/
-json/
-metadata/
+
+# IDE and editor temporary files
+*.swp
+*.swo
+*.suo
+*.user
+
+# Package manager debug logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Generated benchmark and UAT artifacts
+benchmark_results/
+dist-benchmarks/
+benchmarks/b1-prompt-optimization-ab/
+benchmarks/b1-prompt-review-export/
+benchmarks/b1-schema-feasibility/
+benchmarks/lulu-makkah-400dpi-comparison/
+benchmarks/lulu-makkah-flash-vertex-cost/
+benchmarks/prime-three-page-resolution-20261122/
+
+# Runtime-generated metadata and export mappings
+data/confirmed-leaflet-metadata/
+exports/offer-image-ref-map.json
+
+# Local benchmark results
+scripts/hydrogen-flex-canary-results.json
+scripts/hydrogen-flex-test-results.json
+
+# Local editor settings
+.vscode/

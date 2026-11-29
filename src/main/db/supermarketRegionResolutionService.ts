@@ -158,7 +158,7 @@ export async function ensureConfirmedSupermarketExistsInDb(
     ? rawSlug
     : toAsciiSlug(descriptor.name_en || descriptor.name_ar || id)
   const targetNameEn = (descriptor.name_en || '').trim() || titleCase(targetSlug.replace(/-/g, ' '))
-  const targetNameAr = (descriptor.name_ar || '').trim() || targetNameEn
+  const targetNameAr = (descriptor.name_ar || '').trim()
 
   const { data: idRows, error: idErr } = await supabase
     .from('supermarkets')
@@ -196,6 +196,12 @@ export async function ensureConfirmedSupermarketExistsInDb(
       name_ar: slugRows[0].name_ar || targetNameAr,
       created: false
     }
+  }
+
+  if (!targetNameAr) {
+    throw new Error(
+      `RETAILER_ARABIC_NAME_REQUIRED: Supermarket '${targetNameEn}' (${targetSlug}) requires an Arabic name (name_ar) before creating a new database record. Complete Arabic Supermarket Name in Step 3A Leaflet Metadata and save before publishing.`
+    )
   }
 
   const newRecord = {

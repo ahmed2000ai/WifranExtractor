@@ -8,6 +8,7 @@ describe('selectDisplayUnitPriceBasis', () => {
       totalContentValue: 185,
       totalContentUnit: 'g',
       comparisonEligible: true,
+      itemDomain: 'grocery',
       minDisplayUnitPriceSar: 0.50
     });
     expect(result.show_display_unit_price).toBe(true);
@@ -23,7 +24,8 @@ describe('selectDisplayUnitPriceBasis', () => {
       offerPrice: 5,
       totalContentValue: 1000,
       totalContentUnit: 'ml', // equivalent to 1L base
-      comparisonEligible: true
+      comparisonEligible: true,
+      itemDomain: 'grocery'
     });
     expect(result.show_display_unit_price).toBe(true);
     expect(result.display_unit_basis_value).toBe(100);
@@ -31,17 +33,29 @@ describe('selectDisplayUnitPriceBasis', () => {
     expect(result.display_unit_price).toBe(0.50);
   });
 
-  it('Fairy 730ml 1+1 chooses 100ml', () => {
-    const result = selectDisplayUnitPriceBasis({
+  it('grocery 730ml 1+1 chooses 100ml while household detergent suppresses unit price', () => {
+    const groceryResult = selectDisplayUnitPriceBasis({
       offerPrice: 10,
       totalContentValue: 1460,
       totalContentUnit: 'ml',
-      comparisonEligible: true
+      comparisonEligible: true,
+      itemDomain: 'grocery'
     });
-    expect(result.show_display_unit_price).toBe(true);
-    expect(result.display_unit_basis_value).toBe(100);
-    expect(result.display_unit_basis_unit).toBe('ml');
-    expect(result.display_unit_price).toBe(0.68); // (10 * 100) / 1460 = 0.6849 -> 0.68
+    expect(groceryResult.show_display_unit_price).toBe(true);
+    expect(groceryResult.display_unit_basis_value).toBe(100);
+    expect(groceryResult.display_unit_basis_unit).toBe('ml');
+    expect(groceryResult.display_unit_price).toBe(0.68); // (10 * 100) / 1460 = 0.6849 -> 0.68
+
+    const householdResult = selectDisplayUnitPriceBasis({
+      offerPrice: 10,
+      totalContentValue: 1460,
+      totalContentUnit: 'ml',
+      comparisonEligible: true,
+      itemDomain: 'household'
+    });
+    expect(householdResult.show_display_unit_price).toBe(false);
+    expect(householdResult.display_unit_price).toBeNull();
+    expect(householdResult.hidden_reason).toBe('non_grocery_item');
   });
 
   it('rice 10kg chooses 1kg', () => {
@@ -49,7 +63,8 @@ describe('selectDisplayUnitPriceBasis', () => {
       offerPrice: 45,
       totalContentValue: 10,
       totalContentUnit: 'kg',
-      comparisonEligible: true
+      comparisonEligible: true,
+      itemDomain: 'grocery'
     });
     expect(result.show_display_unit_price).toBe(true);
     expect(result.display_unit_basis_value).toBe(1);
@@ -62,7 +77,8 @@ describe('selectDisplayUnitPriceBasis', () => {
       offerPrice: 15,
       totalContentValue: 30,
       totalContentUnit: 'pieces',
-      comparisonEligible: true
+      comparisonEligible: true,
+      itemDomain: 'grocery'
     });
     expect(result.show_display_unit_price).toBe(true);
     expect(result.display_unit_basis_value).toBe(1);
@@ -72,12 +88,13 @@ describe('selectDisplayUnitPriceBasis', () => {
     expect(result.display_unit_price_label_ar).toBe('0.50 ر.س / قطعة');
   });
 
-  it('100 tissues chooses 10 pieces', () => {
+  it('100 grocery pieces chooses 10 pieces while household tissues suppress display unit price', () => {
     const result = selectDisplayUnitPriceBasis({
       offerPrice: 10,
       totalContentValue: 100,
       totalContentUnit: 'pieces',
-      comparisonEligible: true
+      comparisonEligible: true,
+      itemDomain: 'grocery'
     });
     expect(result.show_display_unit_price).toBe(true);
     expect(result.display_unit_basis_value).toBe(10);
@@ -85,6 +102,17 @@ describe('selectDisplayUnitPriceBasis', () => {
     expect(result.display_unit_price).toBe(1.00); // 10 / 10 = 1.00
     expect(result.display_unit_price_label_en).toBe('SAR 1.00 / 10 pieces');
     expect(result.display_unit_price_label_ar).toBe('1.00 ر.س / 10 قطع');
+
+    const householdResult = selectDisplayUnitPriceBasis({
+      offerPrice: 10,
+      totalContentValue: 100,
+      totalContentUnit: 'pieces',
+      comparisonEligible: true,
+      itemDomain: 'household'
+    });
+    expect(householdResult.show_display_unit_price).toBe(false);
+    expect(householdResult.display_unit_price).toBeNull();
+    expect(householdResult.hidden_reason).toBe('non_grocery_item');
   });
 
   it('comparison_eligible=false hides display unit price', () => {
@@ -114,10 +142,23 @@ describe('selectDisplayUnitPriceBasis', () => {
       offerPrice: 10,
       totalContentValue: 100,
       totalContentUnit: 'meters',
-      comparisonEligible: true
+      comparisonEligible: true,
+      itemDomain: 'grocery'
     });
     expect(result.show_display_unit_price).toBe(false);
     expect(result.hidden_reason).toBe('unsupported_unit');
+  });
+
+  it('unknown/omitted itemDomain suppresses display unit price', () => {
+    const result = selectDisplayUnitPriceBasis({
+      offerPrice: 10,
+      totalContentValue: 100,
+      totalContentUnit: 'g',
+      comparisonEligible: true
+    });
+    expect(result.show_display_unit_price).toBe(false);
+    expect(result.display_unit_price).toBeNull();
+    expect(result.hidden_reason).toBe('unknown_product_domain');
   });
 
   it('electronics hides display unit price', () => {

@@ -129,12 +129,15 @@ export async function analyzeOfferCatalogCandidates(options?: {
       image_url,
       image_path,
       contract_v2,
-      supermarket_id
+      source_id,
+      offer_sources!inner (
+        supermarket_id
+      )
     `)
     .eq('status', 'published')
 
   if (options?.supermarketId) {
-    query = query.eq('supermarket_id', options.supermarketId)
+    query = query.eq('offer_sources.supermarket_id', options.supermarketId)
   }
   if (options?.offerIds && options.offerIds.length > 0) {
     query = query.in('id', options.offerIds)
@@ -222,7 +225,7 @@ export async function analyzeOfferCatalogCandidates(options?: {
     const eachSizeVal = offer.each_size_value != null ? Number(offer.each_size_value) : null
     const eachSizeUnit = offer.each_size_unit || null
     const innerPack = offer.inner_pack_count != null ? Number(offer.inner_pack_count) : null
-    const saleUnit = offer.sale_unit_type || 'each'
+    const saleUnit = offer.sale_unit_type || null
 
     // Classify ambiguity
     const ambiguity = classifyOfferAmbiguity({
@@ -447,7 +450,7 @@ export async function approveCatalogProductCandidates(
       const eachSizeVal = o.each_size_value != null ? Number(o.each_size_value) : null
       const eachSizeUnit = o.each_size_unit || null
       const innerPack = o.inner_pack_count != null ? Number(o.inner_pack_count) : null
-      const saleUnit = o.sale_unit_type || 'each'
+      const saleUnit = o.sale_unit_type || null
 
       k = buildCanonicalProductKey({
         brandName,
@@ -482,7 +485,7 @@ export async function approveCatalogProductCandidates(
     const eachSizeVal = repOffer.each_size_value != null ? Number(repOffer.each_size_value) : null
     const eachSizeUnit = repOffer.each_size_unit || null
     const innerPack = repOffer.inner_pack_count != null ? Number(repOffer.inner_pack_count) : null
-    const saleUnit = repOffer.sale_unit_type || 'each'
+    const saleUnit = repOffer.sale_unit_type || null
 
     const itemNameComplete = buildItemNameComplete({
       brandName,

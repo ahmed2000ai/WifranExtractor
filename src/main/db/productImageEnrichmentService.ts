@@ -419,14 +419,14 @@ export async function exportProductsForImageSearch(
   if (includeUnresolved) {
     let offerQuery = supabase
       .from('offers')
-      .select('id, source_offer_id, title_en, title_ar, sale_unit_type, each_size_value, each_size_unit, inner_pack_count, contract_v2, status, supermarket_id')
+      .select('id, source_offer_id, title_en, title_ar, sale_unit_type, each_size_value, each_size_unit, inner_pack_count, status, offer_sources!inner(supermarket_id)')
       .is('product_id', null)
 
     if (options?.offerIds && options.offerIds.length > 0) {
       offerQuery = offerQuery.in('id', options.offerIds)
     }
     if (options?.supermarketId) {
-      offerQuery = offerQuery.eq('supermarket_id', options.supermarketId)
+      offerQuery = offerQuery.eq('offer_sources.supermarket_id', options.supermarketId)
     }
     if (options?.sourcePrefix) {
       offerQuery = offerQuery.ilike('source_offer_id', `${options.sourcePrefix}%`)
@@ -460,7 +460,7 @@ export async function exportProductsForImageSearch(
           each_size_value: o.each_size_value,
           each_size_unit: o.each_size_unit,
           inner_pack_count: o.inner_pack_count,
-          contract_v2: o.contract_v2,
+          contract_v2: (o as any).contract_v2,
           formatted
         })
       }
@@ -1504,12 +1504,11 @@ export async function uploadApprovedProductImagesToDb(
           primaryImageId = insertedImg.id
         }
 
-        // Update products.approved_primary_image_id
+        // Update products.approved_primary_image_id (single authoritative pointer)
         const { error: prodUpdateErr } = await supabase
           .from('products')
           .update({
-            approved_primary_image_id: primaryImageId,
-            default_image_url: publicUrl
+            approved_primary_image_id: primaryImageId
           })
           .eq('id', productId)
 

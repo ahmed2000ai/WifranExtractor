@@ -60,7 +60,13 @@ export function createGuardedStorageAdapter(context: DatabaseContext): StorageLi
         limit: 5,
         search: fileName
       })
-      if (error || !Array.isArray(data)) return false
+      if (error) {
+        if (isTransientStorageError(error.message || error)) {
+          throw new Error(error.message || 'Transient storage list failure')
+        }
+        return false
+      }
+      if (!Array.isArray(data)) return false
       return data.some((entry) => entry.name === fileName)
     },
     uploadObject: async ({ bucket, objectPath, buffer, contentType }) => {
@@ -145,6 +151,84 @@ export function buildContentAddressedStoragePath(params: {
   return `${params.scopePrefix}/sha256/${digest.slice(0, 2)}/${digest}.${ext}`
 }
 
+export const STORAGE_TRANSIENT_MAX_RETRIES = 2
+export const DEFAULT_STORAGE_RETRY_BASE_DELAY_MS = 500
+
+export interface StorageRetryOptions {
+  maxRetries?: number
+  baseDelayMs?: number
+  sleep?: (ms: number) => Promise<void>
+}
+
+export function isTransientStorageError(errorOrMessage: unknown): boolean {
+  const msg =
+    typeof errorOrMessage === 'string'
+      ? errorOrMessage
+      : errorOrMessage instanceof Error
+        ? errorOrMessage.message
+        : String((errorOrMessage as any)?.message ?? errorOrMessage ?? '')
+  const lower = msg.toLowerCase()
+  if (!lower) return false
+  return (
+    lower.includes('too many connections') ||
+    lower.includes('remaining connection slots') ||
+    lower.includes('connection pool') ||
+    lower.includes('max clients') ||
+    lower.includes('connection limit') ||
+    lower.includes('429') ||
+    lower.includes('too many requests') ||
+    lower.includes('rate limit') ||
+    lower.includes('throttl') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504') ||
+    lower.includes('bad gateway') ||
+    lower.includes('service unavailable') ||
+    lower.includes('gateway timeout') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('try again') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('socket hang up') ||
+    lower.includes('fetch failed') ||
+    lower.includes('timeout')
+  )
+}
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms))
+
+export async function withStorageTransientRetry<T>(
+  operation: () => Promise<T>,
+  options?: StorageRetryOptions
+): Promise<T> {
+  const maxRetries = Math.min(
+    STORAGE_TRANSIENT_MAX_RETRIES,
+    Math.max(0, options?.maxRetries ?? STORAGE_TRANSIENT_MAX_RETRIES)
+  )
+  const baseDelayMs = Math.max(0, options?.baseDelayMs ?? DEFAULT_STORAGE_RETRY_BASE_DELAY_MS)
+  const sleep = options?.sleep ?? defaultSleep
+
+  let lastError: unknown
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await operation()
+    } catch (err: unknown) {
+      lastError = err
+      if (!isTransientStorageError(err) || attempt >= maxRetries) {
+        throw err
+      }
+      const delayMs = baseDelayMs * Math.pow(2, attempt)
+      if (delayMs > 0) {
+        await sleep(delayMs)
+      }
+    }
+  }
+  throw lastError
+}
+
 export async function stageContentAddressedUpload(params: {
   adapter: StorageLifecycleAdapter
   bucket: string
@@ -153,6 +237,7 @@ export async function stageContentAddressedUpload(params: {
   scopePrefix: 'offers' | 'products'
   extension?: string
   contentType?: string
+  retryOptions?: StorageRetryOptions
 }): Promise<StagedUploadOutcome | null> {
   let buf: Buffer | null = params.buffer || null
   if (!buf && params.localFilePath) {
@@ -176,40 +261,78 @@ export async function stageContentAddressedUpload(params: {
         ? 'image/jpeg'
         : 'image/webp')
 
-  const alreadyExists = await params.adapter.objectExists(params.bucket, objectPath)
-  if (alreadyExists) {
-    return {
-      bucket: params.bucket,
-      objectPath,
-      contentSha256,
-      publicUrl: params.adapter.getPublicUrl(params.bucket, objectPath),
-      ownershipMode: 'reused_existing',
-      storageState: 'staged',
-      byteSize: buf.length,
-      contentType
-    }
-  }
-
-  const uploadRes = await params.adapter.uploadObject({
-    bucket: params.bucket,
-    objectPath,
-    buffer: buf,
-    contentType
-  })
-  if (uploadRes.error) {
-    throw new Error(`STORAGE_STAGED_UPLOAD_FAILED: ${uploadRes.error}`)
-  }
-
-  return {
+  const makeReusedOutcome = (): StagedUploadOutcome => ({
     bucket: params.bucket,
     objectPath,
     contentSha256,
     publicUrl: params.adapter.getPublicUrl(params.bucket, objectPath),
-    ownershipMode: 'exclusive_created',
+    ownershipMode: 'reused_existing',
     storageState: 'staged',
-    byteSize: buf.length,
+    byteSize: buf!.length,
     contentType
+  })
+
+  const alreadyExists = await withStorageTransientRetry(
+    () => params.adapter.objectExists(params.bucket, objectPath),
+    params.retryOptions
+  )
+  if (alreadyExists) {
+    return makeReusedOutcome()
   }
+
+  const maxRetries = Math.min(
+    STORAGE_TRANSIENT_MAX_RETRIES,
+    Math.max(0, params.retryOptions?.maxRetries ?? STORAGE_TRANSIENT_MAX_RETRIES)
+  )
+  const baseDelayMs = Math.max(0, params.retryOptions?.baseDelayMs ?? DEFAULT_STORAGE_RETRY_BASE_DELAY_MS)
+  const sleep = params.retryOptions?.sleep ?? defaultSleep
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    let errMsg: string | null = null
+    try {
+      const uploadRes = await params.adapter.uploadObject({
+        bucket: params.bucket,
+        objectPath,
+        buffer: buf,
+        contentType
+      })
+      if (!uploadRes.error) {
+        return {
+          bucket: params.bucket,
+          objectPath,
+          contentSha256,
+          publicUrl: params.adapter.getPublicUrl(params.bucket, objectPath),
+          ownershipMode: 'exclusive_created',
+          storageState: 'staged',
+          byteSize: buf.length,
+          contentType
+        }
+      }
+      errMsg = uploadRes.error
+    } catch (uploadErr: unknown) {
+      errMsg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr)
+    }
+
+    if (!isTransientStorageError(errMsg) || attempt >= maxRetries) {
+      throw new Error(`STORAGE_STAGED_UPLOAD_FAILED: ${errMsg}`)
+    }
+
+    const delayMs = baseDelayMs * Math.pow(2, attempt)
+    if (delayMs > 0) {
+      await sleep(delayMs)
+    }
+
+    // Safely verify object existence before retrying an uncertain upload
+    const existsAfterFailure = await withStorageTransientRetry(
+      () => params.adapter.objectExists(params.bucket, objectPath),
+      params.retryOptions
+    )
+    if (existsAfterFailure) {
+      return makeReusedOutcome()
+    }
+  }
+
+  throw new Error('STORAGE_STAGED_UPLOAD_FAILED: Exhausted upload retries')
 }
 
 /**

@@ -750,7 +750,8 @@ export function validateCatalogMatchingWithPackageSafeguards(
   const prodSizeUnit = candidateProduct.each_size_unit ? String(candidateProduct.each_size_unit).toLowerCase() : null
   const prodPack = candidateProduct.inner_pack_count != null ? Number(candidateProduct.inner_pack_count) : 1
 
-  // 2. Multipack bundle: allows referencing underlying product without creating fictional manufacturer SKUs
+  // 2. Multipack bundle: allows matching an existing verified identical multipack SKU
+  // OR (for non-pack promotional bundles) referencing an underlying single-piece SKU without inventing fictional SKUs
   if (analysis.configurationKind === 'multipack_bundle') {
     const requiredUnit = analysis.catalogMatchingPolicy.underlyingProductRequirements
     if (requiredUnit && prodSizeVal != null && prodSizeUnit) {
@@ -761,7 +762,19 @@ export function validateCatalogMatchingWithPackageSafeguards(
         prodSizeUnit
       )
 
-      if (unitCompat.isCompatible && prodPack === 1) {
+      if (unitCompat.isCompatible && prodPack > 1 && prodPack === analysis.physicalPackage.packCount) {
+        return {
+          isCompatible: true,
+          status: 'verified_compatible',
+          reason: `Verified manufacturer multipack (${analysis.physicalPackage.packCount} x ${requiredUnit.requiredNominalSizeValue}${requiredUnit.requiredNominalSizeUnit}) matches catalog product #${candidateProduct.id}.`
+        }
+      }
+
+      const rawSaleUnit = String(offerInput.sale_unit_type || offerInput.saleUnitType || '')
+        .toLowerCase()
+        .trim()
+      const isExplicitManufacturerPack = rawSaleUnit === 'pack'
+      if (!isExplicitManufacturerPack && unitCompat.isCompatible && prodPack === 1) {
         return {
           isCompatible: true,
           status: 'bundle_underlying_compatible',

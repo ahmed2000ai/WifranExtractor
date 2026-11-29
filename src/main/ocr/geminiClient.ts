@@ -17,101 +17,133 @@ for (const p of envPaths) {
   loadDotenv({ path: p });
 }
 
-let cachedClient: GoogleGenAI | null = null;
-let cachedClientMode: string | null = null;
+let cachedDeveloperClient: GoogleGenAI | null = null;
+let cachedDeveloperClientKey: string | null = null;
+let cachedVertexClient: GoogleGenAI | null = null;
+let cachedVertexClientMode: string | null = null;
 
 export function getGeminiApiKey(): string {
   const config = loadEnvConfig();
   return (
+    process.env.GEMINI_DEVELOPER_API_KEY ||
     process.env.GEMINI_API_KEY ||
     (config as any).gemini?.apiKey ||
     ''
   );
 }
 
-export function isVertexAiConfigured(): boolean {
-  const creds = process.env.GOOGLE_APPLICATION_CREDENTIALS;
-  const project = process.env.GCP_PROJECT_ID;
-  return Boolean(creds && project);
+/**
+ * Resolves the absolute path to GOOGLE_APPLICATION_CREDENTIALS service account file if configured.
+ */
+export function resolveVertexCredentialsPath(): string | null {
+  const credsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (!credsPath) return null;
+  const resolved = isAbsolute(credsPath) ? credsPath : resolve(process.cwd(), credsPath);
+  return existsSync(resolved) ? resolved : null;
 }
 
-export function isGeminiConfigured(): boolean {
-  if (isVertexAiConfigured()) return true;
+/**
+ * Checks whether Vertex AI is fully configured with a valid project ID and existing credentials file.
+ */
+export function isVertexAiConfigured(): boolean {
+  const projectId = process.env.GCP_PROJECT_ID;
+  const creds = resolveVertexCredentialsPath();
+  return Boolean(projectId && creds);
+}
+
+/**
+ * Checks whether Gemini Developer API is configured with a non-placeholder API key.
+ */
+export function isGeminiDeveloperConfigured(): boolean {
   const key = getGeminiApiKey();
   return Boolean(key && !key.includes('your_actual_gemini_api_key_here'));
 }
 
-export function getGeminiClient(customApiKey?: string): GoogleGenAI {
+/**
+ * Checks whether any Gemini provider (Developer API or Vertex AI) is operational.
+ */
+export function isGeminiConfigured(): boolean {
+  if (isVertexAiConfigured()) return true;
+  return isGeminiDeveloperConfigured();
+}
+
+/**
+ * Returns a configured GoogleGenAI instance bound to Vertex AI Flex/Standard (global endpoint).
+ */
+export function getVertexAiClient(options?: { projectId?: string; location?: string }): GoogleGenAI {
   if (process.env.WIFRAN_OFFLINE_UAT === '1') {
     throw new Error('OFFLINE_UAT_GUARD: Live Gemini API network calls are strictly blocked in Offline UAT Mode.');
   }
-  const credsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
-  const projectId = process.env.GCP_PROJECT_ID;
-  const location = process.env.GCP_LOCATION || 'global';
-  const backendPreference = process.env.GEMINI_API_BACKEND; // Optional explicit override: 'developer' | 'vertex'
 
-  // 1. IF explicitly requested Developer API, or customApiKey provided
-  if (customApiKey || backendPreference === 'developer') {
-    const apiKey = customApiKey || getGeminiApiKey();
-    if (!apiKey || apiKey.includes('your_actual_gemini_api_key_here')) {
-      throw new Error('MISSING_GEMINI_API_KEY: Developer API backend requested but GEMINI_API_KEY is not configured.');
-    }
-    const cacheKey = `api_${apiKey}`;
-    if (cachedClient && cachedClientMode === cacheKey) {
-      return cachedClient;
-    }
-    cachedClient = new GoogleGenAI({ apiKey });
-    cachedClientMode = cacheKey;
-    return cachedClient;
+  const projectId = options?.projectId || process.env.GCP_PROJECT_ID;
+  const location = options?.location || process.env.GCP_LOCATION || 'global';
+  const credsPath = resolveVertexCredentialsPath();
+
+  if (!projectId || !credsPath) {
+    throw new Error(
+      `VERTEX_AI_NOT_CONFIGURED: Valid Google Cloud service account credentials file and GCP_PROJECT_ID are required. (GCP_PROJECT_ID=${projectId || 'MISSING'}, CREDS=${credsPath || 'NOT_FOUND'})`
+    );
   }
 
-  // 2. DEFAULT OPERATIONAL CONFIGURATION: Vertex AI via Service Account
-  if (credsPath && projectId) {
-    let resolvedCredsPath = credsPath;
-    if (!isAbsolute(resolvedCredsPath)) {
-      resolvedCredsPath = resolve(process.cwd(), resolvedCredsPath);
-      process.env.GOOGLE_APPLICATION_CREDENTIALS = resolvedCredsPath;
-    }
+  process.env.GOOGLE_APPLICATION_CREDENTIALS = credsPath;
+  process.env.GOOGLE_CLOUD_PROJECT = projectId;
+  process.env.GOOGLE_CLOUD_LOCATION = location;
 
-    if (!existsSync(resolvedCredsPath)) {
-      throw new Error(
-        `GOOGLE_APPLICATION_CREDENTIALS_NOT_FOUND: Service account key file not found at ${resolvedCredsPath}`
-      );
-    }
-
-    // Ensure Google Cloud environment variables for gauth
-    process.env.GOOGLE_CLOUD_PROJECT = projectId;
-    process.env.GOOGLE_CLOUD_LOCATION = location;
-
-    const cacheKey = `vertex_${projectId}_${location}`;
-    if (cachedClient && cachedClientMode === cacheKey) {
-      return cachedClient;
-    }
-
-    cachedClient = new GoogleGenAI({
-      vertexai: true,
-      project: projectId,
-      location: location,
-      ...({ vertexai: { project: projectId, location: location } } as any)
-    });
-    cachedClientMode = cacheKey;
-    return cachedClient;
+  const cacheKey = `vertex_${projectId}_${location}`;
+  if (cachedVertexClient && cachedVertexClientMode === cacheKey) {
+    return cachedVertexClient;
   }
 
-  // 3. Fallback to GEMINI_API_KEY if Vertex credentials are not present
-  const apiKey = getGeminiApiKey();
-  if (apiKey && !apiKey.includes('your_actual_gemini_api_key_here')) {
-    const cacheKey = `api_${apiKey}`;
-    if (cachedClient && cachedClientMode === cacheKey) {
-      return cachedClient;
-    }
-    cachedClient = new GoogleGenAI({ apiKey });
-    cachedClientMode = cacheKey;
-    return cachedClient;
+  cachedVertexClient = new GoogleGenAI({
+    vertexai: true,
+    project: projectId,
+    location: location,
+    httpOptions: {
+      timeout: 900000, // 15-minute queue timeout for Flex tier
+      retryOptions: { attempts: 1 } // Coordinated single Wifran retry policy
+    } as any
+  });
+  cachedVertexClientMode = cacheKey;
+  return cachedVertexClient;
+}
+
+/**
+ * Returns a configured GoogleGenAI instance bound to Gemini Developer API.
+ */
+export function getGeminiDeveloperClient(customApiKey?: string): GoogleGenAI {
+  if (process.env.WIFRAN_OFFLINE_UAT === '1') {
+    throw new Error('OFFLINE_UAT_GUARD: Live Gemini API network calls are strictly blocked in Offline UAT Mode.');
   }
 
-  // 3. ELSE -> Throw descriptive configuration error
-  throw new Error(
-    'MISSING_GEMINI_CONFIGURATION: Neither Vertex AI credentials (GOOGLE_APPLICATION_CREDENTIALS and GCP_PROJECT_ID) nor standard GEMINI_API_KEY were found. Please configure .env.local.'
-  );
+  const apiKey = customApiKey || getGeminiApiKey();
+  if (!apiKey || apiKey.includes('your_actual_gemini_api_key_here')) {
+    throw new Error(
+      'MISSING_GEMINI_DEVELOPER_API_KEY: Gemini Developer API key is required. Please configure GEMINI_DEVELOPER_API_KEY in .env.local or .env.'
+    );
+  }
+
+  const cacheKey = `dev_${apiKey}`;
+  if (cachedDeveloperClient && cachedDeveloperClientKey === cacheKey) {
+    return cachedDeveloperClient;
+  }
+
+  cachedDeveloperClient = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: 900000, // 15-minute queue timeout for Flex tier
+      retryOptions: { attempts: 1 } // Coordinated single Wifran retry policy
+    } as any
+  });
+  cachedDeveloperClientKey = cacheKey;
+  return cachedDeveloperClient;
+}
+
+/**
+ * Unified provider-aware client resolver.
+ */
+export function getGeminiClient(providerOrApiKey?: string): GoogleGenAI {
+  if (providerOrApiKey === 'vertex_ai' || (process.env.GEMINI_API_BACKEND === 'vertex' && isVertexAiConfigured())) {
+    return getVertexAiClient();
+  }
+  return getGeminiDeveloperClient(providerOrApiKey);
 }

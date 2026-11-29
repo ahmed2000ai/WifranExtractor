@@ -15,8 +15,12 @@ import { sharedBatchOrchestrationService } from '../batch/batchOrchestrationServ
 import { CatalogMatchingOrchestrator } from '../batch/catalogMatchingOrchestrator'
 import { CatalogPublicationService } from '../db/catalogPublicationService'
 import { getSupabaseAdminClient } from '../db/supabaseAdminClient'
-import { createGuardedPgClient, getGuardedSupabaseClient, type DatabaseContext } from '../db/databaseEnvironmentResolver'
+import { createGuardedPgClient, getGuardedSupabaseClient, resolveDatabaseConfig, type DatabaseContext } from '../db/databaseEnvironmentResolver'
 import { assessSchemaCompatibility } from '../db/schemaCompatibilityService'
+import {
+  computePublicationScopeDigest,
+  sharedScopedPublicationAuthorizationStore
+} from '../db/scopedPublicationAuthorization'
 import {
   getPublicationOperationDetails,
   listPublicationHistory,
@@ -34,6 +38,7 @@ import {
 
 export const sharedCatalogMatchingOrchestrator = new CatalogMatchingOrchestrator()
 export const sharedCatalogPublicationService = new CatalogPublicationService()
+const inFlightPublicationBatches = new Set<string>()
 
 function buildProgressEmitter(sender: Electron.WebContents, batchId: string) {
   const win = BrowserWindow.fromWebContents(sender)
@@ -69,8 +74,8 @@ export function registerCatalogMatchingIpcHandlers(): void {
         | {
             batchId: string
             mode?: 'full' | 'resume'
-            approvedByOperator: boolean
-            approvedMaxBudgetUsd: number
+            approvedByOperator?: boolean
+            approvedMaxBudgetUsd?: number | null
             flexTimeoutMs?: number
             targetDatabaseContext?: DatabaseContext
           }
@@ -80,19 +85,32 @@ export function registerCatalogMatchingIpcHandlers(): void {
           ? { batchId: rawInput, approvedByOperator: false, approvedMaxBudgetUsd: 0 }
           : rawInput
 
-      if (
-        !input?.approvedByOperator ||
-        typeof input.approvedMaxBudgetUsd !== 'number' ||
-        !Number.isFinite(input.approvedMaxBudgetUsd) ||
-        input.approvedMaxBudgetUsd <= 0
-      ) {
+      const batchManifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId).catch(() => null)
+      const batchOverallCap =
+        batchManifest?.approvedScope?.approvedMaxBudgetUsd && batchManifest.approvedScope.approvedMaxBudgetUsd > 0
+          ? batchManifest.approvedScope.approvedMaxBudgetUsd
+          : null
+      const explicitCap =
+        typeof input.approvedMaxBudgetUsd === 'number' &&
+        Number.isFinite(input.approvedMaxBudgetUsd) &&
+        input.approvedMaxBudgetUsd > 0
+          ? input.approvedMaxBudgetUsd
+          : null
+
+      // Use original batch-level authorization; only require explicit preflight confirmation
+      // when starting standalone without a pre-authorized batch scope.
+      const effectiveOverallCapUsd = batchOverallCap ?? (input?.approvedByOperator ? explicitCap : null)
+      if (!effectiveOverallCapUsd || effectiveOverallCapUsd <= 0) {
         throw new Error(
-          'MATCHING_PREFLIGHT_CONFIRMATION_REQUIRED: Operator must review preflight cost/latency estimate and approve a positive max estimated budget before starting Gemini matching.'
+          'MATCHING_PREFLIGHT_CONFIRMATION_REQUIRED: Batch overall spending authorization is required before dispatching Gemini matching.'
         )
       }
 
       const onProgress = buildProgressEmitter(event.sender, input.batchId)
-      const databaseContext: DatabaseContext = input.targetDatabaseContext || 'PRODUCTION_UI'
+      const databaseContext: DatabaseContext =
+        process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'DEVELOPMENT_TEST'
+          : (input.targetDatabaseContext || batchManifest?.approvedScope?.targetDatabaseContext || 'PRODUCTION_UI')
 
       try {
         const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
@@ -107,12 +125,52 @@ export function registerCatalogMatchingIpcHandlers(): void {
           supabase,
           databaseContext,
           mode: input.mode || 'full',
-          approvedMaxBudgetUsd: input.approvedMaxBudgetUsd,
+          approvedMaxBudgetUsd: effectiveOverallCapUsd,
           flexTimeoutMs: input.flexTimeoutMs,
           progressCallback: onProgress
         })
       } catch (err: any) {
         logError(`matching:start error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'matching:refreshDeterministic',
+    async (
+      _event,
+      input:
+        | string
+        | {
+            batchId: string
+            targetDatabaseContext?: DatabaseContext
+          }
+    ) => {
+      const normalized = typeof input === 'string' ? { batchId: input } : input
+      const existingManifest = sharedCatalogMatchingOrchestrator.loadManifest(normalized.batchId)
+      const batchManifest = await sharedBatchOrchestrationService.loadBatchManifest(normalized.batchId).catch(() => null)
+      const databaseContext: DatabaseContext =
+        process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'DEVELOPMENT_TEST'
+          : (normalized.targetDatabaseContext ||
+              existingManifest?.matchingDatabaseContext ||
+              batchManifest?.approvedScope?.targetDatabaseContext ||
+              'PRODUCTION_UI')
+      try {
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(normalized.batchId)
+        const supabase =
+          databaseContext === 'DEVELOPMENT_TEST'
+            ? getGuardedSupabaseClient('DEVELOPMENT_TEST')
+            : getSupabaseAdminClient()
+        return await sharedCatalogMatchingOrchestrator.refreshDeterministicOnly({
+          batchId: normalized.batchId,
+          offers,
+          supabase,
+          databaseContext
+        })
+      } catch (err: any) {
+        logError(`matching:refreshDeterministic error: ${err.message}`)
         throw err
       }
     }
@@ -151,8 +209,8 @@ export function registerCatalogMatchingIpcHandlers(): void {
       event,
       input: {
         batchId: string
-        approvedByOperator: boolean
-        approvedMaxBudgetUsd: number
+        approvedByOperator?: boolean
+        approvedMaxBudgetUsd?: number | null
         targetRequestKeys?: string[]
         flexTimeoutMs?: number
         targetDatabaseContext?: DatabaseContext
@@ -160,8 +218,26 @@ export function registerCatalogMatchingIpcHandlers(): void {
     ) => {
       const onProgress = buildProgressEmitter(event.sender, input.batchId)
       const existingManifest = sharedCatalogMatchingOrchestrator.loadManifest(input.batchId)
+      const batchManifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId).catch(() => null)
+      const batchOverallCap =
+        batchManifest?.approvedScope?.approvedMaxBudgetUsd && batchManifest.approvedScope.approvedMaxBudgetUsd > 0
+          ? batchManifest.approvedScope.approvedMaxBudgetUsd
+          : null
+      const explicitCap =
+        typeof input.approvedMaxBudgetUsd === 'number' &&
+        Number.isFinite(input.approvedMaxBudgetUsd) &&
+        input.approvedMaxBudgetUsd > 0
+          ? input.approvedMaxBudgetUsd
+          : null
+      const effectiveCap = batchOverallCap ?? (input.approvedByOperator ? explicitCap : null)
+      const effectiveApproved = Boolean(input.approvedByOperator || batchOverallCap)
       const databaseContext: DatabaseContext =
-        input.targetDatabaseContext || existingManifest?.matchingDatabaseContext || 'PRODUCTION_UI'
+        process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'DEVELOPMENT_TEST'
+          : (input.targetDatabaseContext ||
+              existingManifest?.matchingDatabaseContext ||
+              batchManifest?.approvedScope?.targetDatabaseContext ||
+              'PRODUCTION_UI')
       try {
         const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
         const supabase =
@@ -173,8 +249,8 @@ export function registerCatalogMatchingIpcHandlers(): void {
           offers,
           supabase,
           databaseContext,
-          approvedByOperator: input.approvedByOperator,
-          approvedMaxBudgetUsd: input.approvedMaxBudgetUsd,
+          approvedByOperator: effectiveApproved,
+          approvedMaxBudgetUsd: effectiveCap ?? 0,
           targetRequestKeys: input.targetRequestKeys,
           flexTimeoutMs: input.flexTimeoutMs,
           progressCallback: onProgress
@@ -188,7 +264,14 @@ export function registerCatalogMatchingIpcHandlers(): void {
 
   ipcMain.handle('matching:getStatus', async (_event, batchId: string) => {
     try {
-      return sharedCatalogMatchingOrchestrator.loadManifest(batchId)
+      const manifest = sharedCatalogMatchingOrchestrator.loadManifest(batchId)
+      if (!manifest) return null
+      try {
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(batchId)
+        return sharedCatalogMatchingOrchestrator.revalidateSavedManifestProposals(manifest, offers)
+      } catch {
+        return manifest
+      }
     } catch (err: any) {
       logError(`matching:getStatus error: ${err.message}`)
       throw err
@@ -255,7 +338,7 @@ export function registerCatalogMatchingIpcHandlers(): void {
   ipcMain.handle(
     'matching:publishApproved',
     async (
-      _event,
+      event,
       input: {
         batchId: string
         operatorId: string
@@ -264,52 +347,137 @@ export function registerCatalogMatchingIpcHandlers(): void {
         operatorAuthorizedProductionPublish?: boolean
         allowExpiredForDevTest?: boolean
         preflightOnly?: boolean
+        confirmationToken?: string
+        selectedOfferKeys?: string[]
         idempotencyKey?: string
         approvedUpdateSourceIds?: string[]
         approveAllUpdates?: boolean
         enforceUpdateApproval?: boolean
         overrideConflictSourceIds?: string[]
+        pgClient?: any
+        storageAdapter?: any
+        allowIsolatedTestDb?: boolean
       }
     ) => {
+      if (inFlightPublicationBatches.has(input.batchId)) {
+        throw new Error(
+          `PUBLICATION_ALREADY_IN_PROGRESS: A publication or preflight operation is already running for batch "${input.batchId}". Wait for it to finish.`
+        )
+      }
+      inFlightPublicationBatches.add(input.batchId)
       try {
-        const manifest = sharedCatalogMatchingOrchestrator.loadManifest(input.batchId)
-        if (!manifest) {
+        const rawManifest = sharedCatalogMatchingOrchestrator.loadManifest(input.batchId)
+        if (!rawManifest) {
           throw new Error(`Matching manifest not found for batch ${input.batchId}`)
         }
         const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
-        const targetContext = input.targetContext === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI'
-
-        if (targetContext === 'DEVELOPMENT_TEST' && input.operatorAuthorizedDevPublish !== true && !input.preflightOnly) {
-          throw new Error(
-            'DEVELOPMENT_PUBLISH_AUTHORIZATION_REQUIRED: Writing to DEVELOPMENT_TEST requires explicit operator authorization.'
-          )
-        }
+        const manifest =
+          sharedCatalogMatchingOrchestrator.revalidateSavedManifestProposals(rawManifest, offers) || rawManifest
+        const targetContext =
+          process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+            ? 'DEVELOPMENT_TEST'
+            : (input.targetContext === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI')
 
         const referenceDateIso =
           targetContext === 'DEVELOPMENT_TEST' && input.allowExpiredForDevTest
             ? null
             : new Date().toISOString().slice(0, 10)
 
-        // Assess preflight first with verified metadata, DB duplicate reconciliation & schema parity
+        let storageBucketChecker: ((bucket: string) => Promise<boolean>) | undefined = input.storageAdapter?.bucketExists
+        if (!storageBucketChecker && !input.pgClient) {
+          try {
+            const guardedStorage = createGuardedStorageAdapter(targetContext)
+            storageBucketChecker = guardedStorage.bucketExists
+          } catch {
+            storageBucketChecker = undefined
+          }
+        }
+
+        // Read-only preflight inspection: never mutates DB, storage, or journal,
+        // and never requires or grants write authorization simply to inspect readiness.
         const preflight = await sharedCatalogPublicationService.assessPublicationPreflight({
           manifest,
           offers,
           context: targetContext,
           referenceDateIso,
           enforceMetadataVerification: true,
-          operatorAuthorizedProductionPublish: input.operatorAuthorizedProductionPublish,
-          runDatabaseReconciliation: true
+          pgClient: input.pgClient,
+          allowIsolatedTestDb: input.allowIsolatedTestDb,
+          bucketChecker: storageBucketChecker,
+          runDatabaseReconciliation: true,
+          readOnlyInspection: true,
+          selectedOfferKeys: input.selectedOfferKeys
+        })
+
+        let targetProjectRef = String((preflight.schemaReport as any)?.projectRef || '')
+        if (!targetProjectRef) {
+          try {
+            targetProjectRef = resolveDatabaseConfig(targetContext).projectRef
+          } catch {
+            targetProjectRef = input.allowIsolatedTestDb ? 'isolated_local_pg' : 'unconfigured'
+          }
+        }
+
+        const freshScopeDigest = computePublicationScopeDigest({
+          batchId: input.batchId,
+          targetContext,
+          projectRef: targetProjectRef,
+          preflight,
+          selectedOfferKeys: input.selectedOfferKeys ?? null,
+          approvedUpdateSourceIds: input.approvedUpdateSourceIds ?? null,
+          overrideConflictSourceIds: input.overrideConflictSourceIds ?? null,
+          allowExpiredForDevTest: Boolean(input.allowExpiredForDevTest)
         })
 
         if (input.preflightOnly || !preflight.ready) {
+          const issued = preflight.ready
+            ? sharedScopedPublicationAuthorizationStore.issue({
+                batchId: input.batchId,
+                targetContext,
+                projectRef: targetProjectRef,
+                scopeDigest: freshScopeDigest
+              })
+            : null
           return {
             success: preflight.ready,
             preflightOnly: Boolean(input.preflightOnly),
             preflight,
+            targetProjectRef,
+            confirmationToken: issued?.token ?? null,
+            scopeDigest: issued?.scopeDigest ?? null,
             message: preflight.ready
-              ? 'Publication preflight passed cleanly.'
+              ? 'Publication preflight passed cleanly (read-only).'
               : 'Publication preflight checks failed.'
           }
+        }
+
+        // Actual execution stage requires explicit authorization for this target & confirmed scope
+        if (targetContext === 'DEVELOPMENT_TEST' && input.operatorAuthorizedDevPublish !== true) {
+          throw new Error(
+            'DEVELOPMENT_PUBLISH_AUTHORIZATION_REQUIRED: Writing to DEVELOPMENT_TEST requires explicit Confirm & Publish authorization.'
+          )
+        }
+        if (
+          targetContext === 'PRODUCTION_UI' &&
+          input.operatorAuthorizedProductionPublish !== true &&
+          process.env.WIFRAN_PRODUCTION_PUBLICATION_AUTHORIZED !== '1'
+        ) {
+          throw new Error(
+            'PRODUCTION_PUBLICATION_BLOCKED: Production publication requires explicit Confirm & Publish authorization.'
+          )
+        }
+
+        if (
+          input.confirmationToken !== undefined ||
+          (targetContext === 'PRODUCTION_UI' && process.env.WIFRAN_PRODUCTION_PUBLICATION_AUTHORIZED !== '1')
+        ) {
+          sharedScopedPublicationAuthorizationStore.consumeAndValidate({
+            token: input.confirmationToken,
+            batchId: input.batchId,
+            targetContext,
+            freshProjectRef: targetProjectRef,
+            freshScopeDigest
+          })
         }
 
         const result = await sharedCatalogPublicationService.publishApprovedCatalogBatch({
@@ -319,12 +487,27 @@ export function registerCatalogMatchingIpcHandlers(): void {
           operatorId: input.operatorId || 'operator',
           referenceDateIso,
           enforceMetadataVerification: true,
+          pgClient: input.pgClient,
+          storageAdapter: input.storageAdapter,
+          allowIsolatedTestDb: input.allowIsolatedTestDb,
           operatorAuthorizedProductionPublish: input.operatorAuthorizedProductionPublish,
           idempotencyKey: input.idempotencyKey,
           approvedUpdateSourceIds: input.approvedUpdateSourceIds,
           approveAllUpdates: input.approveAllUpdates,
           enforceUpdateApproval: input.enforceUpdateApproval,
-          overrideConflictSourceIds: input.overrideConflictSourceIds
+          overrideConflictSourceIds: input.overrideConflictSourceIds,
+          selectedOfferKeys: input.selectedOfferKeys,
+          precomputedPreflight: preflight,
+          onProgress: (pubProgress) => {
+            try {
+              const win = BrowserWindow.fromWebContents(event.sender)
+              if (win && !win.isDestroyed()) {
+                win.webContents.send('matching:publicationProgress', pubProgress)
+              }
+            } catch {
+              // ignore progress send failures in non-window tests
+            }
+          }
         })
 
         if (
@@ -349,12 +532,24 @@ export function registerCatalogMatchingIpcHandlers(): void {
 
         return {
           success: true,
+          targetProjectRef,
           preflight,
           result
         }
       } catch (err: any) {
         logError(`matching:publishApproved error: ${err.message}`)
         throw err
+      } finally {
+        inFlightPublicationBatches.delete(input.batchId)
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'matching:cancelPublishConfirmation',
+    async (_event, input: { confirmationToken?: string | null }) => {
+      return {
+        invalidated: sharedScopedPublicationAuthorizationStore.invalidate(input?.confirmationToken)
       }
     }
   )
@@ -363,7 +558,10 @@ export function registerCatalogMatchingIpcHandlers(): void {
     context: DatabaseContext | undefined,
     fn: (client: ReturnType<typeof createGuardedPgClient>, resolvedContext: DatabaseContext) => Promise<T>
   ): Promise<T> => {
-    const resolvedContext: DatabaseContext = context === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI'
+    const resolvedContext: DatabaseContext =
+      process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+        ? 'DEVELOPMENT_TEST'
+        : (context === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI')
     const client = createGuardedPgClient(resolvedContext)
     await client.connect()
     try {
@@ -454,7 +652,9 @@ export function registerCatalogMatchingIpcHandlers(): void {
     ) => {
       try {
         const resolvedContext: DatabaseContext =
-          input?.context === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI'
+          process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+            ? 'DEVELOPMENT_TEST'
+            : (input?.context === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI')
         if (resolvedContext === 'PRODUCTION_UI') {
           const isAuthorized =
             input.operatorAuthorizedProductionPublish === true ||
@@ -513,7 +713,9 @@ export function registerCatalogMatchingIpcHandlers(): void {
     ) => {
       try {
         const resolvedContext: DatabaseContext =
-          input?.context === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI'
+          process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+            ? 'DEVELOPMENT_TEST'
+            : (input?.context === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI')
         if (resolvedContext === 'PRODUCTION_UI') {
           const isAuthorized =
             input.operatorAuthorizedProductionPublish === true ||

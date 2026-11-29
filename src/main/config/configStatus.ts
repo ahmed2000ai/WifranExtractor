@@ -26,9 +26,11 @@ export function getSafeConfigStatus(): SafeConfigStatus {
   const warnings: string[] = []
 
   let databaseEnvironment: DatabaseEnvironmentStatus
+  let activeDevConfig: ReturnType<typeof resolveDatabaseConfig> | null = null
   try {
     if (process.env.WIFRAN_DEV_UAT_HARNESS === '1') {
       const dbConfig = resolveDatabaseConfig('DEVELOPMENT_TEST')
+      activeDevConfig = dbConfig
       databaseEnvironment = {
         context: 'DEVELOPMENT_TEST',
         projectRef: dbConfig.projectRef,
@@ -55,18 +57,31 @@ export function getSafeConfigStatus(): SafeConfigStatus {
     errors.push(`Database Environment Guard: ${err?.message || err}`)
   }
 
+  const effectiveSupabase = activeDevConfig
+    ? {
+        url: activeDevConfig.cleanUrl,
+        anonKey: activeDevConfig.anonKey,
+        serviceRoleKey: activeDevConfig.serviceRoleKey,
+        storageBucket: activeDevConfig.storageBucket
+      }
+    : config.supabase
+
   // Check required keys
-  if (!config.supabase.url) errors.push('SUPABASE_URL is missing')
-  else if (!isValidUrl(config.supabase.url)) errors.push('SUPABASE_URL is not a valid URL')
+  if (!effectiveSupabase.url) errors.push('SUPABASE_URL is missing')
+  else if (!isValidUrl(effectiveSupabase.url)) errors.push('SUPABASE_URL is not a valid URL')
 
-  if (!config.supabase.serviceRoleKey) errors.push('SUPABASE_SERVICE_ROLE_KEY is missing')
-  if (!config.supabase.storageBucket) errors.push('SUPABASE_STORAGE_BUCKET is missing')
+  if (!effectiveSupabase.serviceRoleKey) errors.push('SUPABASE_SERVICE_ROLE_KEY is missing')
+  if (!effectiveSupabase.storageBucket) errors.push('SUPABASE_STORAGE_BUCKET is missing')
 
-  if (!config.supabase.anonKey) warnings.push('SUPABASE_ANON_KEY is missing (optional)')
+  if (!effectiveSupabase.anonKey) warnings.push('SUPABASE_ANON_KEY is missing (optional)')
 
-  const isVertex = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS && process.env.GCP_PROJECT_ID);
-  if (!isVertex && !config.gemini.apiKey && !config.mistral.apiKey) {
-    errors.push('Vertex AI credentials (GOOGLE_APPLICATION_CREDENTIALS) or GEMINI_API_KEY is missing');
+  const hasGeminiDevKey = Boolean(
+    process.env.GEMINI_DEVELOPER_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    config.gemini?.apiKey
+  );
+  if (!hasGeminiDevKey && !config.mistral.apiKey) {
+    errors.push('GEMINI_DEVELOPER_API_KEY or GEMINI_API_KEY is missing');
   }
 
   // Check numeric ranges
@@ -90,15 +105,15 @@ export function getSafeConfigStatus(): SafeConfigStatus {
   return {
     databaseEnvironment,
     supabase: {
-      url: checkKey(config.supabase.url, true),
-      anonKey: checkKey(config.supabase.anonKey, false),
-      serviceRoleKey: checkKey(config.supabase.serviceRoleKey, true),
-      storageBucket: checkKey(config.supabase.storageBucket, true)
+      url: checkKey(effectiveSupabase.url, true),
+      anonKey: checkKey(effectiveSupabase.anonKey, false),
+      serviceRoleKey: checkKey(effectiveSupabase.serviceRoleKey, true),
+      storageBucket: checkKey(effectiveSupabase.storageBucket, true)
     },
     mistral: {
-      apiKey: checkKey(isVertex ? 'vertex-configured' : (config.gemini.apiKey || config.mistral.apiKey), true),
+      apiKey: checkKey(config.gemini.apiKey || config.mistral.apiKey, true),
       ocrModel: checkKey(config.gemini.model || config.mistral.ocrModel, true),
-      ocrEndpoint: checkKey(isVertex ? 'https://aiplatform.googleapis.com' : (config.gemini.apiKey ? 'https://generativelanguage.googleapis.com' : config.mistral.ocrEndpoint), true)
+      ocrEndpoint: checkKey(config.gemini.apiKey ? 'https://generativelanguage.googleapis.com' : config.mistral.ocrEndpoint, true)
     },
     ocr: {
       chunkSize: config.ocr.chunkSize,

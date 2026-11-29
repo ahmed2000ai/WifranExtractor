@@ -14,6 +14,19 @@ for (const p of envPaths) {
   config({ path: p });
 }
 
+function stripProductionSupabaseEnvInDevHarness(): void {
+  if (process.env.WIFRAN_DEV_UAT_HARNESS !== '1') return
+  delete process.env.SUPABASE_URL
+  delete process.env.NEXT_PUBLIC_SUPABASE_URL
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY
+  delete process.env.SUPABASE_ANON_KEY
+  delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  delete process.env.SUPABASE_DB_PASSWORD
+  delete process.env.SUPABASE_ACCESS_TOKEN
+}
+
+stripProductionSupabaseEnvInDevHarness()
+
 export type AppConfig = {
   supabase: {
     url: string
@@ -105,6 +118,8 @@ function parseBoolean(value: string | undefined, defaultValue: boolean): boolean
 }
 
 export function loadEnvConfig(): AppConfig {
+  stripProductionSupabaseEnvInDevHarness()
+  const isDevHarness = process.env.WIFRAN_DEV_UAT_HARNESS === '1'
   const parseClamped = (val: string | undefined, def: number, min: number, max: number) => {
     const num = parseNumber(val, def)
     if (num < min || num > max) return def
@@ -113,11 +128,21 @@ export function loadEnvConfig(): AppConfig {
 
   return {
     supabase: {
-      url: (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim().replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, ''),
-      anonKey: process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-      serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
-      storageBucket: process.env.SUPABASE_STORAGE_BUCKET || 'offer-images',
-      accessToken: process.env.SUPABASE_ACCESS_TOKEN
+      url: (
+        isDevHarness
+          ? (process.env.DEV_SUPABASE_URL || process.env.DEV_NEXT_PUBLIC_SUPABASE_URL || '')
+          : (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '')
+      ).trim().replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, ''),
+      anonKey: isDevHarness
+        ? (process.env.DEV_SUPABASE_ANON_KEY || process.env.DEV_NEXT_PUBLIC_SUPABASE_ANON_KEY)
+        : (process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY),
+      serviceRoleKey: isDevHarness
+        ? (process.env.DEV_SUPABASE_SERVICE_ROLE_KEY || '')
+        : (process.env.SUPABASE_SERVICE_ROLE_KEY || ''),
+      storageBucket: isDevHarness
+        ? (process.env.DEV_SUPABASE_STORAGE_BUCKET || 'offer-images')
+        : (process.env.SUPABASE_STORAGE_BUCKET || 'offer-images'),
+      accessToken: isDevHarness ? undefined : process.env.SUPABASE_ACCESS_TOKEN
     },
     mistral: {
       apiKey: process.env.MISTRAL_API_KEY || '',
@@ -126,7 +151,7 @@ export function loadEnvConfig(): AppConfig {
     },
     gemini: {
       apiKey: process.env.GEMINI_API_KEY || '',
-      model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+      model: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
       thinkingLevel: (process.env.GEMINI_THINKING_LEVEL as any) || 'HIGH',
       retryModel: process.env.GEMINI_RETRY_MODEL || 'gemini-4-argon',
       escalationModel: process.env.GEMINI_RETRY_MODEL || process.env.GEMINI_ESCALATION_MODEL || 'gemini-4-argon',

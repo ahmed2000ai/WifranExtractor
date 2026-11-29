@@ -139,7 +139,18 @@ export const SUPERMARKET_SYNONYMS: Record<string, SupermarketSynonymEntry> = {
   'موقع الدكان': { slug: 'dukan', name_en: 'Dukan', name_ar: 'الدكان' },
   'اسواق الدكان': { slug: 'dukan', name_en: 'Dukan', name_ar: 'الدكان' },
   'أسواق الدكان': { slug: 'dukan', name_en: 'Dukan', name_ar: 'الدكان' },
-  'متجر الدكان': { slug: 'dukan', name_en: 'Dukan', name_ar: 'الدكان' }
+  'متجر الدكان': { slug: 'dukan', name_en: 'Dukan', name_ar: 'الدكان' },
+  // Al Nokhba Markets
+  'al-nokhba': { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  'al nokhba': { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  nokhba: { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  nukhba: { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  'nukhba markets': { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  'al nokhba markets': { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  النخبة: { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  نخبة: { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  'اسواق النخبة': { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' },
+  'أسواق النخبة': { slug: 'al-nokhba', name_en: 'Al Nokhba Markets', name_ar: 'أسواق النخبة' }
 };
 
 const ARABIC_CHAR_TRANSLIT_MAP: Record<string, string> = {
@@ -303,6 +314,243 @@ export function generateUuidV4(): string {
 }
 
 /**
+ * Builds a phonetic Latin/Arabic consonant skeleton stripping definite articles ("al-", "el-", "ال"),
+ * noise descriptors, and short vowels so transliteration variants ("Al Nokhba" vs "Nukhba",
+ * "Othaim" vs "Uthaim") match consistently without conflating unrelated chains.
+ */
+export function normalizeRetailerPhoneticSkeleton(raw: string): string {
+  const stripped = stripSupermarketNoiseWords(raw || '');
+  if (!stripped) return '';
+  let latin = stripped
+    .replace(/^(?:al|el)[-\s]+/i, '')
+    .replace(/\b(?:al|el)[-\s]+/gi, ' ')
+    .replace(/(?:^|\s)ال/g, ' ');
+  latin = Array.from(latin)
+    .map((ch) => (ch in ARABIC_CHAR_TRANSLIT_MAP ? ARABIC_CHAR_TRANSLIT_MAP[ch] : ch))
+    .join('')
+    .toLowerCase();
+  const canonical = latin
+    .replace(/ph/g, 'f')
+    .replace(/kh/g, 'K')
+    .replace(/gh/g, 'G')
+    .replace(/sh/g, 'S')
+    .replace(/th/g, 'T')
+    .replace(/dh|zh/g, 'D')
+    .replace(/ou|oo|uu/g, 'u')
+    .replace(/ee|ei|ie|ey/g, 'i')
+    .replace(/c(?=[eiy])/g, 's')
+    .replace(/c/g, 'k')
+    .replace(/q/g, 'k')
+    .replace(/[aeiouyw]+/g, '')
+    .replace(/[^a-zKGTDS0-9]+/g, '')
+    .replace(/(.)\1+/g, '$1');
+  return canonical.toLowerCase();
+}
+
+function stripArabicDefiniteArticle(norm: string): string {
+  return norm
+    .replace(/(?:^|\s)ال/g, ' ')
+    .replace(/\b(?:al|el)[-\s]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface NearMatchRetailerCandidate<T extends SupermarketCatalogCandidate = SupermarketCatalogCandidate> {
+  entry: T;
+  reason: string;
+  confidence: 'exact' | 'near';
+}
+
+export interface NearMatchRetailerSearchResult<T extends SupermarketCatalogCandidate = SupermarketCatalogCandidate> {
+  exactMatch?: T;
+  nearMatches: NearMatchRetailerCandidate<T>[];
+  isAmbiguous: boolean;
+}
+
+function computeSimpleLevenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+/**
+ * Evaluates a candidate supermarket against an existing catalog list and returns both
+ * deterministic canonical matches and ambiguous transliteration/phonetic near-matches.
+ */
+export function findNearMatchingCatalogSupermarkets<T extends SupermarketCatalogCandidate>(
+  candidate: {
+    detectedName?: string | null;
+    resolvedRetailerId?: string | null;
+    resolvedSlug?: string | null;
+    resolvedNameEn?: string | null;
+    resolvedNameAr?: string | null;
+  },
+  catalog: readonly T[]
+): NearMatchRetailerSearchResult<T> {
+  if (!Array.isArray(catalog) || catalog.length === 0) {
+    return { nearMatches: [], isAmbiguous: false };
+  }
+
+  if (candidate.resolvedRetailerId) {
+    const byId = catalog.find((s) => s.id === candidate.resolvedRetailerId);
+    if (byId) {
+      return { exactMatch: byId, nearMatches: [], isAmbiguous: false };
+    }
+  }
+
+  const probeTexts = [
+    cleanString(candidate.detectedName),
+    cleanString(candidate.resolvedNameEn),
+    cleanString(candidate.resolvedNameAr),
+    cleanString(candidate.resolvedSlug)
+  ].filter(Boolean);
+
+  const candidateSlugs = new Set<string>();
+  const normalizedTargets = new Set<string>();
+  const strippedTargets = new Set<string>();
+  const skeletonTargets = new Set<string>();
+  const articleStrippedTargets = new Set<string>();
+
+  if (cleanString(candidate.resolvedSlug)) {
+    const slugLower = cleanString(candidate.resolvedSlug).toLowerCase();
+    candidateSlugs.add(slugLower);
+    candidateSlugs.add(slugLower.replace(/^(?:al|el)-/, ''));
+  }
+
+  for (const probe of probeTexts) {
+    const syn = lookupSupermarketSynonym(probe);
+    if (syn?.slug) candidateSlugs.add(syn.slug.toLowerCase());
+    const ascii = toAsciiSlug(probe);
+    if (ascii) {
+      candidateSlugs.add(ascii.toLowerCase());
+      candidateSlugs.add(ascii.toLowerCase().replace(/^(?:al|el)-/, ''));
+    }
+    const norm = normalizeEntityText(probe);
+    const stripped = stripSupermarketNoiseWords(probe);
+    const artStripped = stripArabicDefiniteArticle(stripped);
+    const skel = normalizeRetailerPhoneticSkeleton(probe);
+    if (norm) normalizedTargets.add(norm);
+    if (stripped) strippedTargets.add(stripped);
+    if (artStripped) articleStrippedTargets.add(artStripped);
+    if (skel.length >= 3) skeletonTargets.add(skel);
+  }
+
+  const candArProbe = cleanString(candidate.resolvedNameAr) || (ARABIC_SCRIPT_REGEX.test(cleanString(candidate.detectedName)) ? cleanString(candidate.detectedName) : '');
+  const candArStripped = candArProbe ? stripArabicDefiniteArticle(stripSupermarketNoiseWords(candArProbe)) : '';
+
+  const exactCandidates: T[] = [];
+  const nearMatches: NearMatchRetailerCandidate<T>[] = [];
+
+  for (const entry of catalog) {
+    const entrySlug = cleanString(entry.slug).toLowerCase();
+    const entrySlugNoAl = entrySlug.replace(/^(?:al|el)-/, '');
+    const entryNames = [cleanString(entry.name_en), cleanString(entry.name_ar)].filter(Boolean);
+    const entryArNorm = cleanString(entry.name_ar)
+      ? stripArabicDefiniteArticle(stripSupermarketNoiseWords(cleanString(entry.name_ar)))
+      : '';
+
+    const exactSlugOrName =
+      (entrySlug && (candidateSlugs.has(entrySlug) || candidateSlugs.has(entrySlugNoAl))) ||
+      entryNames.some((rawName) => {
+        const normName = normalizeEntityText(rawName);
+        const strippedName = stripSupermarketNoiseWords(rawName);
+        const artName = stripArabicDefiniteArticle(strippedName);
+        return (
+          normalizedTargets.has(normName) ||
+          strippedTargets.has(normName) ||
+          normalizedTargets.has(strippedName) ||
+          strippedTargets.has(strippedName) ||
+          (artName.length >= 3 && articleStrippedTargets.has(artName))
+        );
+      });
+
+    if (exactSlugOrName) {
+      exactCandidates.push(entry);
+      continue;
+    }
+
+    // Arabic exact match when both Arabic strings exist vs explicit conflict guard
+    const arabicConflicts =
+      Boolean(candArStripped) &&
+      Boolean(entryArNorm) &&
+      candArStripped !== entryArNorm;
+    if (arabicConflicts) {
+      continue;
+    }
+
+    // Phonetic / transliteration near-match check (e.g. "Nukhba" <-> "Al Nokhba", "Uthaim" <-> "Othaim")
+    let matchedNearReason: string | null = null;
+    for (const rawName of entryNames) {
+      const entrySkel = normalizeRetailerPhoneticSkeleton(rawName);
+      if (entrySkel.length >= 3 && skeletonTargets.has(entrySkel)) {
+        matchedNearReason = `Transliteration/consonant match with "${entry.name_en || entry.name_ar}"`;
+        break;
+      }
+      if (entrySkel.length >= 4) {
+        for (const cSkel of skeletonTargets) {
+          if (cSkel.length >= 4 && Math.abs(cSkel.length - entrySkel.length) <= 1 && computeSimpleLevenshtein(cSkel, entrySkel) <= 1) {
+            matchedNearReason = `Near-spelling transliteration similarity with "${entry.name_en || entry.name_ar}"`;
+            break;
+          }
+        }
+        if (matchedNearReason) break;
+      }
+    }
+
+    if (!matchedNearReason && entrySlugNoAl.length >= 4) {
+      for (const cSlug of candidateSlugs) {
+        if (cSlug.length >= 4 && Math.abs(cSlug.length - entrySlugNoAl.length) <= 2 && computeSimpleLevenshtein(cSlug, entrySlugNoAl) <= 1) {
+          matchedNearReason = `Near-slug similarity (${entry.slug}) with "${entry.name_en || entry.name_ar}"`;
+          break;
+        }
+      }
+    }
+
+    if (matchedNearReason) {
+      nearMatches.push({ entry, reason: matchedNearReason, confidence: 'near' });
+    }
+  }
+
+  if (exactCandidates.length === 1) {
+    return {
+      exactMatch: exactCandidates[0],
+      nearMatches,
+      isAmbiguous: false
+    };
+  }
+  if (exactCandidates.length > 1) {
+    return {
+      exactMatch: exactCandidates[0],
+      nearMatches: [
+        ...exactCandidates.map((entry) => ({
+          entry,
+          reason: `Matches existing retailer "${entry.name_en || entry.name_ar}"`,
+          confidence: 'exact' as const
+        })),
+        ...nearMatches
+      ],
+      isAmbiguous: true
+    };
+  }
+
+  return {
+    exactMatch: undefined,
+    nearMatches,
+    isAmbiguous: nearMatches.length > 0
+  };
+}
+
+/**
  * Matches a candidate supermarket against an existing catalog list by ID,
  * synonym slug, ASCII slug, or normalized/noise-stripped English/Arabic names.
  */
@@ -316,61 +564,11 @@ export function findMatchingCatalogSupermarket<T extends SupermarketCatalogCandi
   },
   catalog: readonly T[]
 ): T | undefined {
-  if (!Array.isArray(catalog) || catalog.length === 0) {
-    return undefined;
+  const res = findNearMatchingCatalogSupermarkets(candidate, catalog);
+  if (res.exactMatch && !res.isAmbiguous) {
+    return res.exactMatch;
   }
-
-  if (candidate.resolvedRetailerId) {
-    const byId = catalog.find((s) => s.id === candidate.resolvedRetailerId);
-    if (byId) return byId;
-  }
-
-  const probeTexts = [
-    cleanString(candidate.detectedName),
-    cleanString(candidate.resolvedNameEn),
-    cleanString(candidate.resolvedNameAr),
-    cleanString(candidate.resolvedSlug)
-  ].filter(Boolean);
-
-  const candidateSlugs = new Set<string>();
-  const normalizedTargets = new Set<string>();
-  const strippedTargets = new Set<string>();
-
-  if (cleanString(candidate.resolvedSlug)) {
-    candidateSlugs.add(cleanString(candidate.resolvedSlug).toLowerCase());
-  }
-
-  for (const probe of probeTexts) {
-    const syn = lookupSupermarketSynonym(probe);
-    if (syn?.slug) candidateSlugs.add(syn.slug.toLowerCase());
-    const ascii = toAsciiSlug(probe);
-    if (ascii) candidateSlugs.add(ascii.toLowerCase());
-    const norm = normalizeEntityText(probe);
-    const stripped = stripSupermarketNoiseWords(probe);
-    if (norm) normalizedTargets.add(norm);
-    if (stripped) strippedTargets.add(stripped);
-  }
-
-  return catalog.find((entry) => {
-    const entrySlug = cleanString(entry.slug).toLowerCase();
-    if (entrySlug && candidateSlugs.has(entrySlug)) {
-      return true;
-    }
-
-    const entryNames = [cleanString(entry.name_en), cleanString(entry.name_ar)].filter(Boolean);
-    for (const rawName of entryNames) {
-      const normName = normalizeEntityText(rawName);
-      const strippedName = stripSupermarketNoiseWords(rawName);
-      if (normalizedTargets.has(normName) || strippedTargets.has(normName)) {
-        return true;
-      }
-      if (strippedName && (normalizedTargets.has(strippedName) || strippedTargets.has(strippedName))) {
-        return true;
-      }
-    }
-
-    return false;
-  });
+  return res.exactMatch;
 }
 
 export interface PendingSupermarketCatalogEntry extends SupermarketCatalogCandidate {
@@ -565,24 +763,469 @@ export function getDefaultNewSupermarketPromptValue(
   return nameEn || nameAr || apiCandidate.detectedName || '';
 }
 
-/**
- * Builds a deterministic pending catalog entry for an unmatched detected retailer
- * so the UI can immediately add and select it locally with zero DB writes until publish.
- */
-export function buildPendingSupermarketCatalogEntry(params: {
+export interface BuildPendingSupermarketCatalogEntryParams {
   detectedName?: string | null;
   resolvedSlug?: string | null;
   resolvedNameEn?: string | null;
   resolvedNameAr?: string | null;
   preferExplicitNames?: boolean;
+  /** When true, keeps name_ar blank if no explicit Arabic name was supplied instead of echoing English text or synonym translations. */
+  preserveBlankArabic?: boolean;
+  /** When true, bypasses exact-match reuse ONLY if the operator explicitly confirmed creating a separate retailer. */
+  forceCreateDistinct?: boolean;
   existingCatalog?: readonly SupermarketCatalogCandidate[];
   existingId?: string | null;
-}): {
+}
+
+const GENERIC_FILENAME_TOKENS = new Set([
+  'leaflet',
+  'leaflets',
+  'flyer',
+  'flyers',
+  'brochure',
+  'catalog',
+  'catalogue',
+  'offer',
+  'offers',
+  'promo',
+  'promotion',
+  'promotions',
+  'deal',
+  'deals',
+  'scan',
+  'scanned',
+  'document',
+  'doc',
+  'docs',
+  'file',
+  'pdf',
+  'image',
+  'img',
+  'page',
+  'pages',
+  'untitled',
+  'test',
+  'sample',
+  'temp',
+  'tmp',
+  'draft',
+  'export',
+  'copy',
+  'week',
+  'weekly',
+  'monthly',
+  'daily',
+  'edition',
+  'special',
+  'unknown',
+  'final',
+  'ocr',
+  'highres',
+  'lowres',
+  'compressed',
+  'sar',
+  'usd',
+  'ksa',
+  'saudi',
+  'arabia',
+  'region'
+]);
+
+const TRAILING_GEOGRAPHIC_TOKENS = new Set([
+  'jeddah',
+  'riyadh',
+  'dammam',
+  'khobar',
+  'alkhobar',
+  'madinah',
+  'medina',
+  'abha',
+  'tabuk',
+  'taif',
+  'qassim',
+  'hail',
+  'jazan',
+  'jizan',
+  'najran',
+  'yanbu',
+  'jubail',
+  'hofuf',
+  'ahsa',
+  'alahsa',
+  'buraidah',
+  'unaizah',
+  'khamis',
+  'mushait',
+  'neom',
+  'rawdah',
+  'western',
+  'eastern',
+  'central',
+  'southern',
+  'northern',
+  'region',
+  'ksa',
+  'saudi',
+  'arabia',
+  'makkah',
+  'mecca'
+]);
+
+const RETAILER_DESCRIPTOR_TOKENS = new Set([
+  'hypermarket',
+  'supermarket',
+  'markets',
+  'market',
+  'superstores',
+  'stores',
+  'store',
+  'hyper',
+  'super'
+]);
+
+/**
+ * Extracts a human-readable English retailer suggestion from a PDF filename
+ * (e.g. `makkah-hypermarket-796804069-jeddah.pdf` -> `"Makkah Hypermarket"`),
+ * stripping document IDs, trailing city/region suffixes, and extensions.
+ * Returns `null` when the filename is uninformative or purely generic.
+ */
+export function suggestRetailerFromPdfFilename(fileName?: string | null): string | null {
+  const raw = cleanString(fileName);
+  if (!raw) return null;
+
+  const baseWithExt = raw.split(/[/\\]/).pop() || '';
+  const withoutExt = baseWithExt
+    .replace(/\.pdf$/i, '')
+    .replace(/\s*\(\d+\)\s*$/g, '')
+    .replace(/(?:[-_\s]+copy)+$/i, '')
+    .trim();
+  if (!withoutExt) return null;
+
+  const rawTokens = withoutExt.split(/[-_\s]+/).map(cleanString).filter(Boolean);
+  if (rawTokens.length === 0) return null;
+
+  // Strip document/issue IDs (e.g. 796804069 in makkah-hypermarket-796804069-jeddah) and everything after
+  const docIdPattern = /^(?:no|num|w|wk|issue|doc|id)?\d+[a-z]*$/i;
+  let candidateTokens = rawTokens;
+  for (let i = 1; i < rawTokens.length; i++) {
+    if (docIdPattern.test(rawTokens[i])) {
+      candidateTokens = rawTokens.slice(0, i);
+      break;
+    }
+  }
+
+  // Strip trailing year/DPI/tag tokens
+  while (
+    candidateTokens.length > 0 &&
+    /^(?:\d{2,4}|\d+dpi|v\d+|nov\d*|oct\d*|dec\d*|jan\d*|feb\d*|mar\d*|apr\d*|may\d*|jun\d*|jul\d*|aug\d*|sep\d*|final|ocr|copy|ar|en)$/i.test(
+      candidateTokens[candidateTokens.length - 1]
+    )
+  ) {
+    candidateTokens = candidateTokens.slice(0, -1);
+  }
+
+  // Strip trailing geographic city/region tokens when preceded by retailer tokens
+  while (candidateTokens.length > 1) {
+    const last = candidateTokens[candidateTokens.length - 1].toLowerCase();
+    const prev = candidateTokens[candidateTokens.length - 2].toLowerCase();
+    if (last === 'ar' && prev === 'rawdah') break;
+    if (TRAILING_GEOGRAPHIC_TOKENS.has(last)) {
+      candidateTokens = candidateTokens.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+
+  // If leading token is a generic document/date tag, bail out
+  const meaningfulTokens = candidateTokens.filter((tok) => {
+    const lower = tok.toLowerCase();
+    return /[a-z]/i.test(tok) && tok.length >= 2 && !/^\d+$/.test(tok) && !GENERIC_FILENAME_TOKENS.has(lower);
+  });
+
+  if (meaningfulTokens.length === 0) {
+    return null;
+  }
+
+  // Reject filenames that reduce only to a city name (e.g. `jeddah.pdf`, `makkah-offers.pdf` without retailer context) or bare descriptor (`hypermarket.pdf`)
+  const nonGenericTokens = candidateTokens.filter((tok) => {
+    const lower = tok.toLowerCase();
+    return /[a-z]/i.test(tok) && !/^\d+$/.test(tok) && !GENERIC_FILENAME_TOKENS.has(lower);
+  });
+
+  if (nonGenericTokens.length === 0) return null;
+  if (
+    nonGenericTokens.length === 1 &&
+    (TRAILING_GEOGRAPHIC_TOKENS.has(nonGenericTokens[0].toLowerCase()) ||
+      RETAILER_DESCRIPTOR_TOKENS.has(nonGenericTokens[0].toLowerCase()))
+  ) {
+    return null;
+  }
+
+  return titleCase(nonGenericTokens.join(' '));
+}
+
+export interface AddNewSupermarketPrefillResult {
+  nameEn: string;
+  nameAr: string;
+  source: 'operator_edited' | 'leaflet_detected' | 'filename_suggestion' | 'blank';
+  suggestionNotice: string | null;
+  existingCatalogMatch?: SupermarketCatalogCandidate | null;
+}
+
+export interface AddNewSupermarketPrefillSource {
+  fileName?: string | null;
+  metadata?: {
+    supermarketId?: string | null;
+    supermarketName?: string | null;
+    supermarketNameAr?: string | null;
+    retailerPendingCatalogCreation?: boolean;
+    verified?: boolean;
+    metadataStatus?: string;
+    discoverySource?: string;
+    evidenceByField?: Partial<
+      Record<
+        string,
+        {
+          method?: string;
+          evidenceText?: string | null;
+        }
+      >
+    >;
+  } | null;
+  activeDraft?: {
+    supermarketId?: string | null;
+    supermarketName?: string | null;
+    supermarketNameAr?: string | null;
+    isOperatorEditedRetailer?: boolean;
+  } | null;
+  existingCatalog?: readonly SupermarketCatalogCandidate[];
+}
+
+function splitLatinAndArabicText(raw: string | null | undefined): { en: string; ar: string } {
+  const trimmed = cleanString(raw);
+  if (!trimmed) return { en: '', ar: '' };
+  const parsed = parseBilingualSupermarketInput(trimmed);
+  if (parsed.hasExplicitBilingualPair) {
+    return {
+      en: cleanString(parsed.resolvedNameEn),
+      ar: cleanString(parsed.resolvedNameAr)
+    };
+  }
+  const hasAr = ARABIC_SCRIPT_REGEX.test(trimmed);
+  const hasLat = /[A-Za-z]/.test(trimmed);
+  if (hasAr && !hasLat) {
+    return { en: '', ar: trimmed };
+  }
+  if (!hasAr && hasLat) {
+    return { en: trimmed, ar: '' };
+  }
+  return { en: trimmed, ar: '' };
+}
+
+function extractReliableShortArabicEvidence(rawEvidenceText: string | null | undefined): string {
+  const txt = cleanString(rawEvidenceText);
+  if (!txt || !ARABIC_SCRIPT_REGEX.test(txt)) return '';
+  if (txt === 'Operator entered manually') return '';
+  const parsed = parseBilingualSupermarketInput(txt);
+  const arCandidate = parsed.hasExplicitBilingualPair
+    ? cleanString(parsed.resolvedNameAr)
+    : !/[A-Za-z]/.test(txt)
+      ? txt
+      : '';
+  if (!arCandidate || arCandidate.length > 60 || arCandidate.split(/\s+/).length > 6) {
+    return '';
+  }
+  return arCandidate;
+}
+
+/**
+ * Resolves initial English/Arabic prefill values for the "Add New Supermarket" dialog
+ * strictly from the active leaflet's own state:
+ * 1. Current operator-confirmed or explicitly edited custom retailer name for this leaflet.
+ * 2. Reliably detected retailer name from this leaflet's metadata/evidence.
+ * 3. Human-readable suggestion from this leaflet's PDF filename (English only).
+ * 4. Blank fields (never unrelated catalog defaults or invented Arabic translations).
+ */
+export function resolveAddNewSupermarketPrefill(
+  params: AddNewSupermarketPrefillSource
+): AddNewSupermarketPrefillResult {
+  const catalog = params.existingCatalog || [];
+  const m = params.metadata;
+  const draft = params.activeDraft;
+
+  const draftId = cleanString(draft?.supermarketId);
+  const draftMarket = draftId ? catalog.find((s) => s.id === draftId) : undefined;
+  const isDraftPendingCustom = Boolean(draftMarket?.pendingCatalogCreation);
+
+  // 1. Operator-confirmed or explicitly edited custom retailer on this active leaflet
+  if (draft && (isDraftPendingCustom || (draft.isOperatorEditedRetailer && !draftMarket))) {
+    const parts = splitLatinAndArabicText(draftMarket?.name_en || draft.supermarketName);
+    const explicitDraftAr = cleanString(draft.supermarketNameAr);
+    const draftMarketAr = cleanString(draftMarket?.name_ar);
+    const ar =
+      (explicitDraftAr || (ARABIC_SCRIPT_REGEX.test(draftMarketAr) ? draftMarketAr : '')) || parts.ar;
+    if (parts.en || ar) {
+      return {
+        nameEn: parts.en,
+        nameAr: ar,
+        source: 'operator_edited',
+        suggestionNotice: null
+      };
+    }
+  }
+
+  const savedId = cleanString(m?.supermarketId);
+  const savedMarket = savedId ? catalog.find((s) => s.id === savedId) : undefined;
+  const isSavedOperatorCustom = Boolean(
+    m &&
+      (m.verified ||
+        m.metadataStatus === 'operator_verified' ||
+        m.discoverySource === 'operator_verified' ||
+        m.retailerPendingCatalogCreation) &&
+      (cleanString(m.supermarketName) || cleanString(m.supermarketNameAr)) &&
+      (!savedMarket || savedMarket.pendingCatalogCreation) &&
+      (!draftMarket || draftMarket.pendingCatalogCreation)
+  );
+
+  if (isSavedOperatorCustom) {
+    const parts = splitLatinAndArabicText(savedMarket?.name_en || m?.supermarketName);
+    const savedAr = cleanString(savedMarket?.name_ar);
+    const explicitSavedAr = m?.supermarketNameAr !== undefined ? cleanString(m.supermarketNameAr) : undefined;
+    const evAr = extractReliableShortArabicEvidence(m?.evidenceByField?.retailer?.evidenceText);
+    const ar =
+      explicitSavedAr !== undefined
+        ? explicitSavedAr || (ARABIC_SCRIPT_REGEX.test(savedAr) ? savedAr : '') || parts.ar
+        : (ARABIC_SCRIPT_REGEX.test(savedAr) ? savedAr : '') || parts.ar || evAr;
+    if (parts.en || ar) {
+      return {
+        nameEn: parts.en,
+        nameAr: ar,
+        source: 'operator_edited',
+        suggestionNotice: null
+      };
+    }
+  }
+
+  const matchExistingConfirmedCatalog = (candidate: {
+    detectedName?: string | null;
+    resolvedNameEn?: string | null;
+    resolvedNameAr?: string | null;
+  }): SupermarketCatalogCandidate | null => {
+    const matched = findMatchingCatalogSupermarket(candidate, catalog);
+    return matched && !matched.pendingCatalogCreation ? matched : null;
+  };
+
+  // 2. Reliably detected retailer name from active leaflet metadata/evidence
+  const retailerEv = m?.evidenceByField?.retailer;
+  const hasNonManualEvidence = Boolean(retailerEv && retailerEv.method && retailerEv.method !== 'operator_manual');
+  const detectedName = cleanString(m?.supermarketName);
+  const isDetectedSource =
+    Boolean(detectedName) &&
+    (m?.discoverySource === 'package_discovery' ||
+      m?.discoverySource === 'targeted_vision' ||
+      hasNonManualEvidence);
+
+  if (isDetectedSource) {
+    const parts = splitLatinAndArabicText(detectedName);
+    const evAr = extractReliableShortArabicEvidence(retailerEv?.evidenceText);
+    const ar = cleanString(m?.supermarketNameAr) || parts.ar || evAr;
+    const existingCatalogMatch = matchExistingConfirmedCatalog({
+      detectedName,
+      resolvedNameEn: parts.en,
+      resolvedNameAr: ar
+    });
+    if (existingCatalogMatch) {
+      const existingLabel = existingCatalogMatch.name_en || existingCatalogMatch.name_ar || detectedName;
+      return {
+        nameEn: '',
+        nameAr: '',
+        source: 'blank',
+        suggestionNotice: `Detected retailer "${existingLabel}" already exists in the catalog. Select it from the Retailer dropdown instead of creating a duplicate, or enter a different new supermarket name.`,
+        existingCatalogMatch
+      };
+    }
+    if (parts.en || ar) {
+      return {
+        nameEn: parts.en,
+        nameAr: ar,
+        source: 'leaflet_detected',
+        suggestionNotice: null
+      };
+    }
+  } else if (hasNonManualEvidence) {
+    const evText = cleanString(retailerEv?.evidenceText);
+    const parts = splitLatinAndArabicText(evText);
+    const evAr = extractReliableShortArabicEvidence(evText);
+    const existingCatalogMatch = matchExistingConfirmedCatalog({
+      detectedName: evText,
+      resolvedNameEn: parts.en,
+      resolvedNameAr: evAr
+    });
+    if (existingCatalogMatch) {
+      const existingLabel = existingCatalogMatch.name_en || existingCatalogMatch.name_ar || parts.en || evAr;
+      return {
+        nameEn: '',
+        nameAr: '',
+        source: 'blank',
+        suggestionNotice: `Detected retailer "${existingLabel}" already exists in the catalog. Select it from the Retailer dropdown instead of creating a duplicate, or enter a different new supermarket name.`,
+        existingCatalogMatch
+      };
+    }
+    if (parts.en || evAr) {
+      return {
+        nameEn: parts.en.length <= 60 ? parts.en : '',
+        nameAr: evAr,
+        source: 'leaflet_detected',
+        suggestionNotice: null
+      };
+    }
+  }
+
+  // 3. Suggested retailer name from the active leaflet's PDF filename (English only)
+  const filenameSuggestion = suggestRetailerFromPdfFilename(params.fileName);
+  if (filenameSuggestion) {
+    const existingCatalogMatch = matchExistingConfirmedCatalog({
+      detectedName: filenameSuggestion,
+      resolvedNameEn: filenameSuggestion
+    });
+    if (existingCatalogMatch) {
+      const existingLabel = existingCatalogMatch.name_en || existingCatalogMatch.name_ar || filenameSuggestion;
+      return {
+        nameEn: '',
+        nameAr: '',
+        source: 'blank',
+        suggestionNotice: `Filename suggests existing catalog retailer "${existingLabel}". Select it from the Retailer dropdown instead of creating a duplicate, or enter a different new supermarket name.`,
+        existingCatalogMatch
+      };
+    }
+    return {
+      nameEn: filenameSuggestion,
+      nameAr: '',
+      source: 'filename_suggestion',
+      suggestionNotice: `Suggested from PDF filename (${cleanString(params.fileName)}) — verify spelling before saving.`
+    };
+  }
+
+  // 4. Blank fields when no reliable metadata or filename suggestion exists
+  return {
+    nameEn: '',
+    nameAr: '',
+    source: 'blank',
+    suggestionNotice: null
+  };
+}
+
+/**
+ * Builds a deterministic pending catalog entry for an unmatched detected retailer
+ * so the UI can immediately add and select it locally with zero DB writes until publish.
+ */
+export function buildPendingSupermarketCatalogEntry(params: BuildPendingSupermarketCatalogEntryParams): {
   entry: PendingSupermarketCatalogEntry;
   alreadyInCatalog: boolean;
+  nearMatches?: NearMatchRetailerCandidate<SupermarketCatalogCandidate>[];
 } {
   const existingCatalog = params.existingCatalog || [];
-  const matchedExisting = findMatchingCatalogSupermarket(
+  const nearMatchResult = findNearMatchingCatalogSupermarkets(
     {
       detectedName: params.detectedName,
       resolvedSlug: params.resolvedSlug,
@@ -592,11 +1235,22 @@ export function buildPendingSupermarketCatalogEntry(params: {
     },
     existingCatalog
   );
+  const matchedExisting = !params.forceCreateDistinct ? nearMatchResult.exactMatch : undefined;
 
   if (matchedExisting) {
     const fallbackSlug = cleanString(matchedExisting.slug) || toAsciiSlug(matchedExisting.name_en || matchedExisting.name_ar || params.detectedName || 'supermarket');
-    const fallbackEn = cleanString(matchedExisting.name_en) || titleCase(fallbackSlug.replace(/-/g, ' '));
-    const fallbackAr = cleanString(matchedExisting.name_ar) || cleanString(params.detectedName) || fallbackEn;
+    const explicitEn = cleanString(params.resolvedNameEn);
+    const explicitAr = cleanString(params.resolvedNameAr);
+    const fallbackEn =
+      cleanString(matchedExisting.name_en) ||
+      (matchedExisting.pendingCatalogCreation ? explicitEn : '') ||
+      titleCase(fallbackSlug.replace(/-/g, ' '));
+    const existingAr = cleanString(matchedExisting.name_ar);
+    const fallbackAr = matchedExisting.pendingCatalogCreation
+      ? params.preserveBlankArabic
+        ? explicitAr || existingAr || (ARABIC_SCRIPT_REGEX.test(cleanString(params.detectedName)) ? cleanString(params.detectedName) : '')
+        : explicitAr || existingAr || cleanString(params.detectedName) || fallbackEn
+      : existingAr || (params.preserveBlankArabic ? '' : cleanString(params.detectedName) || fallbackEn);
     return {
       entry: {
         ...matchedExisting,
@@ -634,9 +1288,11 @@ export function buildPendingSupermarketCatalogEntry(params: {
     ? (explicitEn || synonym?.name_en || (!isArabicDetected && detected ? titleCase(detected) : fallbackEnFromSlug) || 'Custom Supermarket')
     : (synonym?.name_en || explicitEn || (!isArabicDetected && detected ? titleCase(detected) : fallbackEnFromSlug) || 'Custom Supermarket');
 
-  const name_ar = preferExplicit
-    ? (explicitAr || synonym?.name_ar || (isArabicDetected && detected ? detected : detected || name_en))
-    : (synonym?.name_ar || explicitAr || (isArabicDetected && detected ? detected : detected || name_en));
+  const name_ar = params.preserveBlankArabic
+    ? (explicitAr || (isArabicDetected && detected ? detected : ''))
+    : preferExplicit
+      ? (explicitAr || synonym?.name_ar || (isArabicDetected && detected ? detected : detected || name_en))
+      : (synonym?.name_ar || explicitAr || (isArabicDetected && detected ? detected : detected || name_en));
 
   return {
     entry: {
@@ -647,7 +1303,8 @@ export function buildPendingSupermarketCatalogEntry(params: {
       is_active: true,
       pendingCatalogCreation: true
     },
-    alreadyInCatalog: false
+    alreadyInCatalog: false,
+    ...(nearMatchResult.nearMatches.length > 0 ? { nearMatches: nearMatchResult.nearMatches } : {})
   };
 }
 
@@ -680,6 +1337,12 @@ export function mergeSupermarketCatalogLists<T extends SupermarketCatalogCandida
           merged[existingIdx] = item;
           indexById.set(idKey, existingIdx);
           if (slugKey) indexBySlug.set(slugKey, existingIdx);
+        } else if (existing.pendingCatalogCreation && item.pendingCatalogCreation) {
+          const existingAr = cleanString(existing.name_ar);
+          const itemAr = cleanString(item.name_ar);
+          if (!existingAr && itemAr) {
+            merged[existingIdx] = item;
+          }
         }
         continue;
       }

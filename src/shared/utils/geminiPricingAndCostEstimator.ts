@@ -78,8 +78,56 @@ export const GEMINI_MODEL_PRICING_SCHEDULES: Record<string, ModelPricingSchedule
       }
     ]
   },
+  'gemini-4-hydrogen': {
+    modelId: 'gemini-4-hydrogen',
+    schedules: [
+      {
+        effectiveDate: '2026-11-07',
+        standard: {
+          effectiveDate: '2026-11-07',
+          inputPerMillion: 1.50,
+          outputPerMillion: 7.50,
+          thinkingPerMillion: 7.50,
+          cachedInputPerMillion: 0.375,
+          cacheStoragePerMillionPerHour: 1.00
+        },
+        flex: {
+          effectiveDate: '2026-11-07',
+          inputPerMillion: 0.75,
+          outputPerMillion: 3.75,
+          thinkingPerMillion: 3.75,
+          cachedInputPerMillion: 0.1875,
+          cacheStoragePerMillionPerHour: 1.00
+        }
+      }
+    ]
+  },
   'gemini-4-argon': {
     modelId: 'gemini-4-argon',
+    schedules: [
+      {
+        effectiveDate: '2026-11-07',
+        standard: {
+          effectiveDate: '2026-11-07',
+          inputPerMillion: 1.25,
+          outputPerMillion: 5.00,
+          thinkingPerMillion: 5.00,
+          cachedInputPerMillion: 0.3125,
+          cacheStoragePerMillionPerHour: 4.50
+        },
+        flex: {
+          effectiveDate: '2026-11-07',
+          inputPerMillion: 0.625,
+          outputPerMillion: 2.50,
+          thinkingPerMillion: 2.50,
+          cachedInputPerMillion: 0.15625,
+          cacheStoragePerMillionPerHour: 4.50
+        }
+      }
+    ]
+  },
+  'gemini-4-neon': {
+    modelId: 'gemini-4-neon',
     schedules: [
       {
         effectiveDate: '2026-11-07',
@@ -158,9 +206,13 @@ export function getModelPricing(
   const normalized = modelId.toLowerCase();
   const scheduleConfig =
     GEMINI_MODEL_PRICING_SCHEDULES[normalized] ||
-    (normalized.includes('pro') || normalized.includes('argon')
-      ? GEMINI_MODEL_PRICING_SCHEDULES['gemini-4-argon']
-      : GEMINI_MODEL_PRICING_SCHEDULES['gemini-3.8-flash']);
+    (normalized.includes('hydrogen')
+      ? GEMINI_MODEL_PRICING_SCHEDULES['gemini-4-hydrogen']
+      : normalized.includes('pro') || normalized.includes('argon')
+        ? GEMINI_MODEL_PRICING_SCHEDULES['gemini-4-argon']
+        : normalized.includes('flash')
+          ? GEMINI_MODEL_PRICING_SCHEDULES['gemini-3.8-flash']
+          : GEMINI_MODEL_PRICING_SCHEDULES['gemini-4-hydrogen']);
 
   const targetDate = asOfDate || new Date().toISOString().slice(0, 10);
 
@@ -299,13 +351,14 @@ export function estimateBatchApiCost(params: {
 }): BatchApiCostEstimate {
   const targetPageCount = Math.max(0, Math.floor(params.targetPageCount || 0));
   const pipelineMode: ExtractionPipelineMode = params.extractionPipelineMode || 'legacy_rev1';
-  const modelId = params.modelId || 'gemini-3.8-flash';
+  const pricingDate = params.asOfDate || new Date().toISOString().slice(0, 10);
+  const defaultModel = pricingDate < '2027-01-01' ? 'gemini-3.8-flash' : 'gemini-4-hydrogen';
+  const modelId = params.modelId || defaultModel;
   const tier: 'flex' | 'standard' = params.tier || 'flex';
   const policy: HybridBudgetPolicy = {
     ...DEFAULT_HYBRID_BUDGET_POLICY,
     ...(params.budgetPolicy || {})
   };
-  const pricingDate = params.asOfDate || new Date().toISOString().slice(0, 10);
   const expectedOffersPerPage = Math.max(1, Math.round(params.expectedOffersPerPage ?? DEFAULT_EXPECTED_OFFERS_PER_PAGE));
 
   const baselineFlexRates = getModelPricing('gemini-3.8-flash', 'flex', '2026-11-16');
@@ -518,7 +571,7 @@ export function estimateMetadataVisionCost(params: {
   asOfDate?: string;
 }): MetadataVisionCostEstimate {
   const targetImageCount = Math.max(1, Math.min(2, Math.floor(params.targetImageCount ?? 2)));
-  const modelId = params.modelId || 'gemini-3.8-flash';
+  const modelId = params.modelId || 'gemini-4-hydrogen';
   const tier: 'flex' | 'standard' = params.tier || 'flex';
   const pricingDate = params.asOfDate || '2026-11-14';
 

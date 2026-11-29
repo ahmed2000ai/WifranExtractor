@@ -136,7 +136,7 @@ async function setupBatchFixture(baseDir: string, options?: { multiLeaflet?: boo
         titleAr: 'تلفزيون سامسونج ٥٥ بوصة',
         brand: 'Samsung',
         brandEn: 'Samsung',
-        priceAfter: 1899,
+        priceAfter: 2599,
         priceBefore: 2499,
         sizeOrWeight: '55inch',
         each_size_value: 55,
@@ -148,8 +148,8 @@ async function setupBatchFixture(baseDir: string, options?: { multiLeaflet?: boo
         croppedEvidenceLocalPath: cardBlocked,
         productThumbLocalPath: null,
         imageSubjectScope: 'unverified',
-        conflictCodes: [],
-        quarantineReasons: ['NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE'],
+        conflictCodes: ['ORIGINAL_PRICE_LESS_THAN_OFFER_PRICE'],
+        quarantineReasons: ['ORIGINAL_PRICE_LESS_THAN_OFFER_PRICE'],
         v3RetentionMode: 'quarantined_do_not_publish'
       }
     ],

@@ -208,6 +208,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C: WP2 Non-Catalog Publication & Consumer
       operatorId: 'vitest_wp2_t1'
     })
 
+    console.log('res in T2:', JSON.stringify(res, null, 2))
     expect(res.success).toBe(true)
     expect(res.createdProductsCount).toBe(0)
     expect(res.publishedOffersCount).toBe(1)
@@ -288,6 +289,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C: WP2 Non-Catalog Publication & Consumer
       operatorId: 'vitest_wp2_t2'
     })
 
+    console.log('res in T2:', JSON.stringify(res, null, 2))
     expect(res.success).toBe(true)
     expect(res.createdProductsCount).toBe(0) // Zero child SKUs created
     expect(res.publishedOffersCount).toBe(1)
@@ -387,9 +389,9 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C: WP2 Non-Catalog Publication & Consumer
       each_size_unit: null
     })
     const ngAssessment = assessOfferPublicationOutcome({ offer: nonGroceryOffer })
-    expect(ngAssessment.outcome).toBe('quarantined')
-    expect(ngAssessment.isEligibleForNonCatalogPublication).toBe(false)
-    expect(ngAssessment.quarantineReasons).toContain('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
+    expect(ngAssessment.outcome).toBe('approved_non_catalog')
+    expect(ngAssessment.isEligibleForNonCatalogPublication).toBe(true)
+    expect(ngAssessment.quarantineReasons).toEqual([])
   })
 
   it('T5: Offer with missing critical dates fails publication preflight and blocks DB insertion', async () => {
@@ -478,6 +480,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C: WP2 Non-Catalog Publication & Consumer
       enableImageUpload: false,
       operatorId: 'vitest_wp2_t8'
     })
+    console.log('res in T2:', JSON.stringify(res, null, 2))
     expect(res.success).toBe(true)
     expect(res.publishedOffersCount).toBe(1)
     createdOfferIds.push(...res.publishedOfferIds)
@@ -720,6 +723,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C: WP2 Non-Catalog Publication & Consumer
       enableImageUpload: false,
       operatorId: 'vitest_wp2_t12'
     })
+    console.log('res in T2:', JSON.stringify(res, null, 2))
     expect(res.success).toBe(true)
     createdOfferIds.push(...res.publishedOfferIds)
 

@@ -21,7 +21,7 @@ import type {
 export { DEFAULT_HYBRID_BUDGET_POLICY, estimateBatchApiCost, type BatchApiCostEstimate };
 
 export const PILOT_005E_TELEMETRY_BASELINE = {
-  model: 'gemini-3.8-flash',
+  model: 'gemini-4-hydrogen',
   thinkingLevel: 'MEDIUM',
   tier: 'flex' as const,
   meanPageCostUsd: 0.02115881,
@@ -113,10 +113,12 @@ export class HybridCostLatencyGovernor {
       options.priority === 'P1'
         ? options.remainingPendingP0Count * estCost
         : 0;
+    const unconfirmedReserve =
+      this.outcomeUnknownRequests * PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd;
 
     const currentPageSpend =
       this.pageCostUsd + this.cropCostUsd + this.pageContextCostUsd + this.p2AuditCostUsd;
-    if (currentPageSpend + estCost + p0Reserve > this.policy.maxSpendUsdPerPage) {
+    if (currentPageSpend + estCost + p0Reserve + unconfirmedReserve > this.policy.maxSpendUsdPerPage) {
       const reason =
         options.priority === 'P1' && currentPageSpend + estCost <= this.policy.maxSpendUsdPerPage
           ? 'P0_PRIORITY_RESERVE_ONLY'
@@ -127,7 +129,7 @@ export class HybridCostLatencyGovernor {
       return { allowed: false, reason };
     }
 
-    if (this.jobCostUsd + estCost + p0Reserve > this.policy.maxSpendUsdPerJob) {
+    if (this.jobCostUsd + estCost + p0Reserve + unconfirmedReserve > this.policy.maxSpendUsdPerJob) {
       const reason =
         options.priority === 'P1' && this.jobCostUsd + estCost <= this.policy.maxSpendUsdPerJob
           ? 'P0_PRIORITY_RESERVE_ONLY'
@@ -159,12 +161,14 @@ export class HybridCostLatencyGovernor {
       return { allowed: false, reason: `MAX_REQUESTS_PER_JOB_REACHED (${this.policy.maxRequestsPerJob})` };
     }
     const estCost = PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd;
+    const unconfirmedReserve =
+      this.outcomeUnknownRequests * PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd;
     const currentPageSpend =
       this.pageCostUsd + this.cropCostUsd + this.pageContextCostUsd + this.p2AuditCostUsd;
-    if (currentPageSpend + estCost > this.policy.maxSpendUsdPerPage) {
+    if (currentPageSpend + estCost + unconfirmedReserve > this.policy.maxSpendUsdPerPage) {
       return { allowed: false, reason: 'PAGE_SPEND_CAP_REACHED_BEFORE_P2_AUDIT' };
     }
-    if (this.jobCostUsd + estCost > this.policy.maxSpendUsdPerJob) {
+    if (this.jobCostUsd + estCost + unconfirmedReserve > this.policy.maxSpendUsdPerJob) {
       return { allowed: false, reason: 'JOB_SPEND_CAP_REACHED_BEFORE_P2_AUDIT' };
     }
     return { allowed: true, reason: null };
@@ -176,13 +180,15 @@ export class HybridCostLatencyGovernor {
       this.markStopped(`MAX_REQUESTS_PER_JOB_REACHED (${this.policy.maxRequestsPerJob})`);
       return { allowed: false, reason: this.budgetStopReason };
     }
+    const unconfirmedReserve =
+      this.outcomeUnknownRequests * PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd;
     const currentPageSpend =
       this.pageCostUsd + this.cropCostUsd + this.pageContextCostUsd + this.p2AuditCostUsd;
-    if (currentPageSpend + PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd > this.policy.maxSpendUsdPerPage) {
+    if (currentPageSpend + PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd + unconfirmedReserve > this.policy.maxSpendUsdPerPage) {
       this.markStopped('PAGE_SPEND_CAP_REACHED_BEFORE_CONTEXT');
       return { allowed: false, reason: this.budgetStopReason };
     }
-    if (this.jobCostUsd + PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd > this.policy.maxSpendUsdPerJob) {
+    if (this.jobCostUsd + PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd + unconfirmedReserve > this.policy.maxSpendUsdPerJob) {
       this.markStopped('JOB_SPEND_CAP_REACHED_BEFORE_CONTEXT');
       return { allowed: false, reason: this.budgetStopReason };
     }
@@ -207,13 +213,8 @@ export class HybridCostLatencyGovernor {
       typeof input.costUsdOverride === 'number'
         ? input.costUsdOverride
         : input.usage
-          ? calculateGeminiCost(input.usage, this.model, this.tier).totalCostUsd ??
-            (input.kind === 'full_page'
-              ? PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd
-              : PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd)
-          : input.kind === 'full_page'
-            ? PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd
-            : PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd;
+          ? calculateGeminiCost(input.usage, this.model, this.tier).totalCostUsd ?? 0
+          : 0;
 
     this.jobRequests++;
     this.jobCostUsd = Number((this.jobCostUsd + cost).toFixed(8));

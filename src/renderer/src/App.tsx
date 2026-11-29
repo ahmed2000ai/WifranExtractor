@@ -7,11 +7,20 @@ import { ImageEnrichmentPage } from './pages/ImageEnrichmentPage'
 import { PipelineProvider } from './context/PipelineContext'
 import { useAppHealth } from './hooks/useAppHealth'
 import { StatusBadge } from './components/StatusBadge'
+import { ErrorBoundary } from './components/common/ErrorBoundary'
 
 function App(): JSX.Element {
   const [activeTab, setActiveTab] = useState('import')
+  const [importResetNonce, setImportResetNonce] = useState(0)
   const { health } = useAppHealth()
   const isOfflineUat = Boolean(health?.isOfflineUat)
+
+  const handleNavigateTab = (target: string) => {
+    if (target === 'import') {
+      setImportResetNonce((prev) => prev + 1)
+    }
+    setActiveTab(target)
+  }
 
   useEffect(() => {
     if (!health) return
@@ -24,6 +33,9 @@ function App(): JSX.Element {
     const handleSwitchTab = (e: any) => {
       const target = e.detail
       if (typeof target === 'string' && ['import', 'enrichment', 'results', 'logs', 'settings'].includes(target)) {
+        if (target === 'import') {
+          setImportResetNonce((prev) => prev + 1)
+        }
         setActiveTab(target)
       }
     }
@@ -107,19 +119,21 @@ function App(): JSX.Element {
           </div>
         )}
         <nav className="main-nav">
-          <button className={`nav-button ${activeTab === 'import' ? 'active' : ''}`} onClick={() => setActiveTab('import')}>Import</button>
-          <button className={`nav-button ${activeTab === 'enrichment' ? 'active' : ''}`} onClick={() => setActiveTab('enrichment')}>Image Enrichment</button>
-          <button className={`nav-button ${activeTab === 'results' ? 'active' : ''}`} onClick={() => setActiveTab('results')}>Results</button>
-          <button className={`nav-button ${activeTab === 'logs' ? 'active' : ''}`} onClick={() => setActiveTab('logs')}>Logs</button>
-          <button className={`nav-button ${activeTab === 'settings' ? 'active' : ''}`} onClick={() => setActiveTab('settings')}>Settings</button>
+          <button className={`nav-button ${activeTab === 'import' ? 'active' : ''}`} onClick={() => handleNavigateTab('import')}>Import</button>
+          <button className={`nav-button ${activeTab === 'enrichment' ? 'active' : ''}`} onClick={() => handleNavigateTab('enrichment')}>Image Enrichment</button>
+          <button className={`nav-button ${activeTab === 'results' ? 'active' : ''}`} onClick={() => handleNavigateTab('results')}>Results</button>
+          <button className={`nav-button ${activeTab === 'logs' ? 'active' : ''}`} onClick={() => handleNavigateTab('logs')}>Logs</button>
+          <button className={`nav-button ${activeTab === 'settings' ? 'active' : ''}`} onClick={() => handleNavigateTab('settings')}>Settings</button>
         </nav>
 
         <main className="app-content">
-          {activeTab === 'import' && <ImportPage />}
-          {activeTab === 'enrichment' && <ImageEnrichmentPage />}
-          {activeTab === 'results' && <ResultsPage />}
-          {activeTab === 'logs' && <LogsPage />}
-          {activeTab === 'settings' && <SettingsPage />}
+          <ErrorBoundary fallbackTitle="Workflow View Interrupted">
+            {activeTab === 'import' && <ImportPage resetTrigger={importResetNonce} />}
+            {activeTab === 'enrichment' && <ImageEnrichmentPage />}
+            {activeTab === 'results' && <ResultsPage />}
+            {activeTab === 'logs' && <LogsPage />}
+            {activeTab === 'settings' && <SettingsPage />}
+          </ErrorBoundary>
         </main>
 
         <footer className="app-footer">

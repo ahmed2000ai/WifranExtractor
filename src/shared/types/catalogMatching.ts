@@ -31,6 +31,7 @@ export type NonCatalogEligibilityCategory =
   | 'in_house_bakery'
   | 'unsplit_assortment'
   | 'valid_grocery_unresolved_sku'
+  | 'valid_general_merchandise_unresolved_sku'
 
 export interface NonCatalogOfferApproval {
   batchOfferKey: string
@@ -46,7 +47,7 @@ export interface OfferPublicationAssessment {
   isEligibleForNonCatalogPublication: boolean
   isSafeForNonCatalogPublication: boolean
   category: NonCatalogEligibilityCategory | null
-  itemDomain: 'grocery' | 'household' | 'personal_care' | 'electronics' | 'appliance' | 'other_non_grocery'
+  itemDomain: 'grocery' | 'household' | 'personal_care' | 'electronics' | 'appliance' | 'other_non_grocery' | 'unknown'
   catalogMatchStatus:
     | 'verified_linked'
     | 'candidate_pending_review'
@@ -113,6 +114,7 @@ export interface NormalizedIdentityAttributes {
   packagingSemantics?: PackagingSemantics
   assortmentStatus?: string | null
   isAssortment?: boolean
+  hasBrandConflict?: boolean
   isIdentitySufficient?: boolean
   insufficiencyReasons?: string[]
   insufficiencyCodes?: string[]
@@ -129,6 +131,7 @@ export interface CompactCatalogCandidate {
   sizeUnit: string | null
   packCount: number | null
   imageUrl?: string | null
+  approvedPrimaryImageId?: string | null
 }
 
 /**
@@ -537,6 +540,30 @@ export interface CatalogPublicationPreflightResult {
   } | null
 }
 
+export interface PublicationPerformanceSummary {
+  preflightDurationMs: number
+  storageStagingDurationMs: number
+  dbTransactionDurationMs: number
+  finalizationDurationMs: number
+  totalDurationMs: number
+  bucketValidationCount: number
+  storageUploadCount: number
+  storageDedupReuseCount: number
+  storageObjectExistsCount: number
+  dbReconciliationCallsCount: number
+  preflightReused: boolean
+}
+
+export interface PublicationProgressEvent {
+  batchId: string
+  stage: 'preflight' | 'storage_staging' | 'db_transaction' | 'finalization' | 'completed'
+  statusText: string
+  percent: number
+  completedCount?: number
+  totalCount?: number
+  elapsedMs?: number
+}
+
 export interface CatalogPublicationResult {
   success: boolean
   databaseContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
@@ -570,6 +597,7 @@ export interface CatalogPublicationResult {
     bucket: string
     buckets?: string[]
   }
+  performanceSummary?: PublicationPerformanceSummary
   reconciliationSummary?: CatalogPublicationPreflightResult['reconciliationSummary']
   errors?: string[]
 }

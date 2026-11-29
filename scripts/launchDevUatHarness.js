@@ -52,20 +52,21 @@ delete cleanEnv.SUPABASE_DB_PASSWORD;
 delete cleanEnv.NEXT_PUBLIC_SUPABASE_URL;
 delete cleanEnv.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-// 3. Inject Development credentials
-cleanEnv.SUPABASE_URL = devUrl;
-cleanEnv.SUPABASE_SERVICE_ROLE_KEY = devKey;
-cleanEnv.SUPABASE_ANON_KEY = process.env.DEV_SUPABASE_ANON_KEY || '';
-cleanEnv.SUPABASE_DB_PASSWORD = process.env.DEV_SUPABASE_DB_PASSWORD || '';
+// 3. Do NOT alias DEV_SUPABASE_* onto SUPABASE_* (production keys remain stripped so any PRODUCTION_UI fallback fails closed)
+const rawArgs = process.argv.slice(2);
+const liveAiRequested = rawArgs.includes('--live-ai') || process.env.WIFRAN_DEV_UAT_ALLOW_LIVE_AI === '1';
+const extraArgs = rawArgs.filter((a) => a !== '--live-ai');
+
 cleanEnv.WIFRAN_DEV_UAT_HARNESS = '1';
-cleanEnv.WIFRAN_OFFLINE_UAT = '1'; // Mocked AI responses, zero live API calls
+cleanEnv.WIFRAN_OFFLINE_UAT = liveAiRequested ? '0' : '1';
 delete cleanEnv.ELECTRON_RUN_AS_NODE;
 
 console.log('================================================================');
 console.log('  STARTING WIFRAN EXTRACTOR — DEVELOPMENT UAT HARNESS');
 console.log('  Database Target: DEVELOPMENT (gykrbpykjhpyrdrinkuk)');
 console.log('  Production Credentials: COMPLETELY STRIPPED FROM MEMORY');
-console.log('  AI Spend Mode: OFFLINE SIMULATION ($0.00 spent)');
+console.log(liveAiRequested ? '  AI Spend Mode: LIVE GEMINI ENABLED (guarded against PROD DB/Storage)' : '  AI Spend Mode: OFFLINE SIMULATION ($0.00 spent)');
+console.log('  Workspace Root: workspaces_uat/batches');
 console.log('  UI Indicator: ⚠️ Database: DEVELOPMENT — TEST ONLY');
 console.log('================================================================');
 
@@ -82,7 +83,6 @@ function resolveElectronViteCli() {
   return null;
 }
 
-const extraArgs = process.argv.slice(2);
 const electronViteCli = resolveElectronViteCli();
 const child = electronViteCli
   ? spawn(process.execPath, [electronViteCli, 'dev', ...extraArgs], { stdio: 'inherit', env: cleanEnv })

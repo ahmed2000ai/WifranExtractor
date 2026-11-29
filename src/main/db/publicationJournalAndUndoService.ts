@@ -6,6 +6,7 @@
 import crypto from 'crypto'
 import type { DatabaseContext } from './databaseEnvironmentResolver'
 import type { SqlQueryable } from './schemaCompatibilityService'
+import { normalizeMeasurementUnitCode } from '../../shared/utils/offerCommercialCalculator'
 import {
   cleanupExclusiveStorageForUndoneOperation,
   type StorageLifecycleAdapter
@@ -151,6 +152,337 @@ export function computeRowStateHash(row: Record<string, any> | null | undefined)
   return crypto.createHash('sha256').update(JSON.stringify(cloned)).digest('hex')
 }
 
+const UNIT_PROJECTION_COLUMNS = new Set(['each_size_unit', 'total_content_unit', 'unit_price_unit'])
+const DATE_PROJECTION_COLUMNS = new Set(['offer_start_date', 'offer_end_date', 'valid_from', 'valid_to', 'override_start_date', 'override_end_date'])
+
+function normalizeValueForEraComparison(key: string, val: unknown): unknown {
+  if (val === null || val === undefined) return null
+  if (UNIT_PROJECTION_COLUMNS.has(key) && typeof val === 'string') {
+    return normalizeMeasurementUnitCode(val)
+  }
+  if (DATE_PROJECTION_COLUMNS.has(key)) {
+    if (val instanceof Date) {
+      return val.toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' })
+    }
+    const s = String(val).trim()
+    if (/^\d{4}-\d{2}-\d{2}T.*Z$/i.test(s)) {
+      return new Date(s).toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' })
+    }
+    return s.length >= 10 ? s.slice(0, 10) : s
+  }
+  if (typeof val === 'string' && /^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+    return Number(val.trim())
+  }
+  return normalizeJsonValue(val)
+}
+
+const IGNORED_PRE016_LEGACY_COLS = new Set([
+  'updated_at',
+  'created_at',
+  'image_url',
+  'thumbnail_url',
+  'image_path',
+  'image_bucket',
+  'image_source_type',
+  'external_image_id',
+  'thumbnail_storage_path',
+  'display_image_url',
+  'display_image_kind',
+  'card_image_subject_scope',
+  'card_image_upload_state',
+  'thumbnail_subject_scope',
+  'thumbnail_upload_state',
+  'contract_v2',
+  'consumer_contract_v2',
+  'semantic_checksum',
+  'default_image_url',
+  'default_pack_size_value',
+  'default_pack_size_unit',
+  'default_unit_type',
+  'title',
+  'valid_from',
+  'valid_to',
+  'leaflet_id',
+  'storage_prefix',
+  'image_count'
+])
+
+const RELOCATED_OFFER_TO_SOURCE_COLS = new Set([
+  'supermarket_id',
+  'location_scope',
+  'city_id',
+  'region_id',
+  'offer_start_date',
+  'offer_end_date',
+  'source_document_id',
+  'source_pdf_sha256'
+])
+
+const NEW_AUTHORITATIVE_FIELDS_BY_TABLE: Record<string, Array<{ col: string; defaultVal: unknown }>> = {
+  offers: [
+    { col: 'retailer_checkout_multibuy_qty', defaultVal: null },
+    { col: 'factory_bonus_paid_qty', defaultVal: null },
+    { col: 'factory_bonus_free_qty', defaultVal: null },
+    { col: 'original_price_basis', defaultVal: null },
+    { col: 'override_start_date', defaultVal: null },
+    { col: 'override_end_date', defaultVal: null },
+    { col: 'override_location_scope', defaultVal: null },
+    { col: 'override_region_id', defaultVal: null },
+    { col: 'override_city_id', defaultVal: null },
+    { col: 'source_id', defaultVal: null },
+    { col: 'brand_id', defaultVal: null }
+  ],
+  products: [
+    { col: 'product_form', defaultVal: null },
+    { col: 'fat_content', defaultVal: null },
+    { col: 'category_attributes', defaultVal: {} },
+    { col: 'approved_primary_image_id', defaultVal: null },
+    { col: 'brand_id', defaultVal: null },
+    { col: 'canonical_product_key', defaultVal: null }
+  ],
+  offer_sources: [
+    { col: 'leaflet_title', defaultVal: null },
+    { col: 'offer_start_date', defaultVal: null },
+    { col: 'offer_end_date', defaultVal: null },
+    { col: 'location_scope', defaultVal: 'national' },
+    { col: 'city_id', defaultVal: null },
+    { col: 'region_id', defaultVal: null }
+  ]
+}
+
+export interface SemanticMutationConflictResult {
+  hasConflict: boolean
+  conflictingFields: string[]
+  comparedFieldCount: number
+  recognizedMigrationFields: string[]
+}
+
+/**
+ * Evaluates genuine semantic integrity across schema eras:
+ * - Compares historical recorded fields (including parent-relocated leaflet facts via offer_sources).
+ * - Validates that authorized migration repairs form a continuous transformation chain from
+ *   the recorded historical state (never letting a repair mask an intervening external edit).
+ * - Explicitly detects subsequent modifications to newly introduced Option A+ fields!
+ */
+export function evaluateSemanticRowIntegrity(params: {
+  tableName: string
+  recordedPostState: Record<string, any>
+  liveRow: Record<string, any>
+  liveCols: Set<string>
+  parentSourceRow?: Record<string, any> | null
+  authorizedRepairs?: Array<{
+    sequence_no?: number | null
+    pre_state?: Record<string, any> | null
+    post_state?: Record<string, any> | null
+    repair_reason?: string | null
+  }>
+}): SemanticMutationConflictResult {
+  const { tableName, recordedPostState, liveRow, liveCols, parentSourceRow, authorizedRepairs = [] } = params
+  const conflictingFields: string[] = []
+  const recognizedMigrationFields = new Set<string>()
+  let comparedFieldCount = 0
+
+  // Build strict sequential repair transformation chain starting from recordedPostState + Option A+ defaults
+  const defaultBaselineByCol = new Map<string, unknown>()
+  for (const spec of NEW_AUTHORITATIVE_FIELDS_BY_TABLE[tableName] || []) {
+    defaultBaselineByCol.set(spec.col, spec.defaultVal)
+  }
+
+  const orderedRepairs = [...authorizedRepairs].sort(
+    (a, b) => Number(a.sequence_no ?? 0) - Number(b.sequence_no ?? 0)
+  )
+  const chainState = new Map<string, unknown>()
+  for (const col of Object.keys(recordedPostState)) {
+    chainState.set(col, recordedPostState[col])
+  }
+  const authorizedTargetByCol = new Map<string, unknown>()
+  const brokenChainCols = new Set<string>()
+
+  for (const rep of orderedRepairs) {
+    const pre = rep.pre_state || {}
+    const post = rep.post_state || {}
+    const allRepCols = new Set([...Object.keys(pre), ...Object.keys(post)])
+    for (const col of allRepCols) {
+      if (col === 'updated_at' || col === 'created_at') continue
+      const preNorm = JSON.stringify(normalizeValueForEraComparison(col, pre[col] ?? null))
+      const postNorm = JSON.stringify(normalizeValueForEraComparison(col, post[col] ?? null))
+      const changed =
+        preNorm !== postNorm ||
+        (Object.prototype.hasOwnProperty.call(post, col) &&
+          !Object.prototype.hasOwnProperty.call(pre, col) &&
+          post[col] != null)
+      if (!changed) continue
+
+      const expectedPriorRaw = chainState.has(col)
+        ? chainState.get(col)
+        : defaultBaselineByCol.has(col)
+          ? defaultBaselineByCol.get(col)
+          : undefined
+      const priorNorm = JSON.stringify(normalizeValueForEraComparison(col, expectedPriorRaw ?? null))
+      const isComparablePrior = expectedPriorRaw !== undefined && priorNorm === preNorm
+      if (!isComparablePrior) {
+        brokenChainCols.add(col)
+        authorizedTargetByCol.delete(col)
+      } else {
+        chainState.set(col, post[col] ?? null)
+        if (!brokenChainCols.has(col)) {
+          authorizedTargetByCol.set(col, post[col] ?? null)
+          recognizedMigrationFields.add(col)
+        }
+      }
+    }
+  }
+
+  // Reconstruct effective semantic live values for relocated parent leaflet fields on offers
+  const getEffectiveLiveValue = (col: string): { present: boolean; value: unknown } => {
+    if (tableName === 'offers' && RELOCATED_OFFER_TO_SOURCE_COLS.has(col)) {
+      if (col === 'supermarket_id') {
+        if (parentSourceRow && parentSourceRow.supermarket_id !== undefined) {
+          return { present: true, value: liveRow.supermarket_id ?? parentSourceRow.supermarket_id }
+        }
+        return { present: Object.prototype.hasOwnProperty.call(liveRow, 'supermarket_id'), value: liveRow.supermarket_id }
+      }
+      if (col === 'source_document_id') {
+        if (parentSourceRow) return { present: true, value: parentSourceRow.source_document_id ?? liveRow.source_document_id ?? null }
+        return { present: Object.prototype.hasOwnProperty.call(liveRow, col), value: liveRow[col] }
+      }
+      if (col === 'source_pdf_sha256') {
+        if (parentSourceRow) return { present: true, value: parentSourceRow.pdf_sha256 ?? liveRow.source_pdf_sha256 ?? null }
+        return { present: Object.prototype.hasOwnProperty.call(liveRow, col), value: liveRow[col] }
+      }
+      if (col === 'offer_start_date') {
+        return {
+          present: true,
+          value: liveRow.override_start_date ?? parentSourceRow?.offer_start_date ?? liveRow.offer_start_date ?? null
+        }
+      }
+      if (col === 'offer_end_date') {
+        return {
+          present: true,
+          value: liveRow.override_end_date ?? parentSourceRow?.offer_end_date ?? liveRow.offer_end_date ?? null
+        }
+      }
+      if (col === 'location_scope') {
+        return {
+          present: true,
+          value: liveRow.override_location_scope ?? parentSourceRow?.location_scope ?? liveRow.location_scope ?? null
+        }
+      }
+      if (col === 'city_id') {
+        const effScope = liveRow.override_location_scope ?? parentSourceRow?.location_scope ?? liveRow.location_scope
+        if (effScope === 'national' || effScope === 'region') return { present: true, value: null }
+        if (liveRow.override_location_scope === 'city') return { present: true, value: liveRow.override_city_id ?? null }
+        return { present: true, value: parentSourceRow?.city_id ?? liveRow.city_id ?? null }
+      }
+      if (col === 'region_id') {
+        const effScope = liveRow.override_location_scope ?? parentSourceRow?.location_scope ?? liveRow.location_scope
+        if (effScope === 'national') return { present: true, value: null }
+        if (liveRow.override_location_scope === 'region' || liveRow.override_location_scope === 'city') {
+          return { present: true, value: liveRow.override_region_id ?? null }
+        }
+        return { present: true, value: parentSourceRow?.region_id ?? liveRow.region_id ?? null }
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(liveRow, col)) {
+      return { present: true, value: liveRow[col] }
+    }
+    return { present: false, value: null }
+  }
+
+  for (const brokenCol of brokenChainCols) {
+    if (!conflictingFields.includes(brokenCol)) {
+      conflictingFields.push(brokenCol)
+    }
+  }
+
+  // 1. Verify every recorded historical column (including relocated leaflet attributes)
+  for (const col of Object.keys(recordedPostState).sort()) {
+    if (IGNORED_PRE016_LEGACY_COLS.has(col)) continue
+    if (brokenChainCols.has(col)) {
+      comparedFieldCount++
+      continue
+    }
+    const liveInfo = getEffectiveLiveValue(col)
+    if (!liveInfo.present && !liveCols.has(col)) continue
+
+    comparedFieldCount++
+    const expectedRaw = authorizedTargetByCol.has(col) ? authorizedTargetByCol.get(col) : recordedPostState[col]
+    const expectedNorm = JSON.stringify(normalizeValueForEraComparison(col, expectedRaw))
+    const actualNorm = JSON.stringify(normalizeValueForEraComparison(col, liveInfo.value))
+    if (expectedNorm !== actualNorm) {
+      conflictingFields.push(col)
+    }
+  }
+
+  // 2. Explicitly detect subsequent edits to newly introduced Option A+ fields absent from recordedPostState!
+  const newFieldSpecs = NEW_AUTHORITATIVE_FIELDS_BY_TABLE[tableName] || []
+  for (const spec of newFieldSpecs) {
+    if (Object.prototype.hasOwnProperty.call(recordedPostState, spec.col)) continue
+    if (!liveCols.has(spec.col) || !Object.prototype.hasOwnProperty.call(liveRow, spec.col)) continue
+    if (brokenChainCols.has(spec.col)) {
+      comparedFieldCount++
+      continue
+    }
+
+    comparedFieldCount++
+    const expectedRaw = authorizedTargetByCol.has(spec.col) ? authorizedTargetByCol.get(spec.col) : spec.defaultVal
+    const expectedNorm = JSON.stringify(normalizeValueForEraComparison(spec.col, expectedRaw))
+    const actualNorm = JSON.stringify(normalizeValueForEraComparison(spec.col, liveRow[spec.col]))
+    if (expectedNorm !== actualNorm) {
+      conflictingFields.push(spec.col)
+    }
+  }
+
+  return {
+    hasConflict: conflictingFields.length > 0,
+    conflictingFields,
+    comparedFieldCount,
+    recognizedMigrationFields: Array.from(recognizedMigrationFields)
+  }
+}
+
+export function computeProjectedRowHashes(
+  recordedState: Record<string, any>,
+  liveRow: Record<string, any>,
+  liveColumns: Set<string>
+): { recordedHash: string; liveHash: string; comparedColumnCount: number } {
+  const sharedCols = Object.keys(recordedState)
+    .filter((k) => k !== 'updated_at' && Object.prototype.hasOwnProperty.call(liveRow, k) && liveColumns.has(k))
+    .sort()
+
+  const projectedRecorded: Record<string, any> = {}
+  const projectedLive: Record<string, any> = {}
+  for (const col of sharedCols) {
+    projectedRecorded[col] = normalizeValueForEraComparison(col, recordedState[col])
+    projectedLive[col] = normalizeValueForEraComparison(col, liveRow[col])
+  }
+  return {
+    recordedHash: crypto.createHash('sha256').update(JSON.stringify(projectedRecorded)).digest('hex'),
+    liveHash: crypto.createHash('sha256').update(JSON.stringify(projectedLive)).digest('hex'),
+    comparedColumnCount: sharedCols.length
+  }
+}
+
+async function loadTableColumnsMap(
+  client: SqlQueryable,
+  tableNames: string[]
+): Promise<Map<string, Set<string>>> {
+  const res = await client.query<{ table_name: string; column_name: string }>(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = ANY($1::text[])`,
+    [tableNames]
+  )
+  const map = new Map<string, Set<string>>()
+  for (const row of res.rows) {
+    const s = map.get(row.table_name) || new Set<string>()
+    s.add(row.column_name)
+    map.set(row.table_name, s)
+  }
+  return map
+}
+
 export function computePublishPayloadFingerprint(payload: unknown): string {
   return crypto
     .createHash('sha256')
@@ -233,6 +565,15 @@ export async function recordJournalMutation(params: {
   )
   const effectiveSeq = Number(seqRes.rows[0]?.next_seq || params.sequenceNo)
   const postStateHash = computeRowStateHash(params.postState)
+  const hasSchemaVerRes = await params.client
+    .query<{ has_col: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'publication_journal_mutations' AND column_name = 'journal_schema_version'
+       ) AS has_col`
+    )
+    .catch(() => ({ rows: [{ has_col: false }] }))
+  const hasSchemaVersionCol = Boolean(hasSchemaVerRes.rows[0]?.has_col)
   await params.client.query(
     `INSERT INTO public.publication_journal_mutations (
       publish_operation_id,
@@ -246,8 +587,8 @@ export async function recordJournalMutation(params: {
       post_state,
       post_state_hash,
       reused_existing,
-      metadata
-    ) VALUES ($1, $2, 'public', $3, $4, $5, 'application_tx', $6::jsonb, $7::jsonb, $8, $9, $10::jsonb)`,
+      metadata${hasSchemaVersionCol ? ', journal_schema_version' : ''}
+    ) VALUES ($1, $2, 'public', $3, $4, $5, 'application_tx', $6::jsonb, $7::jsonb, $8, $9, $10::jsonb${hasSchemaVersionCol ? ", 'wifran.journal/2.0'" : ''})`,
     [
       params.publishOperationId,
       effectiveSeq,
@@ -410,12 +751,21 @@ async function resolveLatestUndoTarget(
         `Operation ${reqOp.publishOperationId} is in state "${reqOp.status}" and is not eligible for Undo.`
       )
     }
+    const latestActiveRes = await client.query<{ publish_operation_id: string }>(
+      `SELECT publish_operation_id
+       FROM public.publication_operations
+       WHERE undo_target_operation_id IS NULL
+         AND status IN ('completed', 'undo_cleanup_pending')
+         AND (inserted_offers_count + updated_offers_count + created_products_count) > 0
+       ORDER BY completed_at DESC NULLS LAST, started_at DESC
+       LIMIT 1`
+    )
     if (
-      latestRes.rows.length > 0 &&
-      String(latestRes.rows[0].publish_operation_id) !== reqOp.publishOperationId
+      latestActiveRes.rows.length > 0 &&
+      String(latestActiveRes.rows[0].publish_operation_id) !== reqOp.publishOperationId
     ) {
       blockedReasons.push(
-        `REV-01 strict ordering violation: A newer operation (${latestRes.rows[0].publish_operation_id}) exists; only the single latest completed publication may be undone.`
+        `REV-01 strict ordering violation: A newer active operation (${latestActiveRes.rows[0].publish_operation_id}) exists; undo newer active publications first.`
       )
     }
     return { target: reqOp, alreadyUndone: false, blockedReasons }
@@ -473,10 +823,62 @@ async function checkUndoConflictsAndDependencies(params: {
   const revertingProductImageIds = new Set(
     params.mutations.filter((m) => m.tableName === 'product_images' && m.mutationType === 'insert').map((m) => m.recordPk)
   )
+  const revertingBrandAliasIds = new Set(
+    params.mutations
+      .filter((m) => m.tableName === 'brand_aliases' && m.mutationType === 'insert' && !m.reusedExisting)
+      .map((m) => m.recordPk)
+  )
+  const deletingBrandIds = new Set(
+    params.mutations
+      .filter((m) => m.tableName === 'brands' && m.mutationType === 'insert' && !m.reusedExisting)
+      .map((m) => m.recordPk)
+  )
 
-  // Verify post-state integrity and external references for every mutated row (REV-07, REV-08)
+  const tableColsMap = await loadTableColumnsMap(params.client, [
+    'offers',
+    'products',
+    'product_aliases',
+    'product_images',
+    'offer_display_images',
+    'offer_sources',
+    'brands',
+    'brand_aliases'
+  ])
+
+  const hasRepairsLedgerRes = await params.client.query<{ reg: string | null }>(
+    `SELECT to_regclass('public.migration_applied_repairs')::text AS reg`
+  )
+  const hasRepairsLedger = Boolean(hasRepairsLedgerRes.rows[0]?.reg)
+
+  const checkDependencyFailClosed = async (
+    tbl: string,
+    col: string,
+    val: string,
+    conflictMsg: string
+  ) => {
+    const existsRes = await params.client.query<{ reg: string | null }>(
+      `SELECT to_regclass($1)::text AS reg`,
+      [`public.${tbl}`]
+    )
+    if (!existsRes.rows[0]?.reg) return
+    try {
+      const ref = await params.client.query<{ c: string }>(
+        `SELECT count(*)::text AS c FROM public.${tbl} WHERE ${col} = $1`,
+        [val]
+      )
+      if (parseInt(ref.rows[0]?.c || '0', 10) > 0) {
+        blockedReasons.push(conflictMsg)
+      }
+    } catch (depErr: any) {
+      blockedReasons.push(
+        `DEPENDENCY_CHECK_FAILED: Failed verifying references in public.${tbl} for ${col}=${val} (${depErr?.message || depErr}). Failing closed.`
+      )
+    }
+  }
+
+  // Verify post-state integrity and external references for every mutated row (REV-07, REV-08, era-aware)
   for (const m of params.mutations) {
-    if (!['offers', 'products', 'product_aliases', 'product_images', 'offer_display_images'].includes(m.tableName)) {
+    if (!['offers', 'products', 'product_aliases', 'product_images', 'offer_display_images', 'offer_sources', 'brands', 'brand_aliases'].includes(m.tableName)) {
       continue
     }
     if (m.reusedExisting) continue
@@ -493,28 +895,79 @@ async function checkUndoConflictsAndDependencies(params: {
         )
         continue
       }
-      if (m.postStateHash) {
-        const curHash = computeRowStateHash(curRes.rows[0])
-        // Ignore approved_primary_image_id self-update inside the same op when multiple mutations exist on same product row
-        const latestOpMutForRow = [...params.mutations]
-          .reverse()
-          .find((cand) => cand.tableName === m.tableName && cand.recordPk === m.recordPk)
-        if (latestOpMutForRow && latestOpMutForRow.id === m.id && curHash !== m.postStateHash) {
-          blockedReasons.push(
-            `CONCURRENT_POST_PUBLISH_EDIT: ${m.tableName}(${m.recordPk}) has been modified outside publish operation ${params.target.publishOperationId}.`
-          )
+      const latestOpMutForRow = [...params.mutations]
+        .reverse()
+        .find((cand) => cand.tableName === m.tableName && cand.recordPk === m.recordPk)
+      if (latestOpMutForRow && latestOpMutForRow.id === m.id) {
+        const liveRow = curRes.rows[0]
+        const liveCols = tableColsMap.get(m.tableName) || new Set<string>(Object.keys(liveRow))
+
+        if (m.postState && typeof m.postState === 'object') {
+          let parentSourceRow: Record<string, any> | null = null
+          if (m.tableName === 'offers' && liveRow.source_id) {
+            const srcRes = await params.client.query<Record<string, any>>(
+              `SELECT * FROM public.offer_sources WHERE id = $1 LIMIT 1`,
+              [liveRow.source_id]
+            )
+            parentSourceRow = srcRes.rows[0] || null
+          }
+
+          let authorizedRepairs: Array<Record<string, any>> = []
+          if (hasRepairsLedger) {
+            const repRes = await params.client.query<Record<string, any>>(
+              `SELECT pre_state, post_state, repair_reason
+               FROM public.migration_applied_repairs
+               WHERE table_name = $1
+                 AND record_pk = $2
+                 AND reverted_at IS NULL
+               ORDER BY sequence_no ASC`,
+              [m.tableName, String(m.recordPk)]
+            )
+            authorizedRepairs = repRes.rows
+          }
+
+          const sem = evaluateSemanticRowIntegrity({
+            tableName: m.tableName,
+            recordedPostState: m.postState,
+            liveRow,
+            liveCols,
+            parentSourceRow,
+            authorizedRepairs
+          })
+          if (sem.hasConflict) {
+            blockedReasons.push(
+              `CONCURRENT_POST_PUBLISH_EDIT: ${m.tableName}(${m.recordPk}) was modified outside publish operation ${params.target.publishOperationId} on field(s): ${sem.conflictingFields.join(', ')}.`
+            )
+          }
+        } else if (m.postStateHash) {
+          if (computeRowStateHash(liveRow) !== m.postStateHash) {
+            blockedReasons.push(
+              `CONCURRENT_POST_PUBLISH_EDIT: ${m.tableName}(${m.recordPk}) has been modified outside publish operation ${params.target.publishOperationId}.`
+            )
+          }
         }
       }
     }
 
     if (m.tableName === 'offers' && m.mutationType === 'insert') {
-      const savedRef = await params.client.query<{ c: string }>(
-        `SELECT count(*)::text AS c FROM public.saved_offers WHERE offer_id = $1`,
-        [m.recordPk]
-      ).catch(() => ({ rows: [{ c: '0' }] }))
-      if (parseInt(savedRef.rows[0]?.c || '0', 10) > 0) {
-        blockedReasons.push(`EXTERNAL_DEPENDENCY: Offer ${m.recordPk} is saved/bookmarked by users in saved_offers.`)
-      }
+      await checkDependencyFailClosed(
+        'saved_offers',
+        'offer_id',
+        m.recordPk,
+        `EXTERNAL_DEPENDENCY: Offer ${m.recordPk} is saved/bookmarked by users in saved_offers.`
+      )
+      await checkDependencyFailClosed(
+        'shopping_list_items',
+        'offer_id',
+        m.recordPk,
+        `EXTERNAL_DEPENDENCY: Offer ${m.recordPk} is referenced by shopping_list_items.`
+      )
+      await checkDependencyFailClosed(
+        'issue_reports',
+        'offer_id',
+        m.recordPk,
+        `EXTERNAL_DEPENDENCY: Offer ${m.recordPk} has user issue reports in issue_reports.`
+      )
 
       const subMutRes = await params.client.query<{ publish_operation_id: string }>(
         `SELECT pjm.publish_operation_id
@@ -535,13 +988,41 @@ async function checkUndoConflictsAndDependencies(params: {
       }
     }
 
+    if (m.tableName === 'offer_sources' && m.mutationType === 'insert') {
+      const extSourceOffers = await params.client.query<{ id: string }>(
+        `SELECT id::text FROM public.offers WHERE source_id = $1`,
+        [m.recordPk]
+      )
+      const unownedSrcOffer = extSourceOffers.rows.find((r) => !revertingOfferIds.has(r.id))
+      if (unownedSrcOffer) {
+        warnings.push(`Shared parent offer_sources(${m.recordPk}) remains referenced by unaffected offer ${unownedSrcOffer.id} and will be preserved.`)
+      }
+    }
+
     if (m.tableName === 'products' && m.mutationType === 'insert' && deletingProductIds.has(m.recordPk)) {
       const prodNum = Number(m.recordPk)
       const extOffers = await params.client.query<{ id: string }>(
         `SELECT id::text FROM public.offers WHERE product_id = $1`,
         [prodNum]
       )
-      const unownedOffer = extOffers.rows.find((r) => !revertingOfferIds.has(r.id))
+      // An existing offer temporarily linked to `prodNum` by THIS same operation (later sequence_no)
+      // will be restored to its pre_state product_id before this product DELETE executes in reverse sequence order.
+      const unownedOffer = extOffers.rows.find((r) => {
+        if (revertingOfferIds.has(r.id)) return false
+        const sameOpOfferUpdatesAfterInsert = params.mutations
+          .filter(
+            (om) =>
+              om.tableName === 'offers' &&
+              om.mutationType === 'update' &&
+              om.recordPk === r.id &&
+              om.sequenceNo > m.sequenceNo
+          )
+          .sort((a, b) => a.sequenceNo - b.sequenceNo)
+        if (sameOpOfferUpdatesAfterInsert.length === 0) return true
+        const earliestAfterInsert = sameOpOfferUpdatesAfterInsert[0]
+        const revertedProdId = earliestAfterInsert.preState?.product_id
+        return revertedProdId != null && Number(revertedProdId) === prodNum
+      })
       if (unownedOffer) {
         blockedReasons.push(
           `PRODUCT_REFERENCED_EXTERNALLY: Created product ${m.recordPk} is referenced by offer ${unownedOffer.id} outside this operation.`
@@ -559,15 +1040,7 @@ async function checkUndoConflictsAndDependencies(params: {
         )
       }
 
-      const extProposals = await params.client.query<{ id: string }>(
-        `SELECT id::text FROM public.product_alias_proposals WHERE proposed_product_id = $1 LIMIT 1`,
-        [prodNum]
-      ).catch(() => ({ rows: [] }))
-      if (extProposals.rows.length > 0) {
-        blockedReasons.push(
-          `PRODUCT_PROPOSAL_DEPENDENCY: Created product ${m.recordPk} is linked in product_alias_proposals (${extProposals.rows[0].id}).`
-        )
-      }
+
 
       const extImages = await params.client.query<{ id: string }>(
         `SELECT id::text FROM public.product_images WHERE product_id = $1`,
@@ -577,6 +1050,32 @@ async function checkUndoConflictsAndDependencies(params: {
       if (unownedImage) {
         blockedReasons.push(
           `PRODUCT_IMAGE_DEPENDENCY: Created product ${m.recordPk} has external product_images record ${unownedImage.id}.`
+        )
+      }
+    }
+
+    if (m.tableName === 'brands' && m.mutationType === 'insert' && deletingBrandIds.has(m.recordPk)) {
+      const extBrandProducts = await params.client.query<{ id: string }>(
+        `SELECT id::text AS id FROM public.products WHERE brand_id = $1`,
+        [m.recordPk]
+      )
+      const unrelatedBrandProduct = extBrandProducts.rows.find((r) => !deletingProductIds.has(r.id))
+      const extBrandOffers = await params.client.query<{ id: string }>(
+        `SELECT id::text AS id FROM public.offers WHERE brand_id = $1`,
+        [m.recordPk]
+      )
+      const unrelatedBrandOffer = extBrandOffers.rows.find((r) => !revertingOfferIds.has(r.id))
+      let unrelatedBrandAliasId: string | null = null
+      if ((tableColsMap.get('brand_aliases')?.size || 0) > 0) {
+        const extBrandAliases = await params.client.query<{ id: string }>(
+          `SELECT id::text AS id FROM public.brand_aliases WHERE brand_id = $1`,
+          [m.recordPk]
+        )
+        unrelatedBrandAliasId = extBrandAliases.rows.find((r) => !revertingBrandAliasIds.has(r.id))?.id ?? null
+      }
+      if (unrelatedBrandProduct || unrelatedBrandOffer || unrelatedBrandAliasId) {
+        warnings.push(
+          `Shared brand(${m.recordPk}) remains referenced by unrelated catalog records and will be preserved.`
         )
       }
     }
@@ -590,17 +1089,40 @@ async function checkUndoConflictsAndDependencies(params: {
   return { blockedReasons, warnings }
 }
 
-async function applyMutationReversal(client: SqlQueryable, m: JournalMutationEntry): Promise<void> {
+async function applyMutationReversal(
+  client: SqlQueryable,
+  m: JournalMutationEntry,
+  tableColsMap?: Map<string, Set<string>>
+): Promise<void> {
   if (m.reusedExisting) return
 
   if (m.mutationType === 'insert') {
     if (m.tableName === 'offers') {
       await client.query(`DELETE FROM public.offers WHERE id = $1`, [m.recordPk])
     } else if (m.tableName === 'products') {
+      if (!tableColsMap || tableColsMap.get('products')?.has('approved_primary_image_id')) {
+        await client.query(`UPDATE public.products SET approved_primary_image_id = NULL WHERE id = $1`, [Number(m.recordPk)])
+      }
       await client.query(`DELETE FROM public.products WHERE id = $1`, [Number(m.recordPk)])
     } else if (m.tableName === 'product_aliases') {
       await client.query(`DELETE FROM public.product_aliases WHERE id = $1`, [m.recordPk])
     } else if (m.tableName === 'product_images') {
+      if (!tableColsMap || tableColsMap.get('products')?.has('approved_primary_image_id')) {
+        await client.query(`UPDATE public.products SET approved_primary_image_id = NULL WHERE approved_primary_image_id = $1`, [m.recordPk])
+      }
+      const repairsCheck = await client.query<{ reg: string | null }>(
+        `SELECT to_regclass('public.migration_applied_repairs')::text AS reg`
+      )
+      if (repairsCheck.rows[0]?.reg) {
+        await client.query(
+          `UPDATE public.migration_applied_repairs SET reverted_at = now()
+           WHERE table_name = 'products'
+             AND repair_reason = 'backfill_unambiguous_approved_primary_image_id'
+             AND post_state->>'approved_primary_image_id' = $1
+             AND reverted_at IS NULL`,
+          [m.recordPk]
+        )
+      }
       await client.query(`DELETE FROM public.product_images WHERE id = $1`, [m.recordPk])
     } else if (m.tableName === 'offer_display_images') {
       await client.query(`DELETE FROM public.offer_display_images WHERE id = $1`, [m.recordPk])
@@ -608,177 +1130,217 @@ async function applyMutationReversal(client: SqlQueryable, m: JournalMutationEnt
       await client.query(`DELETE FROM public.offer_status_history WHERE id = $1`, [m.recordPk])
     } else if (m.tableName === 'offer_revision_snapshots') {
       await client.query(`DELETE FROM public.offer_revision_snapshots WHERE id = $1`, [m.recordPk])
+    } else if (m.tableName === 'offer_sources') {
+      const refOffers = await client.query<{ c: string }>(
+        `SELECT count(*)::text AS c FROM public.offers WHERE source_id = $1`,
+        [m.recordPk]
+      )
+      if (parseInt(refOffers.rows[0]?.c || '0', 10) === 0) {
+        await client.query(`DELETE FROM public.offer_sources WHERE id = $1`, [m.recordPk])
+      }
+    } else if (m.tableName === 'supermarkets') {
+      const offerCols = tableColsMap?.get('offers') || new Set<string>()
+      const refOffers = offerCols.has('supermarket_id')
+        ? await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM public.offers WHERE supermarket_id = $1`,
+            [m.recordPk]
+          )
+        : await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c
+             FROM public.offers o
+             JOIN public.offer_sources os ON os.id = o.source_id
+             WHERE os.supermarket_id = $1`,
+            [m.recordPk]
+          )
+      if (parseInt(refOffers.rows[0]?.c || '0', 10) === 0) {
+        // Clean up any migration-backfilled parent offer_sources rows for this supermarket that now have zero child offers
+        const repairsCheck = await client.query<{ reg: string | null }>(
+          `SELECT to_regclass('public.migration_applied_repairs')::text AS reg`
+        )
+        const srcRes = await client.query<{ id: string }>(
+          `SELECT os.id::text AS id
+           FROM public.offer_sources os
+           WHERE os.supermarket_id = $1
+             AND NOT EXISTS (SELECT 1 FROM public.offers o WHERE o.source_id = os.id)`,
+          [m.recordPk]
+        )
+        if (srcRes.rows.length > 0 && repairsCheck.rows[0]?.reg) {
+          for (const orphanSrc of srcRes.rows) {
+            const repSrcRes = await client.query<{ id: string }>(
+              `SELECT id::text FROM public.migration_applied_repairs
+               WHERE table_name = 'offer_sources' AND action_type = 'insert' AND record_pk = $1 AND reverted_at IS NULL
+               LIMIT 1`,
+              [orphanSrc.id]
+            )
+            if (repSrcRes.rows.length > 0) {
+              await client.query(`DELETE FROM public.offer_sources WHERE id = $1`, [orphanSrc.id])
+              await client.query(
+                `UPDATE public.migration_applied_repairs SET reverted_at = now() WHERE record_pk = $1 AND table_name = 'offer_sources'`,
+                [orphanSrc.id]
+              )
+            }
+          }
+        }
+      }
+      const refSources = await client.query<{ c: string }>(
+        `SELECT count(*)::text AS c FROM public.offer_sources WHERE supermarket_id = $1`,
+        [m.recordPk]
+      )
+      if (
+        parseInt(refOffers.rows[0]?.c || '0', 10) === 0 &&
+        parseInt(refSources.rows[0]?.c || '0', 10) === 0
+      ) {
+        await client.query(`DELETE FROM public.supermarkets WHERE id = $1`, [m.recordPk])
+      }
+    } else if (m.tableName === 'brand_aliases') {
+      await client.query(`DELETE FROM public.brand_aliases WHERE id = $1`, [m.recordPk])
+    } else if (m.tableName === 'brands') {
+      const refProdRes = await client.query<{ c: string }>(
+        `SELECT count(*)::text AS c FROM public.products WHERE brand_id = $1`,
+        [m.recordPk]
+      )
+      const refOfferRes = await client.query<{ c: string }>(
+        `SELECT count(*)::text AS c FROM public.offers WHERE brand_id = $1`,
+        [m.recordPk]
+      )
+      let refAliasCount = 0
+      const hasBrandAliasesTbl = !tableColsMap || (tableColsMap.get('brand_aliases')?.size || 0) > 0
+      if (hasBrandAliasesTbl) {
+        const regCheck = await client.query<{ reg: string | null }>(
+          `SELECT to_regclass('public.brand_aliases')::text AS reg`
+        )
+        if (regCheck.rows[0]?.reg) {
+          const refAliasRes = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM public.brand_aliases WHERE brand_id = $1`,
+            [m.recordPk]
+          )
+          refAliasCount = parseInt(refAliasRes.rows[0]?.c || '0', 10)
+        }
+      }
+      if (
+        parseInt(refProdRes.rows[0]?.c || '0', 10) === 0 &&
+        parseInt(refOfferRes.rows[0]?.c || '0', 10) === 0 &&
+        refAliasCount === 0
+      ) {
+        await client.query(`DELETE FROM public.brands WHERE id = $1`, [m.recordPk])
+      }
     }
     return
   }
 
   if (m.mutationType === 'update' && m.preState) {
     const pre = m.preState
-    if (m.tableName === 'offers') {
-      await client.query(
-        `UPDATE public.offers SET
-          supermarket_id = $2,
-          city_id = $3,
-          region_id = $4,
-          product_id = $5,
-          title_ar = $6,
-          title_en = $7,
-          offer_start_date = $8,
-          offer_end_date = $9,
-          offer_price = $10,
-          original_price = $11,
-          unit_price = $12,
-          unit_price_unit = $13,
-          status = $14,
-          location_scope = $15,
-          source_offer_id = $16,
-          source_page_number = $17,
-          source_item_number = $18,
-          source_reference = $19,
-          catalog_match_status = $20,
-          catalog_verification_basis = $21,
-          catalog_verified_by = $22,
-          catalog_verified_at = $23,
-          exact_identity_status = $24,
-          assortment_status = $25,
-          item_domain = $26,
-          sale_unit_type = $27,
-          inner_pack_count = $28,
-          each_size_value = $29,
-          each_size_unit = $30,
-          total_content_value = $31,
-          total_content_unit = $32,
-          is_indivisible_sale_unit = $33,
-          price_basis = $34,
-          promo_mechanic = $35,
-          bonus_wording = $36,
-          loyalty_requirement = $37,
-          is_loyalty_required = $38,
-          quantity_limit = $39,
-          quantity_limit_value = $40,
-          image_url = $41,
-          thumbnail_url = $42,
-          image_subject_scope = $43,
-          scoped_assessments = $44::jsonb,
-          reason_codes = $45::text[],
-          published_at = $46,
-          source_document_id = $47,
-          source_pdf_sha256 = $48,
-          source_page_hash = $49,
-          source_offer_anchor = $50,
-          last_publish_operation_id = $51,
-          updated_at = COALESCE($52::timestamptz, now())
-         WHERE id = $1`,
-        [
-          m.recordPk,
-          pre.supermarket_id,
-          pre.city_id,
-          pre.region_id,
-          pre.product_id,
-          pre.title_ar,
-          pre.title_en,
-          pre.offer_start_date,
-          pre.offer_end_date,
-          pre.offer_price,
-          pre.original_price,
-          pre.unit_price,
-          pre.unit_price_unit,
-          pre.status,
-          pre.location_scope,
-          pre.source_offer_id,
-          pre.source_page_number,
-          pre.source_item_number,
-          pre.source_reference,
-          pre.catalog_match_status,
-          pre.catalog_verification_basis,
-          pre.catalog_verified_by,
-          pre.catalog_verified_at,
-          pre.exact_identity_status,
-          pre.assortment_status,
-          pre.item_domain,
-          pre.sale_unit_type,
-          pre.inner_pack_count,
-          pre.each_size_value,
-          pre.each_size_unit,
-          pre.total_content_value,
-          pre.total_content_unit,
-          pre.is_indivisible_sale_unit,
-          pre.price_basis,
-          pre.promo_mechanic,
-          pre.bonus_wording,
-          pre.loyalty_requirement,
-          pre.is_loyalty_required,
-          pre.quantity_limit,
-          pre.quantity_limit_value,
-          pre.image_url,
-          pre.thumbnail_url,
-          pre.image_subject_scope,
-          pre.scoped_assessments != null ? JSON.stringify(pre.scoped_assessments) : null,
-          pre.reason_codes ?? null,
-          pre.published_at,
-          pre.source_document_id ?? null,
-          pre.source_pdf_sha256 ?? null,
-          pre.source_page_hash ?? null,
-          pre.source_offer_anchor ?? null,
-          pre.last_publish_operation_id ?? null,
-          pre.updated_at ?? null
-        ]
+    const liveCols = tableColsMap?.get(m.tableName) || new Set<string>(Object.keys(pre))
+    const IMMUTABLE_COLS = new Set(['id', 'created_at'])
+    const restorableTables = new Set(['offers', 'products', 'product_images', 'offer_display_images', 'offer_sources'])
+    if (!restorableTables.has(m.tableName)) return
+
+    if (m.tableName === 'offer_sources') {
+      const childOffers = await client.query<{ c: string }>(
+        `SELECT count(*)::text AS c FROM public.offers WHERE source_id = $1`,
+        [m.recordPk]
       )
-    } else if (m.tableName === 'products') {
-      await client.query(
-        `UPDATE public.products SET
-          approved_primary_image_id = $2,
-          default_image_url = $3,
-          verification_status = COALESCE($4, verification_status),
-          updated_at = COALESCE($5::timestamptz, now())
-         WHERE id = $1`,
-        [
-          Number(m.recordPk),
-          pre.approved_primary_image_id ?? null,
-          pre.default_image_url ?? null,
-          pre.verification_status ?? null,
-          pre.updated_at ?? null
-        ]
-      )
-    } else if (m.tableName === 'product_images') {
-      await client.query(
-        `UPDATE public.product_images SET
-          public_url = $2,
-          storage_object_path = $3,
-          content_sha256 = $4,
-          approval_status = COALESCE($5, 'approved'),
-          role = COALESCE($6, 'primary'),
-          updated_at = COALESCE($7::timestamptz, now())
-         WHERE id = $1`,
-        [
-          m.recordPk,
-          pre.public_url,
-          pre.storage_object_path,
-          pre.content_sha256,
-          pre.approval_status,
-          pre.role,
-          pre.updated_at ?? null
-        ]
-      )
-    } else if (m.tableName === 'offer_display_images') {
-      await client.query(
-        `UPDATE public.offer_display_images SET
-          public_url = $2,
-          storage_object_path = $3,
-          content_sha256 = $4,
-          approval_status = COALESCE($5, 'approved'),
-          updated_at = COALESCE($6::timestamptz, now())
-         WHERE id = $1`,
-        [
-          m.recordPk,
-          pre.public_url,
-          pre.storage_object_path,
-          pre.content_sha256,
-          pre.approval_status,
-          pre.updated_at ?? null
-        ]
-      )
+      if (parseInt(childOffers.rows[0]?.c || '0', 10) > 0) {
+        throw new Error(
+          `SEMANTIC_REVERSAL_IMPOSSIBLE: Shared offer_sources(${m.recordPk}) is still referenced by ${childOffers.rows[0].c} active offer(s).`
+        )
+      }
     }
+
+    const workingPre: Record<string, any> = { ...pre }
+    if (m.tableName === 'offers' && !liveCols.has('supermarket_id')) {
+      // Semantic restoration of relocated leaflet columns after Phase 4 retirement (019)
+      const liveOfferRes = await client.query<Record<string, any>>(
+        `SELECT o.source_id, os.supermarket_id AS p_sm_id, os.source_document_id AS p_doc_id, os.pdf_sha256 AS p_sha,
+                os.offer_start_date AS p_start, os.offer_end_date AS p_end, os.location_scope AS p_scope,
+                os.city_id AS p_city, os.region_id AS p_region
+         FROM public.offers o
+         LEFT JOIN public.offer_sources os ON os.id = o.source_id
+         WHERE o.id = $1
+         LIMIT 1`,
+        [m.recordPk]
+      )
+      const liveParent = liveOfferRes.rows[0] || null
+      if (liveParent && liveParent.source_id) {
+        const preSm = workingPre.supermarket_id ?? null
+        const preDoc = workingPre.source_document_id ?? null
+        const preSha = workingPre.source_pdf_sha256 ?? null
+        if (
+          (preSm && liveParent.p_sm_id && String(preSm) !== String(liveParent.p_sm_id)) ||
+          (preDoc && liveParent.p_doc_id && String(preDoc) !== String(liveParent.p_doc_id)) ||
+          (preSha && liveParent.p_sha && String(preSha) !== String(liveParent.p_sha))
+        ) {
+          throw new Error(
+            `SEMANTIC_REVERSAL_IMPOSSIBLE: Historical offer(${m.recordPk}) pre_state identity disagrees with parent offer_sources(${liveParent.source_id}).`
+          )
+        }
+        const normDateStr = (v: any) => normalizeValueForEraComparison('offer_start_date', v)
+        if (Object.prototype.hasOwnProperty.call(workingPre, 'offer_start_date') && !Object.prototype.hasOwnProperty.call(workingPre, 'override_start_date') && liveCols.has('override_start_date')) {
+          workingPre.override_start_date =
+            normDateStr(workingPre.offer_start_date) === normDateStr(liveParent.p_start)
+              ? null
+              : workingPre.offer_start_date
+        }
+        if (Object.prototype.hasOwnProperty.call(workingPre, 'offer_end_date') && !Object.prototype.hasOwnProperty.call(workingPre, 'override_end_date') && liveCols.has('override_end_date')) {
+          workingPre.override_end_date =
+            normDateStr(workingPre.offer_end_date) === normDateStr(liveParent.p_end)
+              ? null
+              : workingPre.offer_end_date
+        }
+        if (Object.prototype.hasOwnProperty.call(workingPre, 'location_scope') && !Object.prototype.hasOwnProperty.call(workingPre, 'override_location_scope') && liveCols.has('override_location_scope')) {
+          const preScope = workingPre.location_scope ?? 'national'
+          const preCity = preScope === 'city' ? (workingPre.city_id ?? null) : null
+          const preRegion = preScope === 'national' ? null : (workingPre.region_id ?? null)
+          const sameGeo =
+            preScope === (liveParent.p_scope ?? 'national') &&
+            (preCity ?? null) === (liveParent.p_city ?? null) &&
+            (preRegion ?? null) === (liveParent.p_region ?? null)
+          workingPre.override_location_scope = sameGeo ? null : preScope
+          if (liveCols.has('override_city_id')) workingPre.override_city_id = sameGeo ? null : preCity
+          if (liveCols.has('override_region_id')) workingPre.override_region_id = sameGeo ? null : preRegion
+        }
+      }
+    }
+
+    const post = m.postState || null
+    const colsToRestore = Object.keys(workingPre)
+      .filter((col) => {
+        if (IMMUTABLE_COLS.has(col) || !liveCols.has(col) || !/^[a-z_][a-z0-9_]*$/.test(col)) return false
+        if (!post || col === 'last_publish_operation_id' || col === 'updated_at') return true
+        if (!Object.prototype.hasOwnProperty.call(post, col)) return true
+        const preNorm = JSON.stringify(normalizeValueForEraComparison(col, workingPre[col] ?? null))
+        const postNorm = JSON.stringify(normalizeValueForEraComparison(col, post[col] ?? null))
+        return preNorm !== postNorm
+      })
+      .sort()
+    if (colsToRestore.length === 0) return
+
+    const pkVal = m.tableName === 'products' ? Number(m.recordPk) : m.recordPk
+    const paramsArr: any[] = [pkVal]
+    const setClauses: string[] = []
+    for (const col of colsToRestore) {
+      let val = workingPre[col]
+      if (col === 'known_options' && val != null && typeof val !== 'string') {
+        val = JSON.stringify(val)
+      } else if (UNIT_PROJECTION_COLUMNS.has(col) && typeof val === 'string') {
+        val = normalizeMeasurementUnitCode(val)
+      } else if (DATE_PROJECTION_COLUMNS.has(col) && val != null) {
+        val = normalizeValueForEraComparison(col, val)
+      }
+      paramsArr.push(val ?? null)
+      const idx = paramsArr.length
+      if (col === 'known_options' || col === 'category_attributes') {
+        setClauses.push(`${col} = $${idx}::jsonb`)
+      } else if (col === 'updated_at') {
+        setClauses.push(`${col} = COALESCE($${idx}::timestamptz, now())`)
+      } else {
+        setClauses.push(`${col} = $${idx}`)
+      }
+    }
+    await client.query(
+      `UPDATE public.${m.tableName} SET ${setClauses.join(', ')} WHERE id = $1`,
+      paramsArr
+    )
   }
 }
 
@@ -1001,13 +1563,22 @@ export async function undoLastPublish(params: {
     )
 
     // Execute exact reverse sequence order inside the single transaction
+    const reversalColsMap = await loadTableColumnsMap(params.client, [
+      'offers',
+      'products',
+      'product_images',
+      'offer_display_images',
+      'offer_sources'
+    ])
+    await params.client.query(`SET LOCAL wifran.historical_undo_restore = 'true'`)
     const reverseMutations = [...details.mutations].sort((a, b) => b.sequenceNo - a.sequenceNo)
     for (const mut of reverseMutations) {
-      await applyMutationReversal(params.client, mut)
+      await applyMutationReversal(params.client, mut, reversalColsMap)
       if (!mut.reusedExisting) {
         revertedCount++
       }
     }
+    await params.client.query(`SET LOCAL wifran.historical_undo_restore = 'false'`)
 
     // Record permanent audit entry for this Undo action itself (REV-14)
     undoAuditId = crypto.randomUUID()

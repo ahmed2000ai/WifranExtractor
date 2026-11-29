@@ -8,6 +8,8 @@ export interface ResolvedEntity {
 
 export interface StagedLeafletHeader {
   supermarketId?: string | null
+  supermarketName?: string | null
+  supermarketNameAr?: string | null
   region?: string | null
   locationScope?: 'national' | 'region' | 'city' | null
   cityId?: string | null

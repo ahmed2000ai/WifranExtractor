@@ -28,6 +28,7 @@ export type DisplayUnitPriceResult = {
     | 'missing_total_content'
     | 'unsupported_unit'
     | 'non_grocery_item'
+    | 'unknown_product_domain'
     | 'unsafe_conversion'
     | null;
 };

@@ -65,9 +65,9 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
     );
 
     expect(screen.getByText(/1\. Batch Setup/i)).toBeInTheDocument();
-    expect(screen.getByText(/2\. Processing/i)).toBeInTheDocument();
-    expect(screen.getByText(/3\. Review/i)).toBeInTheDocument();
-    expect(screen.getByText(/4\. Publication/i)).toBeInTheDocument();
+    expect(screen.getByText(/2\. Extraction & Processing/i)).toBeInTheDocument();
+    expect(screen.getByText(/3\. Matching & Review/i)).toBeInTheDocument();
+    expect(screen.getByText(/4\. Pre-Publication & Publish/i)).toBeInTheDocument();
     expect(screen.queryByText(/5\./)).not.toBeInTheDocument();
 
     expect(screen.getByText(/Full-Page Extraction/i)).toBeInTheDocument();
@@ -394,11 +394,11 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
 
     render(<UnifiedBatchPreview batchId="batch-fix07-step3" onBack={vi.fn()} />);
 
-    expect(await screen.findByText(/Step 3 — Consolidated Operator Review/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Step 3 — Matching & Consolidated Review/i)).toBeInTheDocument();
 
     // Triage filter shows Ready (1), Needs Review (0), Blocked (1)
     expect(screen.getByRole('button', { name: /✓ Ready \(1\)/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /⛔ Blocked \(Deferred\) \(1\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /⛔ Blocked \(1\)/i })).toBeInTheDocument();
 
     // Bulk approve ONLY touches Ready item, NEVER blocked item!
     fireEvent.click(screen.getByRole('button', { name: /Approve Safe Ready Matches \(1\)/i }));
@@ -430,7 +430,7 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
 
   it('BatchWorkflowStepper renders strictly 4 steps and Step 4 ProductMatchingReview shows preflight readiness & DB guard', async () => {
     render(<BatchWorkflowStepper currentStep={4} />);
-    expect(screen.getByText(/4\. Publication/i)).toBeInTheDocument();
+    expect(screen.getByText(/4\. Pre-Publication & Publish/i)).toBeInTheDocument();
     expect(screen.queryByText(/5\./)).not.toBeInTheDocument();
     cleanup();
 
@@ -484,7 +484,7 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
 
     render(<ProductMatchingReview batchId="b-step4-preflight" offers={[]} onBack={vi.fn()} />);
 
-    expect(await screen.findByText(/Step 4 — Publication & Product Reconciliation/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Step 4 — Pre-Publication Review & Publication/i)).toBeInTheDocument();
     expect(screen.getByText(/Ready to Publish Now:/i)).toBeInTheDocument();
     expect(screen.getByText(/Blocked \/ Excluded:/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Publish 0 Ready Offers/i })).toBeDisabled();

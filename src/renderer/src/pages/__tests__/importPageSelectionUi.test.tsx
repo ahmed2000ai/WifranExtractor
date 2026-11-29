@@ -74,6 +74,10 @@ function createMockWifranExtractor() {
           batchId: 'batch-2026-11-16T08-39-30-dacbb8',
           createdAt: '2026-11-16T08:39:30.000Z',
           status: 'completed',
+          leaflets: [
+            { leafletId: 'lf-1', fileName: 'danube-offers.pdf' },
+            { leafletId: 'lf-2', fileName: 'tamimi-offers.pdf' }
+          ],
           totals: {
             totalPdfs: 1,
             completedPdfs: 1,
@@ -201,7 +205,10 @@ describe('WIFRAN-EXTRACTOR-IMPORT-PAGES-001: Unified Batch Leaflet UI', () => {
 
       await waitFor(() => {
         expect(screen.getByText(/Recent Batch Extractions/i)).toBeInTheDocument();
+        expect(screen.getByText('PDF File(s)')).toBeInTheDocument();
         expect(screen.getByText('batch-2026-11-16T08-39-30-dacbb8')).toBeInTheDocument();
+        expect(screen.getByText('danube-offers.pdf')).toBeInTheDocument();
+        expect(screen.getByText('tamimi-offers.pdf')).toBeInTheDocument();
       });
     });
   });

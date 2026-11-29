@@ -47,7 +47,12 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('config:verifySchemaReadiness', async (_event, context?: DatabaseContext) => {
-    const resolvedContext: DatabaseContext = context === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI'
+    const resolvedContext: DatabaseContext =
+      process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+        ? 'DEVELOPMENT_TEST'
+        : context === 'DEVELOPMENT_TEST'
+          ? 'DEVELOPMENT_TEST'
+          : 'PRODUCTION_UI'
     return await assessSchemaCompatibility({ context: resolvedContext })
   })
 

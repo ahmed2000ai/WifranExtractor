@@ -68,6 +68,9 @@ const UUID_LULU = 'c2cc16c2-0003-4444-b000-c00000000003'
 const UUID_JEDDAH = 'a6f7b140-0002-4444-a000-000000000002'
 
 function buildOffer(overrides: Partial<UnifiedBatchOffer> = {}): UnifiedBatchOffer {
+  const eachVal = overrides.each_size_value !== undefined ? overrides.each_size_value : 1
+  const eachUnit = overrides.each_size_unit !== undefined ? overrides.each_size_unit : 'L'
+  const pack = overrides.inner_pack_count !== undefined ? overrides.inner_pack_count : 1
   return {
     batchOfferKey: 'batch-ver:l1:1:o01',
     batchId: 'batch-ver',
@@ -101,12 +104,12 @@ function buildOffer(overrides: Partial<UnifiedBatchOffer> = {}): UnifiedBatchOff
     discountPercent: 24,
     promoNotes: null,
     sizeOrWeight: '1L',
-    each_size_value: 1,
-    each_size_unit: 'L',
-    inner_pack_count: 1,
+    each_size_value: eachVal,
+    each_size_unit: eachUnit,
+    inner_pack_count: pack,
     sale_unit_type: 'piece',
-    total_content_value: 1,
-    total_content_unit: 'L',
+    total_content_value: overrides.total_content_value !== undefined ? overrides.total_content_value : (eachVal != null ? eachVal * (pack || 1) : 1),
+    total_content_unit: overrides.total_content_unit !== undefined ? overrides.total_content_unit : eachUnit,
     free_units_text: null,
     customer_limit: null,
     productThumbCropPath: null,
@@ -407,6 +410,7 @@ describe('WIFRAN FIX-08 Pre-Deployment Verification: Identity, Migration 010 Aud
       const nextWeekOffer = buildOffer({
         ...baseOffer,
         batchId: 'batch-wk47',
+        leafletId: 'leaflet-wk47',
         batchOfferKey: 'batch-wk47:leaflet-wk47:1:item_0',
         sourceDocumentId: 'doc_wk47_different',
         sourceFileFingerprint: 'bbbb'.repeat(16),

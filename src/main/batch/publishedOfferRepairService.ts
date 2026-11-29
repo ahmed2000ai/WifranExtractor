@@ -583,6 +583,15 @@ export async function executeOrPreviewPublishedOfferRepairs(input: {
         .map((r) => r.item.publicationState?.offerId)
         .filter((id): id is string => Boolean(id));
 
+      const offerColsRes = await pgClient.query<{ column_name: string }>(
+        `SELECT column_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'offers'`
+      );
+      const offerColSet = new Set(offerColsRes.rows.map((r) => r.column_name));
+      const hasLegacyOfferImageUrl = offerColSet.has('image_url');
+      const hasLegacyOfferThumbnailUrl = offerColSet.has('thumbnail_url');
+
       if (offerIds.length > 0) {
         const dbRes = await pgClient.query<DbLiveOfferState>(
           `SELECT
@@ -593,8 +602,8 @@ export async function executeOrPreviewPublishedOfferRepairs(input: {
              o.assortment_status,
              o.catalog_match_status,
              o.exact_identity_status,
-             o.image_url,
-             o.thumbnail_url,
+             ${hasLegacyOfferImageUrl ? 'o.image_url' : 'NULL::text AS image_url'},
+             ${hasLegacyOfferThumbnailUrl ? 'o.thumbnail_url' : 'NULL::text AS thumbnail_url'},
              o.image_subject_scope,
              o.each_size_value::float8 AS each_size_value,
              o.each_size_unit,
@@ -1869,19 +1878,36 @@ export async function executeOrPreviewPublishedOfferRepairs(input: {
 
         const preImgOfferRes = await pgClient.query(`SELECT * FROM public.offers WHERE id = $1`, [offerId]);
         const preImgOffer = preImgOfferRes.rows[0] || null;
+        const hasLegacyOfferThumbnailUrl = Boolean(
+          preImgOffer && Object.prototype.hasOwnProperty.call(preImgOffer, 'thumbnail_url')
+        );
+        const hasLegacyOfferImageUrl = Boolean(
+          preImgOffer && Object.prototype.hasOwnProperty.call(preImgOffer, 'image_url')
+        );
         const nextSubjectScope =
           a.assortInfo.isAssortment || a.liveRow?.assortment_status === 'multiple_variants'
             ? 'representative_assortment'
             : preImgOffer?.image_subject_scope || 'product_package';
+        const setImgClauses = [
+          ...(hasLegacyOfferThumbnailUrl ? ['thumbnail_url = $1'] : []),
+          ...(hasLegacyOfferImageUrl ? ['image_url = $1'] : []),
+          'image_subject_scope = $2',
+          'updated_at = NOW()'
+        ];
         const updImgRes = await pgClient.query(
-          `UPDATE public.offers
-           SET thumbnail_url = $1,
-               image_url = $1,
-               image_subject_scope = $2,
-               updated_at = NOW()
-           WHERE id = $3
-           RETURNING *`,
-          [effectivePublicUrl, nextSubjectScope, offerId]
+          hasLegacyOfferThumbnailUrl || hasLegacyOfferImageUrl
+            ? `UPDATE public.offers
+               SET ${setImgClauses.join(',\n                   ')}
+               WHERE id = $3
+               RETURNING *`
+            : `UPDATE public.offers
+               SET image_subject_scope = $1,
+                   updated_at = NOW()
+               WHERE id = $2
+               RETURNING *`,
+          hasLegacyOfferThumbnailUrl || hasLegacyOfferImageUrl
+            ? [effectivePublicUrl, nextSubjectScope, offerId]
+            : [nextSubjectScope, offerId]
         );
         if (hasJournalTables && maintenanceOperationId && updImgRes.rows[0]) {
           seqNo = await recordJournalMutation({

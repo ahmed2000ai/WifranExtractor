@@ -19,6 +19,7 @@ declare global {
       files: {
         selectPdf: () => Promise<import('../../shared/types/importForm').SelectedPdfFile | null>
         selectMultiplePdfs: () => Promise<import('../../shared/types/importForm').SelectedPdfFile[]>
+        inspectPdfAsync: (input: { filePath: string }) => Promise<import('../../shared/types/importForm').PdfAsyncInspectionResult>
       }
       pdf: {
         getPageCount: (filePath: string) => Promise<number>
@@ -165,6 +166,7 @@ declare global {
             contentFingerprint?: string
           }>
           extractionPipelineMode?: import('../shared/types/batchExtraction').ExtractionPipelineMode
+          renderDpi?: 200 | 400
           forceReextract?: boolean
         }) => Promise<{
           totalSelectedFiles?: number
@@ -204,6 +206,7 @@ declare global {
             incompatibilityReasons: string[]
           }>
         }>
+        validatePreflight: (input: import('../../shared/types/batchExtraction').ExtractionPreflightInput) => Promise<import('../shared/types/batchExtraction').ExtractionPreflightResult>
         create: (input: {
           files: Array<{
             path: string
@@ -219,9 +222,12 @@ declare global {
           executionMode?: 'flex' | 'standard'
           extractionPipelineMode?: import('../shared/types/batchExtraction').ExtractionPipelineMode
           model?: string
+          b1ModelOptionKey?: import('../shared/utils/b1ModelSelection').B1ModelOptionKey
+          b1ModelSelection?: import('../shared/utils/b1ModelSelection').B1ModelConfig
           approvedMaxBudgetUsd?: number | null
           autoRunCatalogMatching?: boolean
           targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+          renderDpi?: 200 | 400
         }) => Promise<import('../shared/types/batchExtraction').BatchManifest>
         start: (input: {
           batchId: string
@@ -252,6 +258,16 @@ declare global {
           autoRunCatalogMatching?: boolean
           targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
         }) => Promise<import('../shared/types/batchExtraction').BatchManifest>
+        runExceptionRecovery: (input: {
+          batchId: string
+          leafletId?: string
+          approvedMaxBudgetUsd?: number | null
+        }) => Promise<{
+          deterministicRepairsCount: number
+          aiRecoveriesCount: number
+          aiFailedCount: number
+          totalAiCostUsd: number
+        }>
         getManifest: (batchId: string) => Promise<import('../shared/types/batchExtraction').BatchManifest | null>
         list: () => Promise<import('../shared/types/batchExtraction').BatchManifest[]>
         getUnifiedOffers: (input: { batchId: string; filters?: import('../shared/types/batchExtraction').BatchFilterOptions }) => Promise<import('../shared/types/batchExtraction').UnifiedBatchOffer[]>
@@ -289,6 +305,9 @@ declare global {
           manifest: import('../shared/types/batchExtraction').BatchManifest
           transferredLeafletCount: number
         }>
+        getTrace: (batchId: string, limit?: number) => Promise<any[]>
+        exportTrace: (batchId: string, format?: 'json' | 'jsonl') => Promise<string>
+        onTraceEvent: (callback: (event: any) => void) => () => void
         onProgress: (callback: (event: import('../shared/types/batchExtraction').BatchProgressEvent) => void) => () => void
       }
       matching: {
@@ -296,11 +315,15 @@ declare global {
         start: (input: {
           batchId: string
           mode?: 'full' | 'resume'
-          approvedByOperator: boolean
-          approvedMaxBudgetUsd: number
+          approvedByOperator?: boolean
+          approvedMaxBudgetUsd?: number | null
           flexTimeoutMs?: number
           targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
         }) => Promise<import('../shared/types/catalogMatching').MatchingRunManifest>
+        refreshDeterministic: (input: {
+          batchId: string
+          targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+        } | string) => Promise<import('../shared/types/catalogMatching').MatchingRunManifest>
         pause: (batchId: string) => Promise<{ accepted: boolean; message: string }>
         cancel: (batchId: string) => Promise<{ accepted: boolean; message: string }>
         getRetryFailedSummary: (
@@ -308,8 +331,8 @@ declare global {
         ) => Promise<import('../shared/types/catalogMatching').RetryFailedPreflightSummary>
         retryFailedOnly: (input: {
           batchId: string
-          approvedByOperator: boolean
-          approvedMaxBudgetUsd: number
+          approvedByOperator?: boolean
+          approvedMaxBudgetUsd?: number | null
           targetRequestKeys?: string[]
           flexTimeoutMs?: number
           targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
@@ -345,12 +368,15 @@ declare global {
           operatorAuthorizedProductionPublish?: boolean
           allowExpiredForDevTest?: boolean
           preflightOnly?: boolean
+          confirmationToken?: string
+          selectedOfferKeys?: string[]
           idempotencyKey?: string
           approvedUpdateSourceIds?: string[]
           approveAllUpdates?: boolean
           enforceUpdateApproval?: boolean
           overrideConflictSourceIds?: string[]
         }) => Promise<any>
+        cancelPublishConfirmation?: (input: { confirmationToken?: string | null }) => Promise<{ invalidated: boolean }>
         getPublicationHistory: (input?: {
           context?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
           limit?: number
@@ -378,6 +404,7 @@ declare global {
           operatorAuthorizedProductionPublish?: boolean
         }) => Promise<any>
         onProgress: (callback: (event: import('../shared/types/catalogMatching').MatchingProgressEvent) => void) => () => void
+        onPublicationProgress?: (callback: (event: import('../shared/types/catalogMatching').PublicationProgressEvent) => void) => () => void
       }
     }
   }

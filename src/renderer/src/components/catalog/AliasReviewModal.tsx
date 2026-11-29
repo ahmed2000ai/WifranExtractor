@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useEscapeToClose } from '../../hooks/useEscapeToClose'
 import type {
   ProductAliasProposal,
   OperatorAuthContext
@@ -44,6 +45,7 @@ export const AliasReviewModal: React.FC<AliasReviewModalProps> = ({
   const [reason, setReason] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
+  useEscapeToClose(isOpen && Boolean(proposal), onClose, { disabled: submitting })
 
   if (!isOpen || !proposal) return null
 

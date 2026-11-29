@@ -2,8 +2,6 @@ import { CanonicalOffer } from '../types/canonicalOffer';
 import { ComparisonSafetyResult, ComparisonUnit } from '../types/comparisonSafety';
 import { parseAndNormalizeQuantity, toCanonicalOfferUnit, detectItemDomainFromTitle } from './priceAndUnitNormalizer';
 
-const DOMAIN_EXCLUSIONS = ['electronics', 'appliance', 'other_non_grocery'];
-
 export function evaluateComparisonSafety(input: {
   canonicalOffer: CanonicalOffer;
 }): ComparisonSafetyResult {
@@ -52,9 +50,10 @@ export function evaluateComparisonSafety(input: {
     return result;
   }
 
-  // 3. Domain exclusions
-  if (DOMAIN_EXCLUSIONS.includes(effectiveDomain)) {
-    result.comparison_exclusion_reason = 'non_grocery_item';
+  // 3. Grocery-only domain enforcement (non-grocery and unknown domains are excluded)
+  if (effectiveDomain !== 'grocery') {
+    result.comparison_exclusion_reason =
+      effectiveDomain === 'unknown' ? 'unknown_product_domain' : 'non_grocery_item';
     return result;
   }
 

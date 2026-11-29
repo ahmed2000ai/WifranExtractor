@@ -133,13 +133,17 @@ export class DocumentExtractionHistoryService {
   private readonly indexFilePath: string
   private readonly autoBackfill: boolean
   private hasBackfilled = false
+  private static readonly pdfShaCache = new Map<string, { mtimeMs: number; sizeBytes: number; sha256: string }>()
 
   constructor(options?: { baseDir?: string; indexFilePath?: string; autoBackfill?: boolean }) {
     this.autoBackfill = options?.autoBackfill ?? true
     if (options?.indexFilePath) {
       this.indexFilePath = options.indexFilePath
     } else {
-      const workspaceFolder = process.env.WIFRAN_OFFLINE_UAT === '1' ? 'workspaces_uat' : 'Extracts'
+      const workspaceFolder =
+        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'workspaces_uat'
+          : 'Extracts'
       const baseDir = options?.baseDir || path.join(process.cwd(), workspaceFolder)
       this.indexFilePath = path.join(baseDir, '.wifran-document-history.json')
     }
@@ -152,34 +156,57 @@ export class DocumentExtractionHistoryService {
   public static computePdfSha256(filePath: string): string | null {
     try {
       if (!fs.existsSync(filePath)) return null
+      const st = fs.statSync(filePath)
+      const norm = path.resolve(filePath)
+      const cached = DocumentExtractionHistoryService.pdfShaCache.get(norm)
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.sizeBytes === st.size) {
+        return cached.sha256
+      }
       const buf = fs.readFileSync(filePath)
-      return crypto.createHash('sha256').update(buf).digest('hex')
+      const sha = crypto.createHash('sha256').update(buf).digest('hex')
+      DocumentExtractionHistoryService.pdfShaCache.set(norm, {
+        mtimeMs: st.mtimeMs,
+        sizeBytes: st.size,
+        sha256: sha
+      })
+      return sha
     } catch {
       return null
     }
   }
 
+  private cachedIndex: DocumentHistoryIndexFile | null = null
+  private cachedIndexMtimeMs: number = 0
+
   private loadIndex(): DocumentHistoryIndexFile {
     try {
       if (!fs.existsSync(this.indexFilePath)) {
-        return {
+        this.cachedIndex = {
           schemaVersion: 'wifran.doc_history/1.0',
           updatedAt: new Date().toISOString(),
           pages: {}
         }
+        return this.cachedIndex
+      }
+      const st = fs.statSync(this.indexFilePath)
+      if (this.cachedIndex && this.cachedIndexMtimeMs === st.mtimeMs) {
+        return this.cachedIndex
       }
       const parsed = JSON.parse(fs.readFileSync(this.indexFilePath, 'utf8'))
       if (parsed && typeof parsed.pages === 'object' && parsed.pages !== null) {
-        return parsed as DocumentHistoryIndexFile
+        this.cachedIndex = parsed as DocumentHistoryIndexFile
+        this.cachedIndexMtimeMs = st.mtimeMs
+        return this.cachedIndex
       }
     } catch {
       // Return fresh empty index if damaged; never silently corrupt caller flow
     }
-    return {
+    this.cachedIndex = {
       schemaVersion: 'wifran.doc_history/1.0',
       updatedAt: new Date().toISOString(),
       pages: {}
     }
+    return this.cachedIndex
   }
 
   private saveIndexAtomic(index: DocumentHistoryIndexFile): void {
@@ -191,6 +218,12 @@ export class DocumentExtractionHistoryService {
     const tmpPath = `${this.indexFilePath}.tmp.${process.pid}`
     fs.writeFileSync(tmpPath, JSON.stringify(index, null, 2), 'utf8')
     fs.renameSync(tmpPath, this.indexFilePath)
+    this.cachedIndex = index
+    try {
+      this.cachedIndexMtimeMs = fs.statSync(this.indexFilePath).mtimeMs
+    } catch {
+      this.cachedIndexMtimeMs = Date.now()
+    }
   }
 
   private buildPageRecordKey(documentId: string, pageNumber: number, compatibilityProfile?: PreExtractionCompatibilityProfile): string {
@@ -348,6 +381,7 @@ export class DocumentExtractionHistoryService {
     extractionPipelineMode?: ExtractionPipelineMode
     modelId?: string
     tier?: 'flex' | 'standard'
+    renderDpi?: number
     forceReextract?: boolean
   }): PreExtractionDuplicateInspectionResult {
     this.ensureBackfilled()
@@ -358,7 +392,8 @@ export class DocumentExtractionHistoryService {
     const expectedProfile: PreExtractionCompatibilityProfile = {
       ...CURRENT_HYBRID_COMPATIBILITY_PROFILE,
       pipelineMode,
-      modelId
+      modelId,
+      ...(params.renderDpi ? { renderDpi: params.renderDpi } : {})
     }
 
     const seenFingerprints = new Map<string, string>()
@@ -548,6 +583,14 @@ export class DocumentExtractionHistoryService {
     this.hasBackfilled = true
     const extractsDir = path.dirname(this.indexFilePath)
     if (!fs.existsSync(extractsDir)) return
+    // If the index already exists on disk and has indexed pages, reuse it directly without
+    // re-scanning the entire Extracts and Leaflets filesystem trees on every duplicate check.
+    if (fs.existsSync(this.indexFilePath)) {
+      const existing = this.loadIndex()
+      if (Object.keys(existing.pages).length > 0) {
+        return
+      }
+    }
     try {
       this.backfillHistoricalExtractions({ extractsDir })
     } catch {
@@ -609,7 +652,24 @@ export class DocumentExtractionHistoryService {
     }
 
     let pdfPathBySha: Map<string, string> | null = null
-    const lookupPdfPathBySha = (shaQuery: string): string | null => {
+    const lookupPdfPathBySha = (shaQuery: string, preferredFileName?: string | null): string | null => {
+      const targetSha = shaQuery.toLowerCase()
+
+      // Fast-path: if preferredFileName is known, test it directly in search dirs before full traversal
+      if (preferredFileName) {
+        for (const dir of pdfSearchDirs) {
+          if (!dir || !fs.existsSync(dir)) continue
+          const candidatePath = path.join(dir, preferredFileName)
+          if (fs.existsSync(candidatePath)) {
+            const sha = getCachedPdfSha(candidatePath)
+            if (sha && sha.toLowerCase() === targetSha) {
+              if (pdfPathBySha) pdfPathBySha.set(targetSha, candidatePath)
+              return candidatePath
+            }
+          }
+        }
+      }
+
       if (pdfPathBySha === null) {
         pdfPathBySha = new Map<string, string>()
         for (const dir of pdfSearchDirs) {
@@ -619,8 +679,8 @@ export class DocumentExtractionHistoryService {
               if (ent.isFile() && /\.pdf$/i.test(ent.name)) {
                 const fullPath = path.join(dir, ent.name)
                 const sha = getCachedPdfSha(fullPath)
-                if (sha && !pdfPathBySha.has(sha)) {
-                  pdfPathBySha.set(sha, fullPath)
+                if (sha && !pdfPathBySha.has(sha.toLowerCase())) {
+                  pdfPathBySha.set(sha.toLowerCase(), fullPath)
                 }
               }
             }
@@ -629,7 +689,7 @@ export class DocumentExtractionHistoryService {
           }
         }
       }
-      return pdfPathBySha.get(shaQuery) ?? null
+      return pdfPathBySha.get(targetSha) ?? null
     }
 
     interface CandidateWorkspace {
@@ -641,6 +701,7 @@ export class DocumentExtractionHistoryService {
       fileFingerprint: string | null
       pipelineMode?: ExtractionPipelineMode
       modelId?: string
+      renderDpi?: number
       supermarketId?: string | null
       offerStartDate?: string | null
       offerEndDate?: string | null
@@ -677,6 +738,7 @@ export class DocumentExtractionHistoryService {
               fileFingerprint: l.fileFingerprint || null,
               pipelineMode: manifest.extractionPipelineMode,
               modelId: manifest.model,
+              renderDpi: l.renderDpi || manifest.renderDpi || undefined,
               supermarketId: l.metadata?.supermarketId ?? null,
               offerStartDate: l.metadata?.offerStartDate ?? null,
               offerEndDate: l.metadata?.offerEndDate ?? null,
@@ -770,6 +832,16 @@ export class DocumentExtractionHistoryService {
           parsedWsManifest = JSON.parse(fs.readFileSync(wsManifestPath, 'utf8'))
         } catch {
           parsedWsManifest = null
+        }
+      }
+
+      let parsedWsMetadata: any = null
+      const wsMetadataPath = path.join(wsPath, 'metadata.json')
+      if (fs.existsSync(wsMetadataPath)) {
+        try {
+          parsedWsMetadata = JSON.parse(fs.readFileSync(wsMetadataPath, 'utf8'))
+        } catch {
+          parsedWsMetadata = null
         }
       }
 
@@ -902,7 +974,7 @@ export class DocumentExtractionHistoryService {
 
       // Check pdfSearchDirs lazily in case PDF was moved/renamed
       if (!matchedPdfPath) {
-        matchedPdfPath = lookupPdfPathBySha(resolvedSha)
+        matchedPdfPath = lookupPdfPathBySha(resolvedSha, candidate.fileName)
       }
 
       const resolvedFileName =
@@ -1022,13 +1094,22 @@ export class DocumentExtractionHistoryService {
           continue
         }
 
+        let candidateDpi = candidate.renderDpi;
+        if (!candidateDpi && parsedWsMetadata) {
+          candidateDpi = parsedWsMetadata.renderDpi || parsedWsMetadata.renderedPages?.[0]?.dpi;
+        }
+        if (!candidateDpi && parsedWsManifest) {
+          candidateDpi = parsedWsManifest.renderDpi;
+        }
+
         const profile: PreExtractionCompatibilityProfile = {
           ...CURRENT_HYBRID_COMPATIBILITY_PROFILE,
           pipelineMode: candidate.pipelineMode || 'hybrid_v3',
           modelId:
             parsedResult?.pageResult?.modelId ||
             candidate.modelId ||
-            CURRENT_HYBRID_COMPATIBILITY_PROFILE.modelId
+            CURRENT_HYBRID_COMPATIBILITY_PROFILE.modelId,
+          ...(candidateDpi ? { renderDpi: candidateDpi } : {})
         }
         const compat = isArtifactProfileCompatible(profile, CURRENT_HYBRID_COMPATIBILITY_PROFILE)
         if (!compat.compatible) {

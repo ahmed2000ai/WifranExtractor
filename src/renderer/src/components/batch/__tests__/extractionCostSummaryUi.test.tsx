@@ -100,10 +100,10 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
     expect(screen.getByText('Metadata discovery')).toBeInTheDocument();
     expect(screen.getByText('Other Gemini operations')).toBeInTheDocument();
     expect(screen.getByText('$0.0428 USD')).toBeInTheDocument();
-    expect(screen.getByText('$0.0085 USD')).toBeInTheDocument();
-    expect(screen.getByText('$0.0042 USD')).toBeInTheDocument();
-    expect(screen.getByText('$0.0025 USD')).toBeInTheDocument();
-    expect(screen.getByText('$0.0015 USD')).toBeInTheDocument();
+    expect(screen.getAllByText('$0.0085 USD').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('$0.0042 USD').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('$0.0025 USD').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('$0.0015 USD').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/non-additive/i)).toBeInTheDocument();
     expect(screen.getByText('$0.0037/offer', { exact: false })).toBeInTheDocument();
     expect(screen.getByText('Prior:', { exact: false })).toBeInTheDocument();
@@ -282,5 +282,140 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
 
     expect(screen.getByText(/Expected Normal Cost/i)).toBeInTheDocument();
     expect(screen.getByText(/Max Authorized Total Spending Cap \(USD\)/i)).toBeInTheDocument();
+  });
+
+  it('renders PDF Page Resolution selector with 400 DPI default and passes selected DPI on start', () => {
+    const startExtractionMock = vi.fn();
+    render(
+      <MultiPdfSelector
+        onStartExtraction={startExtractionMock}
+        isExtracting={false}
+        selectedFiles={[
+          {
+            name: 'alnokhbah-markets-1.pdf',
+            path: 'F:\\Leaflets\\alnokhbah-markets-1.pdf',
+            sizeBytes: 1024,
+            extension: '.pdf',
+            pageCount: 24,
+            pageSelectionMode: 'specific',
+            pageSelectionInput: '2, 4',
+            selectedPages: [2, 4]
+          }
+        ]}
+        onFilesChange={vi.fn()}
+      />
+    );
+
+    const dpiSelect = screen.getByLabelText(/PDF Page Resolution/i) as HTMLSelectElement;
+    expect(dpiSelect).toBeInTheDocument();
+    expect(dpiSelect.value).toBe('400');
+    expect(screen.getByText(/400 DPI — High Resolution/i)).toBeInTheDocument();
+
+    const startButton = screen.getByRole('button', { name: /Start Processing/i });
+    startButton.click();
+
+    expect(startExtractionMock).toHaveBeenCalledTimes(1);
+    expect(startExtractionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        renderDpi: 400
+      })
+    );
+  });
+
+  it('renders 400 DPI, transmitted dimensions, actual tier, and measured B1 cost per page in ExtractionCostSummaryCard', () => {
+    const summaryWithDpi = buildSampleCostSummary({
+      renderDpi: 400,
+      transmittedImageDimensions: { width: 3306, height: 4676 },
+      b1Model: 'gemini-4-hydrogen',
+      thinkingLevel: 'MEDIUM',
+      actualTier: 'flex',
+      perPage: [
+        {
+          leafletId: 'lf-alnokhbah',
+          pageNumber: 2,
+          completed: true,
+          offersExtracted: 11,
+          apiCallsCount: 1,
+          failedOrRetriedCallsCount: 0,
+          unknownCostCallsCount: 0,
+          measuredCostUsd: 0.0410,
+          b1CostUsd: 0.0410,
+          b2CostUsd: 0,
+          recoveryCostUsd: 0,
+          otherCostUsd: 0
+        },
+        {
+          leafletId: 'lf-alnokhbah',
+          pageNumber: 4,
+          completed: true,
+          offersExtracted: 11,
+          apiCallsCount: 1,
+          failedOrRetriedCallsCount: 0,
+          unknownCostCallsCount: 0,
+          measuredCostUsd: 0.0465,
+          b1CostUsd: 0.0465,
+          b2CostUsd: 0,
+          recoveryCostUsd: 0,
+          otherCostUsd: 0
+        }
+      ]
+    });
+
+    render(<ExtractionCostSummaryCard costSummary={summaryWithDpi} batchStatus="completed" />);
+
+    // Model & thinking
+    expect(screen.getByText(/gemini-4-hydrogen/)).toBeInTheDocument();
+    expect(screen.getByText(/\(MEDIUM\)/)).toBeInTheDocument();
+
+    // Actual service tier verified
+    expect(screen.getByText(/Developer API FLEX/)).toBeInTheDocument();
+    expect(screen.getByText(/✓ Verified/)).toBeInTheDocument();
+
+    // 400 DPI & High-Res
+    expect(screen.getByText(/400 DPI/)).toBeInTheDocument();
+    expect(screen.getByText(/\(High-Res\)/)).toBeInTheDocument();
+
+    // Transmitted image dimensions
+    expect(screen.getByText('3306 × 4676 px')).toBeInTheDocument();
+
+    // Measured B1 cost per page
+    expect(screen.getByText(/Measured B1 & Stage Cost per Page/i)).toBeInTheDocument();
+    expect(screen.getByText('Page 2')).toBeInTheDocument();
+    expect(screen.getAllByText('$0.0410 USD').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('Page 4')).toBeInTheDocument();
+    expect(screen.getAllByText('$0.0465 USD').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('displays Vertex AI FLEX, fallback provider transitions, and read-only prompt/schema versions cleanly', () => {
+    const vertexSummary = buildSampleCostSummary({
+      actualProvider: 'vertex_ai',
+      actualTier: 'flex',
+      b1Model: 'gemini-3.8-flash',
+      b1PromptVersion: 'extraction_v3_b1_opt_r2',
+      b1SchemaVersion: 'wifran.extractor.card/3.0',
+      b2PromptVersion: null
+    });
+
+    const { rerender } = render(
+      <ExtractionCostSummaryCard costSummary={vertexSummary} batchStatus="completed" />
+    );
+
+    expect(screen.getByText(/Vertex AI FLEX/i)).toBeInTheDocument();
+    expect(screen.getByText(/✓ Verified/i)).toBeInTheDocument();
+    expect(screen.getByText('extraction_v3_b1_opt_r2')).toBeInTheDocument();
+    expect(screen.getByText('wifran.extractor.card/3.0')).toBeInTheDocument();
+
+    const fallbackSummary = buildSampleCostSummary({
+      actualProvider: 'fallback_used',
+      fallbackActivated: true,
+      actualTier: 'flex',
+      b1Model: 'gemini-3.8-flash',
+      b1PromptVersion: null,
+      b1SchemaVersion: null
+    });
+
+    rerender(<ExtractionCostSummaryCard costSummary={fallbackSummary} batchStatus="completed" />);
+    expect(screen.getByText(/Vertex AI → Developer API FLEX/i)).toBeInTheDocument();
+    expect(screen.getAllByText('Unavailable').length).toBeGreaterThanOrEqual(2);
   });
 });

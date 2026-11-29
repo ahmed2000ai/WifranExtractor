@@ -1,4 +1,4 @@
-/**
+  /**
  * Brand Grouping and Catalog Candidate Retrieval Service
  * Milestone: WIFRAN-EXTRACTOR-CATALOG-MATCH-001
  *
@@ -35,8 +35,13 @@ export interface AbsenceVerificationResult {
 
 const COMMODITY_KEYWORDS = [
   'طماطم', 'بطاطس', 'بصل', 'خيار', 'تفاح', 'موز', 'برتقال', 'ليمون', 'جزر', 'لحم', 'دجاج', 'سمك',
-  'tomato', 'potato', 'onion', 'cucumber', 'apple', 'banana', 'orange', 'lemon', 'carrot', 'meat', 'beef', 'chicken', 'fish'
+  'بابايا', 'مانجو', 'تمر', 'خبز', 'كرواسون', 'مخبز', 'معجنات', 'مكسرات', 'روبيان', 'جمبري', 'سمك الحليب',
+  'tomato', 'potato', 'onion', 'cucumber', 'apple', 'banana', 'orange', 'lemon', 'carrot', 'meat', 'beef', 'chicken', 'fish',
+  'papaya', 'mango', 'dates', 'bread', 'croissant', 'bakery', 'pastry', 'shrimp', 'milk fish', 'mixed nuts'
 ]
+
+const PACKAGED_CPG_NON_COMMODITY_REGEX =
+  /\b(biscuit(?:s)?|cookies?|chocolate|chips?|cooking\s+oil|sunflower\s+oil|olive\s+oil|vegetable\s+oil|milk|yogurt|cheese|shampoo|detergent|soda|cola|pepsi|tea|coffee|pasta|noodles|macaroni|tuna|mayonnaise|ketchup|sauce|water|juice)\b|(بسكويت|شوكولاتة|شوكولاته|زيت|حليب|لبن|جبن|شامبو|منظف|مكرونة|تونة|عصير|قهوة|شاي)/i
 
 function isLikelyCommodity(text: string): boolean {
   const lower = text.toLowerCase()
@@ -131,8 +136,39 @@ const BRAND_ALIAS_REGISTRY: Record<string, { brandKey: string; nameEn: string; n
   'seara': { brandKey: 'seara', nameEn: 'Seara', nameAr: 'سيارا' },
   'سيارا': { brandKey: 'seara', nameEn: 'Seara', nameAr: 'سيارا' },
   'fakieh': { brandKey: 'fakieh', nameEn: 'Fakieh', nameAr: 'فقيه' },
-  'فقيه': { brandKey: 'fakieh', nameEn: 'Fakieh', nameAr: 'فقيه' }
+  'فقيه': { brandKey: 'fakieh', nameEn: 'Fakieh', nameAr: 'فقيه' },
+  // Cooking oils & pantry brands (bilingual & transliteration equivalents)
+  'sharooq': { brandKey: 'sharooq', nameEn: 'Sharooq', nameAr: 'شروق' },
+  'shurooq': { brandKey: 'sharooq', nameEn: 'Sharooq', nameAr: 'شروق' },
+  'shorooq': { brandKey: 'sharooq', nameEn: 'Sharooq', nameAr: 'شروق' },
+  'شروق': { brandKey: 'sharooq', nameEn: 'Sharooq', nameAr: 'شروق' },
+  'hayat': { brandKey: 'hayat', nameEn: 'Hayat', nameAr: 'حياة' },
+  'حياة': { brandKey: 'hayat', nameEn: 'Hayat', nameAr: 'حياة' },
+  'حياه': { brandKey: 'hayat', nameEn: 'Hayat', nameAr: 'حياة' },
+  'sunny': { brandKey: 'sunny', nameEn: 'Sunny', nameAr: 'صني' },
+  'صني': { brandKey: 'sunny', nameEn: 'Sunny', nameAr: 'صني' },
+  'noor': { brandKey: 'noor', nameEn: 'Noor', nameAr: 'نور' },
+  'nour': { brandKey: 'noor', nameEn: 'Noor', nameAr: 'نور' },
+  'نور': { brandKey: 'noor', nameEn: 'Noor', nameAr: 'نور' },
+  'rahma': { brandKey: 'rahma', nameEn: 'Rahma', nameAr: 'رحمة' },
+  'رحمة': { brandKey: 'rahma', nameEn: 'Rahma', nameAr: 'رحمة' },
+  'رحمه': { brandKey: 'rahma', nameEn: 'Rahma', nameAr: 'رحمة' }
 }
+
+const BRAND_KEY_SEARCH_ALIASES: Map<string, Set<string>> = (() => {
+  const map = new Map<string, Set<string>>()
+  for (const [alias, meta] of Object.entries(BRAND_ALIAS_REGISTRY)) {
+    let set = map.get(meta.brandKey)
+    if (!set) {
+      set = new Set<string>()
+      map.set(meta.brandKey, set)
+    }
+    set.add(alias)
+    set.add(meta.nameEn)
+    set.add(meta.nameAr)
+  }
+  return map
+})()
 
 const ARABIC_DIACRITICS_REGEX = /[\u064B-\u065F\u0670\u0640]/g
 
@@ -259,17 +295,24 @@ export class BrandGroupingService {
     brandNameAr: string | null
     brandNameEn: string | null
     status: BrandMatchStatus
+    hasBrandConflict?: boolean
   } {
-    // 1. Check if explicitly unbranded commodity (loose tomatoes, local butchery meat, onions per kg)
+    // 1. Check if explicitly unbranded commodity (loose produce, butchery/fish, in-house bakery)
     const combinedTitles = `${params.titleAr || ''} ${params.titleEn || ''}`.trim()
     const isCommodity = isLikelyCommodity(combinedTitles)
+    const isPackagedCpg = PACKAGED_CPG_NON_COMMODITY_REGEX.test(combinedTitles)
     const rawBrandText = (params.brandRaw || params.brandEn || params.brandAr || '').trim().toLowerCase()
 
     // Explicit indicators that the commodity is genuinely unbranded/loose
     const isExplicitlyUnbrandedCommodity =
       rawBrandText === 'unbranded' ||
+      rawBrandText === 'unbranded_commodity' ||
+      rawBrandText === 'no brand' ||
+      rawBrandText === 'non-branded' ||
+      rawBrandText === 'generic' ||
       rawBrandText === 'بدون علامة' ||
       rawBrandText === 'بدون ماركة' ||
+      rawBrandText === 'بدون علامة تجارية' ||
       rawBrandText === 'local' ||
       rawBrandText === 'محلي' ||
       rawBrandText === 'طازج محلي' ||
@@ -278,12 +321,64 @@ export class BrandGroupingService {
       combinedTitles.toLowerCase().includes('loose') ||
       combinedTitles.toLowerCase().includes('bulk')
 
-    if (isCommodity && isExplicitlyUnbrandedCommodity) {
+    const titleVerifiedBrands = detectVerifiedBrandsInText(params.titleEn, params.titleAr)
+    const enTitleVerifiedBrands = detectVerifiedBrandsInText(params.titleEn, undefined)
+    const arTitleVerifiedBrands = detectVerifiedBrandsInText(undefined, params.titleAr)
+    const hasCrossTitleBrandDisagreement =
+      enTitleVerifiedBrands.size === 1 &&
+      arTitleVerifiedBrands.size === 1 &&
+      Array.from(enTitleVerifiedBrands)[0] !== Array.from(arTitleVerifiedBrands)[0]
+    const hasMultiBrandBundleCue =
+      /(?:\s[&+/]\s|\b(?:bundle|combo|assorted|mix|mixed|variety|and|with)\b|مع|عرض|مجموعة|تشكيلة|متنوع|مشكل)/i.test(
+        combinedTitles
+      )
+
+    // Detect explicit cross-field brand conflicts (e.g. brandEn="Coca-Cola" vs brandAr="بيبسي", or conflicting title brands)
+    const enFieldMeta = resolveKnownBrandMeta(params.brandEn)
+    const arFieldMeta = resolveKnownBrandMeta(params.brandAr)
+    const hasRawBrandOverride = Boolean(params.brandRaw && params.brandRaw.trim())
+    const isMultiBrandTitleBundle = Boolean(
+      !rawBrandText &&
+        !isExplicitlyUnbrandedCommodity &&
+        titleVerifiedBrands.size > 1 &&
+        !hasCrossTitleBrandDisagreement &&
+        hasMultiBrandBundleCue
+    )
+    const explicitBrandConflict = Boolean(
+      (!hasRawBrandOverride && enFieldMeta && arFieldMeta && enFieldMeta.brandKey !== arFieldMeta.brandKey) ||
+        (!rawBrandText && !isExplicitlyUnbrandedCommodity && titleVerifiedBrands.size > 1 && !isMultiBrandTitleBundle)
+    )
+
+    if (explicitBrandConflict) {
+      return {
+        brandKey: 'unknown_brand',
+        brandNameAr: 'علامة غير محددة',
+        brandNameEn: 'Unknown Brand',
+        status: 'unknown',
+        hasBrandConflict: true
+      }
+    }
+
+    if (isMultiBrandTitleBundle) {
+      return {
+        brandKey: 'multi_brand_assortment',
+        brandNameAr: params.brandAr || 'تشكيلة علامات تجارية',
+        brandNameEn: params.brandEn || 'Multi-Brand Assortment',
+        status: 'multi_brand',
+        hasBrandConflict: false
+      }
+    }
+
+    if (
+      (isCommodity && isExplicitlyUnbrandedCommodity) ||
+      (!rawBrandText && titleVerifiedBrands.size === 0 && isCommodity && !isPackagedCpg)
+    ) {
       return {
         brandKey: 'unbranded_commodity',
         brandNameAr: 'بدون علامة تجارية',
-        brandNameEn: 'Unbranded Commodity',
-        status: 'unbranded'
+        brandNameEn: 'Unbranded',
+        status: 'unbranded',
+        hasBrandConflict: false
       }
     }
 
@@ -339,20 +434,7 @@ export class BrandGroupingService {
       }
     }
 
-    // Detect cross-field contradiction on bilingual splits & explicit EN/AR pairs (when brandRaw isn't a single override)
-    const titleVerifiedBrands = detectVerifiedBrandsInText(params.titleEn, params.titleAr)
-    if (!params.brandRaw) {
-      const enMeta = resolveKnownBrandMeta(params.brandEn)
-      const arMeta = resolveKnownBrandMeta(params.brandAr)
-      if (enMeta && arMeta && enMeta.brandKey !== arMeta.brandKey) {
-        return {
-          brandKey: 'unknown_brand',
-          brandNameAr: 'علامة غير محددة',
-          brandNameEn: 'Unknown Brand',
-          status: 'unknown'
-        }
-      }
-    }
+    // Bilingual cross-field conflict already handled above; keep titleVerifiedBrands reference available for recovery below
 
     // 3. Resolve through alias registry
     const candidatesToTry: string[] = []
@@ -509,7 +591,7 @@ export class BrandGroupingService {
       eachSizeValue: offer.each_size_value,
       eachSizeUnit: resolvedUnit,
       innerPackCount: pkgResolution.manufacturerPackCount,
-      saleUnitType: offer.sale_unit_type || 'piece',
+      saleUnitType: offer.sale_unit_type || null,
       productForm: null,
       commodityType: brandInfo.status === 'unbranded' ? 'fresh_produce' : null,
       manufacturerPackCount: pkgResolution.manufacturerPackCount,
@@ -517,6 +599,13 @@ export class BrandGroupingService {
       promotionMechanic: pkgResolution.promotionMechanic,
       packagingSemantics: pkgResolution.packagingSemantics,
       assortmentStatus: canonicalAssortmentStatus,
+      hasBrandConflict: Boolean(
+        brandInfo.hasBrandConflict ||
+          (Array.isArray(offer.conflictCodes) &&
+            offer.conflictCodes.some((c) => /CONFLICTING_BRAND|BRAND_CONFLICT/i.test(String(c)))) ||
+          (Array.isArray(offer.quarantineReasons) &&
+            offer.quarantineReasons.some((c) => /CONFLICTING_BRAND|BRAND_CONFLICT/i.test(String(c))))
+      ),
       evidenceAnnotation: evidence
     }
 
@@ -579,7 +668,7 @@ export class BrandGroupingService {
       }
       const sizeStr = canonVal !== null ? Number(canonVal).toFixed(2) : 'x'
       const unitStr = canonUnit
-      const packStr = String(attrs.manufacturerPackCount ?? attrs.innerPackCount ?? 1)
+      const packStr = String(attrs.manufacturerPackCount ?? attrs.innerPackCount ?? 'unknown')
       const fatStr = attrs.fatContent || 'x'
       const variantStr = normalizeSearchText(attrs.variantOrFlavor) || 'x'
       const insufficientSuffix = attrs.isIdentitySufficient === false ? `:ambiguous:${offer.sourceOfferId}` : ''
@@ -660,10 +749,20 @@ export class BrandGroupingService {
       nameAr: row.name_ar || '',
       nameEn: row.name_en || '',
       variant: row.variant_or_flavor || null,
-      sizeValue: row.each_size_value !== null ? Number(row.each_size_value) : null,
+      sizeValue: row.each_size_value !== null && row.each_size_value !== undefined ? Number(row.each_size_value) : null,
       sizeUnit: row.each_size_unit ? canonicalizeUnit(row.each_size_unit) : null,
-      packCount: row.inner_pack_count ? Number(row.inner_pack_count) : 1,
-      imageUrl: row.default_image_url || null
+      packCount:
+        row.inner_pack_count !== null &&
+        row.inner_pack_count !== undefined &&
+        Number.isFinite(Number(row.inner_pack_count)) &&
+        Number(row.inner_pack_count) > 0
+          ? Number(row.inner_pack_count)
+          : null,
+      imageUrl: row.default_image_url || null,
+      approvedPrimaryImageId:
+        row.approved_primary_image_id != null && String(row.approved_primary_image_id).trim() !== ''
+          ? String(row.approved_primary_image_id).trim()
+          : null
     }
   }
 
@@ -687,7 +786,14 @@ export class BrandGroupingService {
           )
           if (sizeCheck.isCompatible) {
             score += 25
-            if ((attrs.innerPackCount || 1) === (cand.packCount || 1)) {
+            const extPack = attrs.manufacturerPackCount ?? attrs.innerPackCount ?? null
+            if (
+              extPack !== null &&
+              cand.packCount !== null &&
+              extPack > 0 &&
+              cand.packCount > 0 &&
+              extPack === cand.packCount
+            ) {
               score += 15
             }
           }
@@ -723,12 +829,22 @@ export class BrandGroupingService {
   }
 
   private buildBrandFilterClause(brandGroup: BrandGroup): string {
+    const knownAliases = Array.from(BRAND_KEY_SEARCH_ALIASES.get(brandGroup.brandKey) || [])
     const rawTerms = [
       brandGroup.brandNameEn || brandGroup.brandKey,
       brandGroup.brandKey.toLowerCase(),
       brandGroup.brandKey.toLowerCase().replace(/_/g, ' '),
-      brandGroup.brandNameAr || ''
+      brandGroup.brandNameAr || '',
+      ...knownAliases
     ]
+    // Conservative transliteration variants for candidate retrieval only (never merges unverified brands)
+    const baseEn = (brandGroup.brandNameEn || brandGroup.brandKey || '').trim().toLowerCase()
+    if (/^[a-z][a-z\s-]{2,}$/.test(baseEn)) {
+      if (baseEn.includes('oo')) rawTerms.push(baseEn.replace(/oo/g, 'u'), baseEn.replace(/oo/g, 'ou'))
+      if (baseEn.includes('ou')) rawTerms.push(baseEn.replace(/ou/g, 'oo'), baseEn.replace(/ou/g, 'u'))
+      if (baseEn.includes('u')) rawTerms.push(baseEn.replace(/u/g, 'a'), baseEn.replace(/u/g, 'oo'))
+      if (baseEn.includes('ee')) rawTerms.push(baseEn.replace(/ee/g, 'i'))
+    }
     const sanitize = (s: string) => s.replace(/[(),.%*]/g, ' ').trim()
     const terms = Array.from(new Set(rawTerms.map(sanitize).filter((t) => t.length >= 2)))
     if (terms.length === 0) return `brand_name.ilike.%${sanitize(brandGroup.brandKey)}%`
@@ -773,21 +889,31 @@ export class BrandGroupingService {
 
     try {
       let totalBrandProducts = 0
+      let hadQueryFailure = false
 
       if (isKnownBrand) {
         const brandOrFilter = this.buildBrandFilterClause(brandGroup)
 
         // 1. Get total count of products for this brand
-        const { count } = await supabase
+        const { count, error: countError } = await supabase
           .from('products')
           .select('id', { count: 'exact', head: true })
           .or(brandOrFilter)
 
-        totalBrandProducts = count || 0
+        if (countError || count === null || count === undefined) {
+          return {
+            candidates: [],
+            totalBrandProducts: 0,
+            retrievalCompleteness: 'insufficient',
+            fallbackActions: [`Catalog count lookup unavailable: ${countError?.message || 'null count'}`]
+          }
+        }
+
+        totalBrandProducts = count
 
         // 2A. If catalog for brand is small (<= candidateLimit), retrieve all products for the brand
         if (totalBrandProducts <= candidateLimit && totalBrandProducts > 0) {
-          const { data } = await supabase
+          const { data, error: smallErr } = await supabase
             .from('products')
             .select(`
               id,
@@ -798,15 +924,25 @@ export class BrandGroupingService {
               each_size_value,
               each_size_unit,
               inner_pack_count,
-              default_image_url
+              approved_primary_image_id
             `)
             .or(brandOrFilter)
             .limit(candidateLimit)
 
-          if (data) {
-            for (const row of data) {
-              candidatesMap.set(String(row.id), this.mapRowToCandidate(row, brandGroup))
+          if (smallErr || !Array.isArray(data)) {
+            return {
+              candidates: [],
+              totalBrandProducts,
+              retrievalCompleteness: 'insufficient',
+              fallbackActions: [
+                ...fallbackActions,
+                `Small brand candidate fetch failed: ${smallErr?.message || 'non-array response'}`
+              ]
             }
+          }
+
+          for (const row of data) {
+            candidatesMap.set(String(row.id), this.mapRowToCandidate(row, brandGroup))
           }
 
           const smallBrandCandidates = this.rankCandidatesForIdentities(
@@ -835,7 +971,7 @@ export class BrandGroupingService {
             // Search by prominent title tokens within the brand
             for (const token of tokens.slice(0, 4)) {
               if (token.length < 3) continue
-              const { data: tokenData } = await supabase
+              const { data: tokenData, error: tokenErr } = await supabase
                 .from('products')
                 .select(`
                   id,
@@ -846,13 +982,16 @@ export class BrandGroupingService {
                   each_size_value,
                   each_size_unit,
                   inner_pack_count,
-                  default_image_url
+                  approved_primary_image_id
                 `)
                 .or(brandOrFilter)
                 .or(`name_en.ilike.%${token}%,name_ar.ilike.%${token}%`)
                 .limit(25)
 
-              if (tokenData) {
+              if (tokenErr) {
+                hadQueryFailure = true
+                fallbackActions.push(`Token lookup error (${token}): ${tokenErr.message}`)
+              } else if (tokenData) {
                 for (const row of tokenData) {
                   candidatesMap.set(String(row.id), this.mapRowToCandidate(row, brandGroup))
                 }
@@ -862,7 +1001,7 @@ export class BrandGroupingService {
             // Also search by equivalent size values within the brand (supports kg<->g and l<->ml)
             if (attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
               const equivSizes = this.getEquivalentSizeValues(attrs.eachSizeValue, attrs.eachSizeUnit)
-              const { data: sizeData } = await supabase
+              const { data: sizeData, error: sizeErr } = await supabase
                 .from('products')
                 .select(`
                   id,
@@ -873,13 +1012,16 @@ export class BrandGroupingService {
                   each_size_value,
                   each_size_unit,
                   inner_pack_count,
-                  default_image_url
+                  approved_primary_image_id
                 `)
                 .or(brandOrFilter)
                 .in('each_size_value', equivSizes)
                 .limit(20)
 
-              if (sizeData) {
+              if (sizeErr) {
+                hadQueryFailure = true
+                fallbackActions.push(`Size lookup error: ${sizeErr.message}`)
+              } else if (sizeData) {
                 for (const row of sizeData) {
                   candidatesMap.set(String(row.id), this.mapRowToCandidate(row, brandGroup))
                 }
@@ -899,7 +1041,7 @@ export class BrandGroupingService {
           const tokens = this.extractSearchTokens(item.normalizedAttrs.productNameEn, item.normalizedAttrs.productNameAr)
           for (const token of tokens.slice(0, 3)) {
             if (token.length < 3) continue
-            const { data: fallbackData } = await supabase
+            const { data: fallbackData, error: fallbackErr } = await supabase
               .from('products')
               .select(`
                 id,
@@ -910,12 +1052,15 @@ export class BrandGroupingService {
                 each_size_value,
                 each_size_unit,
                 inner_pack_count,
-                default_image_url
+                approved_primary_image_id
               `)
               .or(`name_en.ilike.%${token}%,name_ar.ilike.%${token}%`)
               .limit(15)
 
-            if (fallbackData) {
+            if (fallbackErr) {
+              hadQueryFailure = true
+              fallbackActions.push(`Cross-catalog fallback error (${token}): ${fallbackErr.message}`)
+            } else if (fallbackData) {
               for (const row of fallbackData) {
                 candidatesMap.set(String(row.id), this.mapRowToCandidate(row, brandGroup))
               }
@@ -934,14 +1079,17 @@ export class BrandGroupingService {
       await this.enrichCandidatesWithProductImages(supabase, rankedCandidates)
 
       const isShortlist = totalBrandProducts > candidateLimit
-      const retrievalCompleteness =
-        rankedCandidates.length > 0
+      const retrievalCompleteness = hadQueryFailure
+        ? 'insufficient'
+        : rankedCandidates.length > 0
           ? isShortlist
             ? 'shortlist_ranked'
             : fallbackActions.some((f) => f.includes('fallback search'))
-            ? 'fallback_used'
-            : 'complete'
-          : 'insufficient'
+              ? 'fallback_used'
+              : 'complete'
+          : isKnownBrand && totalBrandProducts === 0
+            ? 'complete'
+            : 'insufficient'
 
       return {
         candidates: rankedCandidates,
@@ -970,20 +1118,50 @@ export class BrandGroupingService {
         .map((c) => Number(c.id))
         .filter((n) => Number.isFinite(n) && n > 0)
       if (candidateIds.length === 0) return
-      const { data: piRows } = await supabase
+      const { data: piRows, error: piError } = await supabase
         .from('product_images')
-        .select('product_id, public_url, role, approval_status')
+        .select('id, product_id, public_url, role, approval_status, created_at')
         .in('product_id', candidateIds)
         .eq('approval_status', 'approved')
-      if (!Array.isArray(piRows) || piRows.length === 0) return
-      const primaryByPid = new Map<string, string>()
-      for (const row of piRows as any[]) {
-        const pid = String(row.product_id || '')
-        const url = typeof row.public_url === 'string' ? row.public_url.trim() : ''
-        if (!pid || !url) continue
-        if (row.role === 'primary' || !primaryByPid.has(pid)) {
-          primaryByPid.set(pid, url)
+      if (piError || !Array.isArray(piRows) || piRows.length === 0) return
+
+      const preferredImageIdByPid = new Map<string, string>()
+      for (const cand of candidates) {
+        if (cand.approvedPrimaryImageId) {
+          preferredImageIdByPid.set(String(cand.id), String(cand.approvedPrimaryImageId))
         }
+      }
+
+      const sortedRows = (piRows as any[])
+        .filter((row) => typeof row.public_url === 'string' && row.public_url.trim().length > 0)
+        .slice()
+        .sort((a, b) => {
+          const pidA = String(a.product_id || '')
+          const pidB = String(b.product_id || '')
+          if (pidA !== pidB) return pidA.localeCompare(pidB)
+
+          const prefId = preferredImageIdByPid.get(pidA) || null
+          const aIsPref = prefId !== null && String(a.id || '') === prefId ? 1 : 0
+          const bIsPref = prefId !== null && String(b.id || '') === prefId ? 1 : 0
+          if (aIsPref !== bIsPref) return bIsPref - aIsPref
+
+          const aRolePrimary = a.role === 'primary' || a.is_primary === true ? 1 : 0
+          const bRolePrimary = b.role === 'primary' || b.is_primary === true ? 1 : 0
+          if (aRolePrimary !== bRolePrimary) return bRolePrimary - aRolePrimary
+
+          const aTs = Date.parse(String(a.created_at || '')) || 0
+          const bTs = Date.parse(String(b.created_at || '')) || 0
+          if (aTs !== bTs) return bTs - aTs
+
+          return String(b.id || '').localeCompare(String(a.id || ''))
+        })
+
+      const primaryByPid = new Map<string, string>()
+      for (const row of sortedRows) {
+        const pid = String(row.product_id || '')
+        const url = String(row.public_url || '').trim()
+        if (!pid || !url || primaryByPid.has(pid)) continue
+        primaryByPid.set(pid, url)
       }
       for (const cand of candidates) {
         const piUrl = primaryByPid.get(String(cand.id))
@@ -1010,7 +1188,13 @@ export class BrandGroupingService {
     const attrs = item.normalizedAttrs
 
     // 1. If brand catalog was small and completely retrieved into candidates:
-    if (brandGroup.candidates.length >= (brandGroup as any).totalBrandProducts && (brandGroup as any).totalBrandProducts > 0) {
+    const groupCompleteness = (brandGroup as any).retrievalCompleteness
+    if (
+      groupCompleteness !== 'insufficient' &&
+      groupCompleteness !== 'partial' &&
+      brandGroup.candidates.length >= (brandGroup as any).totalBrandProducts &&
+      (brandGroup as any).totalBrandProducts > 0
+    ) {
       return {
         isExhaustivelyAbsent: true,
         foundCandidate: null,
@@ -1024,15 +1208,24 @@ export class BrandGroupingService {
     if (attrs.brandStatus === 'unknown') {
       const tokens = this.extractSearchTokens(attrs.productNameEn, attrs.productNameAr)
       if (tokens.length > 0 && attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
-        const { data: crossData } = await supabase
+        const { data: crossData, error: crossErr } = await supabase
           .from('products')
           .select(`
             id, name_ar, name_en, brand_name, variant_or_flavor,
-            each_size_value, each_size_unit, inner_pack_count, default_image_url
+            each_size_value, each_size_unit, inner_pack_count, approved_primary_image_id
           `)
           .eq('each_size_value', attrs.eachSizeValue)
           .or(`name_en.ilike.%${tokens[0]}%,name_ar.ilike.%${tokens[0]}%`)
           .limit(20)
+
+        if (crossErr) {
+          return {
+            isExhaustivelyAbsent: false,
+            foundCandidate: null,
+            coverage: 'inconclusive',
+            searchDiagnostics: [`Unknown-brand cross-catalog lookup failed: ${crossErr.message}`]
+          }
+        }
 
         if (crossData && crossData.length > 0) {
           for (const row of crossData) {
@@ -1082,7 +1275,7 @@ export class BrandGroupingService {
           .from('products')
           .select(`
             id, name_ar, name_en, brand_name, variant_or_flavor,
-            each_size_value, each_size_unit, inner_pack_count, default_image_url
+            each_size_value, each_size_unit, inner_pack_count, approved_primary_image_id
           `)
           .or(brandOrFilter)
           .or(`name_en.ilike.%${token}%,name_ar.ilike.%${token}%`)
@@ -1091,7 +1284,15 @@ export class BrandGroupingService {
           query = query.in('each_size_value', equivSizes)
         }
 
-        const { data: matchedRows } = await query.limit(25)
+        const { data: matchedRows, error: q3aErr } = await query.limit(25)
+        if (q3aErr) {
+          return {
+            isExhaustivelyAbsent: false,
+            foundCandidate: null,
+            coverage: 'inconclusive',
+            searchDiagnostics: [`Secondary brand token search failed (${token}): ${q3aErr.message}`]
+          }
+        }
         if (matchedRows && matchedRows.length > 0) {
           for (const row of matchedRows) {
             const cand = this.mapRowToCandidate(row, brandGroup)
@@ -1140,13 +1341,22 @@ export class BrandGroupingService {
 
       // Query 3B: If no candidate matched, check how many products in this brand share this unit-equivalent size
       if (attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
-        const { count: sizeCount } = await supabase
+        const { count: sizeCount, error: sizeCountErr } = await supabase
           .from('products')
           .select('id', { count: 'exact', head: true })
           .or(brandOrFilter)
           .in('each_size_value', equivSizes)
 
-        if ((sizeCount || 0) === 0) {
+        if (sizeCountErr || sizeCount === null || sizeCount === undefined) {
+          return {
+            isExhaustivelyAbsent: false,
+            foundCandidate: null,
+            coverage: 'inconclusive',
+            searchDiagnostics: [`Secondary size count lookup failed or unavailable: ${sizeCountErr?.message || 'null count'}`]
+          }
+        }
+
+        if (sizeCount === 0) {
           // No product of this size exists in this brand! Absence is proven.
           return {
             isExhaustivelyAbsent: true,
@@ -1157,37 +1367,44 @@ export class BrandGroupingService {
         }
 
         // If size count is small (<= 25), fetch all of them and verify none match
-        if ((sizeCount || 0) <= 25) {
-          const { data: allSizeRows } = await supabase
+        if (sizeCount <= 25) {
+          const { data: allSizeRows, error: allSizeErr } = await supabase
             .from('products')
             .select(`
               id, name_ar, name_en, brand_name, variant_or_flavor,
-              each_size_value, each_size_unit, inner_pack_count, default_image_url
+              each_size_value, each_size_unit, inner_pack_count, approved_primary_image_id
             `)
             .or(brandOrFilter)
             .in('each_size_value', equivSizes)
 
-          if (allSizeRows) {
-            for (const row of allSizeRows) {
-              const cand = this.mapRowToCandidate(row, brandGroup)
-              const packCompat = arePackConfigsStrictlyCompatible({
-                sizeValue1: attrs.eachSizeValue,
-                sizeUnit1: attrs.eachSizeUnit,
-                packCount1: attrs.innerPackCount,
-                sizeValue2: cand.sizeValue,
-                sizeUnit2: cand.sizeUnit,
-                packCount2: cand.packCount
-              })
-              if (packCompat.isCompatible) {
-                const candTokens = this.extractSearchTokens(cand.nameEn, cand.nameAr, brandExclude)
-                const hasOverlap = tokens.some(t => candTokens.includes(t))
-                if (hasOverlap) {
-                  return {
-                    isExhaustivelyAbsent: false,
-                    foundCandidate: cand,
-                    coverage: 'complete',
-                    searchDiagnostics: [`Matched product ${cand.id} among all brand products of this size`]
-                  }
+          if (allSizeErr || !Array.isArray(allSizeRows)) {
+            return {
+              isExhaustivelyAbsent: false,
+              foundCandidate: null,
+              coverage: 'inconclusive',
+              searchDiagnostics: [`Secondary size detail fetch failed: ${allSizeErr?.message || 'non-array response'}`]
+            }
+          }
+
+          for (const row of allSizeRows) {
+            const cand = this.mapRowToCandidate(row, brandGroup)
+            const packCompat = arePackConfigsStrictlyCompatible({
+              sizeValue1: attrs.eachSizeValue,
+              sizeUnit1: attrs.eachSizeUnit,
+              packCount1: attrs.innerPackCount,
+              sizeValue2: cand.sizeValue,
+              sizeUnit2: cand.sizeUnit,
+              packCount2: cand.packCount
+            })
+            if (packCompat.isCompatible) {
+              const candTokens = this.extractSearchTokens(cand.nameEn, cand.nameAr, brandExclude)
+              const hasOverlap = tokens.some(t => candTokens.includes(t))
+              if (hasOverlap) {
+                return {
+                  isExhaustivelyAbsent: false,
+                  foundCandidate: cand,
+                  coverage: 'complete',
+                  searchDiagnostics: [`Matched product ${cand.id} among all brand products of this size`]
                 }
               }
             }

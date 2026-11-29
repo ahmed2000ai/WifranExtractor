@@ -3,15 +3,24 @@ import type { PageSelectionMode, SelectedPdfFile } from '../../../../shared/type
 import type { ExtractionPipelineMode } from '../../../../shared/types/batchExtraction';
 import { parseStrictBatchPageSelection } from '../../../../shared/utils/pageRangeParser';
 import { estimateBatchApiCost } from '../../../../shared/utils/geminiPricingAndCostEstimator';
+import {
+  B1_MODEL_OPTIONS,
+  getAutomaticB1ModelOption,
+  getRiyadhDateString,
+  type B1ModelConfig,
+  type B1ModelOptionKey
+} from '../../../../shared/utils/b1ModelSelection';
 import { BatchWorkflowStepper } from './BatchWorkflowStepper';
 
 interface MultiPdfSelectorProps {
   selectedFiles: SelectedPdfFile[];
-  onFilesChange: (files: SelectedPdfFile[]) => void;
+  onFilesChange: (files: SelectedPdfFile[] | ((prev: SelectedPdfFile[]) => SelectedPdfFile[])) => void;
   onStartExtraction: (options?: {
     approvedMaxBudgetUsd?: number;
     targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
     forceReextract?: boolean;
+    b1ModelSelection?: B1ModelConfig;
+    renderDpi?: 200 | 400;
   }) => void;
   isExtracting: boolean;
   extractionPipelineMode?: ExtractionPipelineMode;
@@ -22,16 +31,16 @@ interface MultiPdfSelectorProps {
 
 export function evaluateSelectedFilePages(
   file: SelectedPdfFile,
-  pipelineMode: ExtractionPipelineMode
+  _pipelineMode?: ExtractionPipelineMode
 ): { mode: PageSelectionMode; selectedPages: number[]; error: string | null } {
+  const isReading = file.status === 'reading_pdf' && !file.pageCount;
   const total = file.pageCount || 1;
-  const effectiveMode: PageSelectionMode =
-    file.pageSelectionMode ?? (pipelineMode === 'hybrid_v3' ? 'specific' : 'all');
+  const effectiveMode: PageSelectionMode = file.pageSelectionMode ?? 'all';
 
   if (effectiveMode === 'all') {
     return {
       mode: 'all',
-      selectedPages: Array.from({ length: total }, (_, idx) => idx + 1),
+      selectedPages: isReading ? [1] : Array.from({ length: total }, (_, idx) => idx + 1),
       error: null
     };
   }
@@ -45,7 +54,7 @@ export function evaluateSelectedFilePages(
     };
   }
 
-  const parsed = parseStrictBatchPageSelection(rawInput, total);
+  const parsed = parseStrictBatchPageSelection(rawInput, isReading ? 9999 : total);
   if (parsed.error || parsed.pages.length === 0) {
     return {
       mode: 'specific',
@@ -73,6 +82,11 @@ export function MultiPdfSelector({
 }: MultiPdfSelectorProps): JSX.Element {
   const [localTargetDb, setLocalTargetDb] = useState<'PRODUCTION_UI' | 'DEVELOPMENT_TEST'>('PRODUCTION_UI');
   const effectiveTargetDb = targetDatabaseContext ?? localTargetDb;
+  const autoB1Option = getAutomaticB1ModelOption();
+  const [selectedB1ModelKey, setSelectedB1ModelKey] = useState<B1ModelOptionKey>(() => autoB1Option.key);
+  const [selectedRenderDpi, setSelectedRenderDpi] = useState<200 | 400>(400);
+  const [isInspectingFiles, setIsInspectingFiles] = useState(false);
+  const [isInspectingDuplicates, setIsInspectingDuplicates] = useState(false);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
   const [customBudgetInput, setCustomBudgetInput] = useState<string | null>(null);
   const [forceReextract, setForceReextract] = useState(false);
@@ -118,9 +132,68 @@ export function MultiPdfSelector({
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
+  const runAsyncWorkerInspection = async (filePath: string) => {
+    try {
+      const inspectFn = window.wifranExtractor.files?.inspectPdfAsync;
+      if (!inspectFn) return;
+      const res = await inspectFn({ filePath });
+
+      onFilesChange((currentFiles: SelectedPdfFile[]) => {
+        const target = currentFiles.find((f) => f.path.toLowerCase() === filePath.toLowerCase());
+        if (!target) return currentFiles;
+
+        return currentFiles.map((f) => {
+          if (f.path.toLowerCase() !== filePath.toLowerCase()) return f;
+
+          if (!res.ok) {
+            return {
+              ...f,
+              status: 'validation_failed',
+              statusMessage: res.error?.message || 'Validation failed'
+            };
+          }
+
+          const newPageCount = res.pageCount ?? 1;
+          const effectiveMode = f.pageSelectionMode ?? 'all';
+          let newSelectedPages = f.selectedPages || [];
+          if (effectiveMode === 'all') {
+            newSelectedPages = Array.from({ length: newPageCount }, (_, i) => i + 1);
+          }
+
+          const updated: SelectedPdfFile = {
+            ...f,
+            pageCount: res.pageCount,
+            contentFingerprint: res.contentFingerprint,
+            mtimeMs: res.mtimeMs,
+            parsedMetadata: res.parsedMetadata || f.parsedMetadata,
+            status: 'checking_history',
+            statusMessage: 'Checking previous extractions…',
+            selectedPages: newSelectedPages
+          };
+          const evalRes = evaluateSelectedFilePages(updated, extractionPipelineMode);
+          return {
+            ...updated,
+            selectedPages: evalRes.selectedPages,
+            pageSelectionError: evalRes.error
+          };
+        });
+      });
+    } catch (err: any) {
+      onFilesChange((currentFiles: SelectedPdfFile[]) =>
+        currentFiles.map((f) =>
+          f.path.toLowerCase() === filePath.toLowerCase()
+            ? { ...f, status: 'validation_failed', statusMessage: err.message || 'Inspection failed' }
+            : f
+        )
+      );
+    }
+  };
+
   const handleSelectFiles = async () => {
     setDuplicateWarning(null);
+    setIsInspectingFiles(true);
     try {
+      // Phase A: Immediate UI registration (< 2ms per file)
       const files = await window.wifranExtractor.files.selectMultiplePdfs();
       if (!files || files.length === 0) return;
 
@@ -139,21 +212,20 @@ export function MultiPdfSelector({
         if (isPathDupe || isFingerprintDupe) {
           duplicates.push(f.name);
         } else {
-          const defaultMode: PageSelectionMode =
-            extractionPipelineMode === 'hybrid_v3' ? 'specific' : 'all';
-          const defaultSelectedPages =
-            defaultMode === 'all'
-              ? Array.from({ length: f.pageCount || 1 }, (_, i) => i + 1)
-              : [];
+          // Default newly imported PDFs to All Pages independently
+          const defaultMode: PageSelectionMode = 'all';
+          const isPending = !f.pageCount || f.status === 'reading_pdf';
+          const defaultSelectedPages = f.pageCount
+            ? Array.from({ length: f.pageCount }, (_, i) => i + 1)
+            : [1];
           newFiles.push({
             ...f,
+            status: f.status || (isPending ? 'reading_pdf' : 'checking_history'),
+            statusMessage: f.statusMessage || (isPending ? 'Reading PDF…' : 'Checking previous extractions…'),
             pageSelectionMode: defaultMode,
             pageSelectionInput: '',
             selectedPages: defaultSelectedPages,
-            pageSelectionError:
-              defaultMode === 'specific'
-                ? 'Enter page numbers (e.g. 2, 5) or choose All Pages.'
-                : null
+            pageSelectionError: null
           });
           existingPaths.add(f.path.toLowerCase());
           if (f.contentFingerprint) existingFingerprints.add(f.contentFingerprint);
@@ -167,10 +239,20 @@ export function MultiPdfSelector({
       }
 
       if (newFiles.length > 0) {
+        // Immediate registration: files appear on screen instantaneously
         onFilesChange([...selectedFiles, ...newFiles]);
+
+        // Phase B: Asynchronous worker inspection for pending files
+        for (const f of newFiles) {
+          if (f.status === 'reading_pdf') {
+            runAsyncWorkerInspection(f.path);
+          }
+        }
       }
     } catch (err: any) {
       console.error('Failed to select multiple PDFs:', err);
+    } finally {
+      setIsInspectingFiles(false);
     }
   };
 
@@ -221,24 +303,40 @@ export function MultiPdfSelector({
     const inspectFn = window.wifranExtractor?.batch?.inspectDuplicates;
     if (!inspectFn || selectedFiles.length === 0) {
       setDuplicateInspection(null);
+      setIsInspectingDuplicates(false);
       return;
     }
+
+    // Only inspect files that have completed SHA-256 fingerprinting
+    const readyFiles = selectedFiles.filter((f) => Boolean(f.contentFingerprint && f.pageCount));
+    if (readyFiles.length === 0) {
+      setDuplicateInspection(null);
+      setIsInspectingDuplicates(false);
+      return;
+    }
+
+    setIsInspectingDuplicates(true);
     inspectFn({
-      files: selectedFiles.map((f, idx) => ({
-        path: f.path,
-        filePath: f.path,
-        name: f.name,
-        fileName: f.name,
-        pageCount: f.pageCount,
-        pagesToProcess: evaluatedFiles[idx]?.selectedPages || [],
-        selectedPages: evaluatedFiles[idx]?.selectedPages || [],
-        contentFingerprint: f.contentFingerprint
-      })),
+      files: readyFiles.map((f) => {
+        const idx = selectedFiles.findIndex((sf) => sf.path.toLowerCase() === f.path.toLowerCase());
+        return {
+          path: f.path,
+          filePath: f.path,
+          name: f.name,
+          fileName: f.name,
+          pageCount: f.pageCount,
+          pagesToProcess: evaluatedFiles[idx]?.selectedPages || [],
+          selectedPages: evaluatedFiles[idx]?.selectedPages || [],
+          contentFingerprint: f.contentFingerprint
+        };
+      }),
       extractionPipelineMode,
+      renderDpi: selectedRenderDpi,
       forceReextract
     })
       .then((res) => {
         if (cancelled || !res) return;
+        setIsInspectingDuplicates(false);
         const reusableTotal = res.totalReusablePages ?? res.totalReusedPages ?? 0;
         const perFileNormalized =
           Array.isArray(res.perFile) && res.perFile.length > 0
@@ -281,14 +379,37 @@ export function MultiPdfSelector({
           summaryMessage: res.summaryMessage || '',
           perFile: perFileNormalized
         });
+
+        // Transition any 'checking_history' files to 'ready'
+        onFilesChange((currentFiles: SelectedPdfFile[]) => {
+          return currentFiles.map((f) => {
+            if (f.status === 'checking_history') {
+              const fileMatch = perFileNormalized.find(
+                (p) => p.filePath.toLowerCase() === f.path.toLowerCase()
+              );
+              return {
+                ...f,
+                status: 'ready',
+                statusMessage: 'Ready',
+                reusablePages: fileMatch?.reusablePages || [],
+                payablePages: fileMatch?.payablePages || f.selectedPages || []
+              };
+            }
+            return f;
+          });
+        });
       })
       .catch(() => {
-        if (!cancelled) setDuplicateInspection(null);
+        if (!cancelled) {
+          setDuplicateInspection(null);
+          setIsInspectingDuplicates(false);
+        }
       });
     return () => {
       cancelled = true;
+      setIsInspectingDuplicates(false);
     };
-  }, [selectionSignature, forceReextract]);
+  }, [selectionSignature, forceReextract, selectedRenderDpi, selectedB1ModelKey]);
 
   const effectivePayablePages = forceReextract
     ? totalSelectedPages
@@ -320,13 +441,30 @@ export function MultiPdfSelector({
         </div>
 
         <div className="flex items-center gap-3">
+          {isInspectingDuplicates && (
+            <span className="text-xs text-indigo-300 flex items-center gap-1.5 px-2.5 py-1 bg-indigo-950/70 border border-indigo-800/80 rounded-lg">
+              <span className="inline-block animate-spin text-[10px]">⏳</span>
+              <span>Scanning cache &amp; duplicates...</span>
+            </span>
+          )}
+
           <button
             type="button"
             onClick={handleSelectFiles}
-            disabled={isExtracting}
+            disabled={isExtracting || isInspectingFiles}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-semibold rounded-lg shadow transition-all flex items-center gap-2"
           >
-            <span>➕</span> Add PDF Leaflets
+            {isInspectingFiles ? (
+              <>
+                <span className="inline-block animate-spin">⏳</span>
+                <span>Inspecting PDF(s)...</span>
+              </>
+            ) : (
+              <>
+                <span>➕</span>
+                <span>Add PDF Leaflets</span>
+              </>
+            )}
           </button>
 
           {selectedFiles.length > 0 && (
@@ -424,7 +562,7 @@ export function MultiPdfSelector({
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <div className="bg-slate-950/60 border border-slate-800 p-3 rounded-lg text-center">
               <span className="text-xs text-slate-400">Total Leaflets</span>
               <p className="text-lg font-bold text-white">{selectedFiles.length}</p>
@@ -433,6 +571,17 @@ export function MultiPdfSelector({
               <span className="text-xs text-slate-400">Pages Selected / Doc Total</span>
               <p className="text-lg font-bold text-indigo-400">
                 {totalSelectedPages} <span className="text-xs font-normal text-slate-400">/ {totalPages}</span>
+              </p>
+            </div>
+            <div className="bg-slate-950/60 border border-slate-800 p-3 rounded-lg text-center">
+              <span className="text-xs text-slate-400">Estimated Payable Pages</span>
+              <p className="text-lg font-bold text-cyan-400">
+                {effectivePayablePages}
+                {duplicateInspection && duplicateInspection.totalReusablePages > 0 && (
+                  <span className="text-[10px] block font-normal text-emerald-400">
+                    ({duplicateInspection.totalReusablePages} reusable via cache)
+                  </span>
+                )}
               </p>
             </div>
             <div className="bg-slate-950/60 border border-slate-800 p-3 rounded-lg text-center">
@@ -465,7 +614,21 @@ export function MultiPdfSelector({
                         {file.name}
                       </td>
                       <td className="py-2 px-3 text-slate-300 font-mono">
-                        {file.pageCount ?? '—'}
+                        {file.status === 'reading_pdf' ? (
+                          <span className="text-amber-400 flex items-center gap-1 text-[11px] font-sans">
+                            <span className="inline-block animate-spin text-[10px]">⏳</span>
+                            <span>Reading PDF…</span>
+                          </span>
+                        ) : file.status === 'checking_history' ? (
+                          <div>
+                            <span className="font-semibold text-white">{file.pageCount ?? '—'}</span>
+                            <span className="text-[10px] text-cyan-400 block font-sans">Checking previous extractions…</span>
+                          </div>
+                        ) : file.status === 'validation_failed' ? (
+                          <span className="text-rose-400 font-semibold text-xs font-sans">Validation failed</span>
+                        ) : (
+                          <span className="font-semibold text-slate-200">{file.pageCount ?? '—'}</span>
+                        )}
                       </td>
                       <td className="py-2 px-3 min-w-[230px]">
                         <div className="flex flex-col gap-1">
@@ -481,8 +644,10 @@ export function MultiPdfSelector({
                               }
                               className="bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-indigo-500"
                             >
+                              <option value="all">
+                                All Pages ({file.status === 'reading_pdf' && !file.pageCount ? 'Pending...' : (file.pageCount ?? 1)})
+                              </option>
                               <option value="specific">Specific Pages</option>
-                              <option value="all">All Pages ({file.pageCount ?? 1})</option>
                             </select>
                             {evalSel.mode === 'specific' && (
                               <input
@@ -514,22 +679,38 @@ export function MultiPdfSelector({
                         {formatFileSize(file.sizeBytes)}
                       </td>
                       <td className="py-2 px-3">
-                        {meta?.ok ? (
+                        <div className="flex flex-col gap-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            {meta.supermarket_description && (
+                            {file.status === 'reading_pdf' && (
+                              <span className="px-2 py-0.5 bg-amber-950/80 border border-amber-800 text-amber-300 text-[10px] rounded font-medium flex items-center gap-1">
+                                <span className="inline-block animate-spin text-[9px]">⏳</span> Reading PDF…
+                              </span>
+                            )}
+                            {file.status === 'checking_history' && (
+                              <span className="px-2 py-0.5 bg-cyan-950/80 border border-cyan-800 text-cyan-300 text-[10px] rounded font-medium flex items-center gap-1">
+                                <span className="inline-block animate-spin text-[9px]">⏳</span> Checking previous extractions…
+                              </span>
+                            )}
+                            {(!file.status || file.status === 'ready') && (
+                              <span className="px-2 py-0.5 bg-emerald-950/80 border border-emerald-800 text-emerald-300 text-[10px] rounded font-medium flex items-center gap-1">
+                                <span>✓</span> Ready
+                              </span>
+                            )}
+                            {file.status === 'validation_failed' && (
+                              <span className="px-2 py-0.5 bg-rose-950/80 border border-rose-800 text-rose-300 text-[10px] rounded font-medium flex items-center gap-1" title={file.statusMessage}>
+                                <span>✕</span> Validation failed
+                              </span>
+                            )}
+                            {meta?.supermarket_description && (
                               <span className="px-1.5 py-0.5 bg-slate-800 border border-slate-700 text-slate-300 text-[10px] rounded">
                                 Hint: {meta.supermarket_description}
                               </span>
                             )}
-                            <span className="px-1.5 py-0.5 bg-slate-800 border border-slate-700 text-slate-300 text-[10px] rounded font-semibold">
-                              Auto-discovered during extraction (review only if flagged)
-                            </span>
                           </div>
-                        ) : (
-                          <span className="px-1.5 py-0.5 bg-slate-800 border border-slate-700 text-slate-300 text-[10px] rounded">
-                            Auto-discovered during extraction (review only if flagged)
-                          </span>
-                        )}
+                          {file.status === 'validation_failed' && file.statusMessage && (
+                            <span className="text-[10px] text-rose-400">{file.statusMessage}</span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-2 px-3 text-right">
                         <button
@@ -589,14 +770,76 @@ export function MultiPdfSelector({
                   {`Expected Normal Cost (~${costEstimate.expectedOffersPerPage} offers/page @ $${costEstimate.expectedNormalCostPerOfferLowUsd.toFixed(3)}–$${costEstimate.expectedNormalCostPerOfferHighUsd.toFixed(3)}/offer): $${costEstimate.expectedNormalLowUsd.toFixed(4)} – $${costEstimate.expectedNormalHighUsd.toFixed(4)} USD (B1 baseline ~$${costEstimate.b1BaselinePerOfferUsd.toFixed(3)}/offer)`}
                 </p>
                 <p className="text-[11px] text-slate-400">
-                  {`Hard Cap Range: $${costEstimate.totalEstimatedLowUsd.toFixed(4)} – $${costEstimate.totalEstimatedHighUsd.toFixed(4)} USD • ${costEstimate.modelId} Flex (${effectivePayablePages} payable page${effectivePayablePages === 1 ? '' : 's'}) covering 65K output headroom, B2 crops, recovery, & catalog matching.`}
+                  {`Hard Cap Range: $${costEstimate.totalEstimatedLowUsd.toFixed(4)} – $${costEstimate.totalEstimatedHighUsd.toFixed(4)} USD • ${costEstimate.modelId} Flex (${effectivePayablePages} payable page${effectivePayablePages === 1 ? '' : 's'}) covering 65K output headroom, B2 crops, recovery ($0.10 aux sub-cap), & auto catalog matching ($0.50 matching sub-cap) inside your single overall cap.`}
                 </p>
                 <p className="text-[10px] text-slate-400">
-                  Selecting PDFs makes zero paid API calls. Clicking Start Processing authorizes bounded extraction, selective crops, and catalog matching strictly for the selected pages up to your total spending cap (zero DB writes until Step 4).
+                  Selecting PDFs makes zero paid API calls. Your single Max Authorized Total Spending Cap governs ALL stages together (Primary B1 extraction + up to $0.10 Auxiliary AI + up to $0.50 Product Matching — never added on top; zero DB writes until Step 4).
                 </p>
               </div>
 
               <div className="flex flex-col items-end gap-2">
+                <div className="flex flex-col items-end gap-1">
+                  <div className="flex items-center gap-1.5">
+                    <label htmlFor="batch-b1-model-select" className="text-[11px] text-indigo-300 font-semibold">
+                      B1 Extraction Model
+                    </label>
+                    <span className="text-[9px] px-1.5 py-0.5 bg-indigo-950 text-indigo-300 border border-indigo-700 rounded" title={`Active Asia/Riyadh date: ${getRiyadhDateString()}`}>
+                      Riyadh Schedule
+                    </span>
+                  </div>
+                  <select
+                    id="batch-b1-model-select"
+                    aria-label="B1 Extraction Model"
+                    disabled={isExtracting}
+                    value={selectedB1ModelKey}
+                    onChange={(e) => setSelectedB1ModelKey(e.target.value as B1ModelOptionKey)}
+                    className="w-64 bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-white text-xs focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="gemini-3.8-flash:MEDIUM">
+                      Gemini 3.8 Flash — Medium (Recommended Default)
+                    </option>
+                    <option value="gemini-3.8-flash:HIGH">
+                      Gemini 3.8 Flash — High (Deep Reasoning)
+                    </option>
+                    <option value="gemini-4-hydrogen:MEDIUM">
+                      Gemini 4 Hydrogen — Medium (Post-2027 Default)
+                    </option>
+                    <option value="gemini-4-hydrogen:HIGH">
+                      Gemini 4 Hydrogen — High (Maximum Reasoning)
+                    </option>
+                  </select>
+                  <span className="text-[10px] text-slate-400 max-w-[260px] text-right">
+                    {B1_MODEL_OPTIONS[selectedB1ModelKey].description}
+                  </span>
+                </div>
+
+                <div className="flex flex-col items-end gap-1">
+                  <div className="flex items-center gap-1.5">
+                    <label htmlFor="batch-render-dpi-select" className="text-[11px] text-cyan-300 font-semibold">
+                      PDF Page Resolution
+                    </label>
+                    <span className="text-[9px] px-1.5 py-0.5 bg-cyan-950 text-cyan-300 border border-cyan-700 rounded font-semibold">
+                      {selectedRenderDpi === 400 ? '400 DPI Default' : '200 DPI'}
+                    </span>
+                  </div>
+                  <select
+                    id="batch-render-dpi-select"
+                    aria-label="PDF Page Resolution"
+                    disabled={isExtracting}
+                    value={selectedRenderDpi}
+                    onChange={(e) => setSelectedRenderDpi(Number(e.target.value) as 200 | 400)}
+                    className="w-64 bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-white text-xs focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value={400}>400 DPI — High Resolution (Default)</option>
+                    <option value={200}>200 DPI — Standard</option>
+                  </select>
+                  <span className="text-[10px] text-slate-400 max-w-[260px] text-right">
+                    {selectedRenderDpi === 400
+                      ? 'Lossless 400 DPI (~3305 × 4677 px for A4), preserved for high-res Gemini B1 and product cropping.'
+                      : 'Standard 200 DPI (~1654 × 2339 px for A4).'}
+                  </span>
+                </div>
+
                 <div className="flex flex-col items-end gap-1">
                   <label htmlFor="batch-reference-db-select" className="text-[11px] text-slate-300 font-semibold">
                     Reference Matching DB Context
@@ -661,32 +904,63 @@ export function MultiPdfSelector({
               </label>
             </div>
 
-            <button
-              type="button"
-              onClick={() =>
-                onStartExtraction({
-                  approvedMaxBudgetUsd: parsedBudgetCap,
-                  targetDatabaseContext: effectiveTargetDb,
-                  forceReextract
-                })
-              }
-              disabled={isExtracting || selectedFiles.length === 0 || hasPageSelectionErrors || budgetCapInvalid}
-              className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold rounded-lg shadow-lg shadow-emerald-900/30 transition-all flex items-center gap-2"
-            >
-              {isExtracting ? (
-                <>
-                  <span className="inline-block animate-spin">⏳</span>
-                  <span>Processing Batch...</span>
-                </>
-              ) : (
-                <>
-                  <span>▶</span>
-                  <span>
-                    Start Processing ({selectedFiles.length} Leaflet{selectedFiles.length > 1 ? 's' : ''}, {totalSelectedPages} Page{totalSelectedPages !== 1 ? 's' : ''})
-                  </span>
-                </>
+            <div className="flex flex-col items-end gap-1">
+              <button
+                type="button"
+                onClick={() =>
+                  onStartExtraction({
+                    approvedMaxBudgetUsd: parsedBudgetCap,
+                    targetDatabaseContext: effectiveTargetDb,
+                    forceReextract,
+                    b1ModelSelection: B1_MODEL_OPTIONS[selectedB1ModelKey],
+                    renderDpi: selectedRenderDpi
+                  })
+                }
+                disabled={
+                  isExtracting ||
+                  selectedFiles.length === 0 ||
+                  hasPageSelectionErrors ||
+                  budgetCapInvalid ||
+                  selectedFiles.some((f) => f.status === 'reading_pdf' || f.status === 'checking_history') ||
+                  selectedFiles.some((f) => f.status === 'validation_failed')
+                }
+                className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold rounded-lg shadow-lg shadow-emerald-900/30 transition-all flex items-center gap-2"
+              >
+                {isExtracting ? (
+                  <>
+                    <span className="inline-block animate-spin">⏳</span>
+                    <span>Processing Batch...</span>
+                  </>
+                ) : selectedFiles.some((f) => f.status === 'reading_pdf' || f.status === 'checking_history') ? (
+                  <>
+                    <span className="inline-block animate-spin">⏳</span>
+                    <span>Verifying Leaflets...</span>
+                  </>
+                ) : selectedFiles.some((f) => f.status === 'validation_failed') ? (
+                  <>
+                    <span>⚠️</span>
+                    <span>Remove Invalid Leaflets</span>
+                  </>
+                ) : (
+                  <>
+                    <span>▶</span>
+                    <span>
+                      Start Processing ({selectedFiles.length} Leaflet{selectedFiles.length > 1 ? 's' : ''}, {totalSelectedPages} Page{totalSelectedPages !== 1 ? 's' : ''})
+                    </span>
+                  </>
+                )}
+              </button>
+              {selectedFiles.some((f) => f.status === 'reading_pdf' || f.status === 'checking_history') && (
+                <span className="text-[10px] text-indigo-300">
+                  Background verification in progress. Verification must complete before starting.
+                </span>
               )}
-            </button>
+              {selectedFiles.some((f) => f.status === 'validation_failed') && (
+                <span className="text-[10px] text-rose-400">
+                  One or more leaflets failed inspection. Remove or fix them to proceed.
+                </span>
+              )}
+            </div>
           </div>
         </div>
       )}

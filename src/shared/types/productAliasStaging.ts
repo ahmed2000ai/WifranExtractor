@@ -45,6 +45,7 @@ export interface ProductEvidenceSnapshot {
   sizeValue?: number
   sizeUnit?: string
   packCount?: number
+  saleUnitType?: string
   variantEn?: string
   variantAr?: string
   titleEn?: string

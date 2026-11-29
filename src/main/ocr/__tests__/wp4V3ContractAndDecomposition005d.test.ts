@@ -380,12 +380,10 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005D (WP4 Stage 1) — V3 Contract, Normaliz
       expect(decomp.normalized_card.non_grocery_specs.textile_dimensions).toBe('225x250cm');
 
       const adapter = adaptV3DecompositionToOfflineMatching(decomp);
-      expect(adapter.parentPublicationAssessment.category).toBeNull();
+      expect(adapter.parentPublicationAssessment.category).toBe('valid_general_merchandise_unresolved_sku');
       expect(adapter.parentPublicationAssessment.itemDomain).toBe('other_non_grocery');
-      expect(adapter.parentPublicationAssessment.quarantineReasons).toContain(
-        'NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE'
-      );
-      expect(adapter.parentPublicationAssessment.outcome).toBe('quarantined');
+      expect(adapter.parentPublicationAssessment.quarantineReasons).toEqual([]);
+      expect(adapter.parentPublicationAssessment.outcome).toBe('approved_non_catalog');
     });
   });
 

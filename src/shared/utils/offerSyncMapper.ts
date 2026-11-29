@@ -177,6 +177,12 @@ export function mapPreparedPayloadToOffersInsert(input: {
   }
 
   const isLoyaltyRequired = v2?.eligibility?.loyalty?.requirement === 'required' || Boolean(prep.is_loyalty_required)
+  const resolvedItemDomain = String(
+    prep.item_domain || prep.product?.item_domain || v2?.product_facts?.item_domain || 'unknown'
+  )
+    .toLowerCase()
+    .trim()
+  const isGroceryDomain = resolvedItemDomain === 'grocery'
 
   const payload: Record<string, any> = {
     // 001 Base Fields
@@ -199,8 +205,12 @@ export function mapPreparedPayloadToOffersInsert(input: {
     pack_size_value: prep.pack_size_value || null,
     pack_size_unit: prep.pack_size_unit || null,
     pack_quantity: prep.pack_quantity || null,
-    unit_price: prep.unit_price ?? prep.display?.display_unit_price ?? prep.comparison?.unit_price ?? null,
-    unit_price_unit: prep.unit_price_unit ?? prep.display?.display_unit_price_label_en ?? prep.comparison?.comparison_unit ?? null,
+    unit_price: isGroceryDomain
+      ? (prep.unit_price ?? prep.display?.display_unit_price ?? prep.comparison?.unit_price ?? null)
+      : null,
+    unit_price_unit: isGroceryDomain
+      ? (prep.unit_price_unit ?? prep.display?.display_unit_price_label_en ?? prep.comparison?.comparison_unit ?? null)
+      : null,
 
     offer_start_date: prep.offer_start_date || prep.trusted_context?.offer_start_date || null,
     offer_end_date: offerEndDate,
@@ -256,7 +266,7 @@ export function mapPreparedPayloadToOffersInsert(input: {
     payload.category_slug = prep.category_slug || prep.product?.category_hint || v2?.product_facts?.derived_subcategory_slug || null
     payload.derived_subcategory_slug = v2?.product_facts?.derived_subcategory_slug || prep.derived_subcategory_slug || null
     payload.commodity_tag = v2?.product_facts?.derived_subcategory_slug || prep.commodity_tag || prep.product?.commodity_tag || null
-    payload.item_domain = prep.item_domain || prep.product?.item_domain || v2?.product_facts?.item_domain || 'grocery'
+    payload.item_domain = resolvedItemDomain
     payload.brand_state = v2?.product_facts?.brand_assertion?.state || prep.brand_state || 'unknown'
     payload.brand_candidate_text = v2?.product_facts?.brand_assertion?.candidate_unverified || prep.brand_candidate_text || null
     payload.normalized_title_ar = prep.normalized_title_ar || prep.product?.normalized_title_ar || v2?.product?.normalized_title_ar || null
@@ -287,9 +297,13 @@ export function mapPreparedPayloadToOffersInsert(input: {
     payload.quantity_limit_unit = v2?.eligibility?.quantity_limit?.unit ?? prep.quantity_limit_unit ?? null
     payload.quantity_limit_scope = v2?.eligibility?.quantity_limit?.scope ?? prep.quantity_limit_scope ?? null
 
-    payload.informational_inner_unit_price = prep.informational_inner_unit_price ?? null
-    payload.display_unit_price_label_ar = prep.display_unit_price_label_ar ?? prep.display?.display_unit_price_label_ar ?? null
-    payload.display_unit_price_label_en = prep.display_unit_price_label_en ?? prep.display?.display_unit_price_label_en ?? null
+    payload.informational_inner_unit_price = isGroceryDomain ? (prep.informational_inner_unit_price ?? null) : null
+    payload.display_unit_price_label_ar = isGroceryDomain
+      ? (prep.display_unit_price_label_ar ?? prep.display?.display_unit_price_label_ar ?? null)
+      : null
+    payload.display_unit_price_label_en = isGroceryDomain
+      ? (prep.display_unit_price_label_en ?? prep.display?.display_unit_price_label_en ?? null)
+      : null
     payload.thumbnail_storage_path = sanitizedThumbStoragePath
     payload.thumbnail_url = sanitizedThumbUrl
     payload.image_subject_scope = v2?.assets?.offer_card?.subject_scope || v2?.assets?.product_thumbnail?.subject_scope || prep.image_subject_scope || (payload.assortment_status === 'single_product' ? 'exact_product' : 'representative_assortment')
@@ -298,8 +312,15 @@ export function mapPreparedPayloadToOffersInsert(input: {
     payload.is_hero_offer = prep.is_hero_offer ?? false
 
     const rawScoped = v2?.assessments?.capabilities || v2?.assessments?.structural_capabilities || prep.scoped_assessments || {}
+    const isExactVerified =
+      Boolean(payload.product_id) &&
+      (payload.exact_identity_status === 'verified_sku' || payload.exact_identity_status === 'verified_exact') &&
+      payload.catalog_match_status !== 'candidate_pending_review' &&
+      !reasonCodes.includes('COMPARISON_DISABLED_NO_VERIFIED_SKU') &&
+      !reasonCodes.includes('NON_CATALOG_APPROVED')
+
     payload.scoped_assessments =
-      !payload.product_id && rawScoped?.exact_product_comparison === 'supported'
+      !isExactVerified && rawScoped?.exact_product_comparison === 'supported'
         ? { ...rawScoped, exact_product_comparison: 'blocked' }
         : rawScoped
     payload.reason_codes = reasonCodes

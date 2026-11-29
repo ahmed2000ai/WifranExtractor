@@ -173,64 +173,71 @@ export function detectItemDomainFromTitle(
   titleAr: string | null | undefined,
   extractedDomain?: string | null,
   categoryEvidence?: { commodityTag?: string | null; categoryHint?: string | null } | null
-): 'grocery' | 'household' | 'personal_care' | 'electronics' | 'appliance' | 'other_non_grocery' {
+): 'grocery' | 'household' | 'personal_care' | 'electronics' | 'appliance' | 'other_non_grocery' | 'unknown' {
   const combined = `${titleEn || ''} ${titleAr || ''}`.toLowerCase();
   const commodityTag = (categoryEvidence?.commodityTag || '').toLowerCase().trim();
   const categoryHint = (categoryEvidence?.categoryHint || '').toLowerCase().trim();
+  const extractedDomainLower = (extractedDomain || '').toLowerCase().trim();
 
-  // Guard: Food/confectionery keywords override tech keyword ambiguities (e.g. Galaxy chocolate, Apple juice)
-  if (
-    /\b(chocolate|candy|wafer|biscuit|miniature|minis?|mnis|jewels|flutes|snack|bar|choc|milk|juice|sweet|bread|croissant|tomato(?:es)?|potato(?:es)?|chicken|beef|lamb|mutton|fish|cheese|yogurt|butter|olive\s*oil|rice|pasta)\b/i.test(combined) ||
-    /(شوكولاته|شوكولاتة|بسكويت|حلوى|ميني|جواهر|فلوتس|عصير|حليب|خبز|طماطم|بطاطس|دجاج|لحم|سمك|جبن|زبادي|زبدة|زيت|أرز|ارز|مكرونة)/.test(combined)
-  ) {
-    return 'grocery';
+  // 1. Explicit non-food textiles/bedding/toys/audio & electronics/appliances BEFORE broad food keywords
+  //    so "Single Door Mini Refrigerator", "1000 Series Toaster (محمصة خبز)", and "Citrus Juicer (عصارة الحمضيات)"
+  //    are never misclassified by ambiguous substrings like "mini", "خبز", or "لحم" inside "الحمضيات".
+  const isExplicitNonFoodGameOrToy =
+    /\b(?:fishing\s*game|fish\s*game|doll\s*house|dollhouse|toys?|candles?|milk[-\s]*scented|scented)\b/i.test(combined) ||
+    /(?<![\p{L}\p{N}_])(?:دمية|لعبة|شمعة)(?![\p{L}\p{N}_])/u.test(combined);
+  if (isExplicitNonFoodGameOrToy) {
+    return 'other_non_grocery';
   }
 
-  // Deterministic electronics check
-  // Note: Arabic characters are non-ASCII, so avoid \b for Arabic terms
+  // Deterministic electronics check (excluding Galaxy chocolate / Apple juice / food products)
   if (
-    /\b(tv|qled|qned|oled|uhd|4k|smart tv|iphone|ipad|pad|airpods|macbook|laptop|tablet|smartwatch|playstation|xbox|earbuds|headphone|charger|powerbank|inch|honor|tecno|techno|xiaomi|redmi|huawei)\b/i.test(combined) ||
-    /\b(samsung\s+galaxy|galaxy\s+(?:a|s|z|tab|watch|phone|note|fold|flip|\d+)|apple\s+watch)\b/i.test(combined) ||
-    /(تلفزيون|شاشة|آيفون|آيباد|جوال|تابلت|سماعة|سماعات|ساعة\s*ذكية|تكنو|هونر|سامسونج\s*جالكسي|جالكسي\s*(?:ايه|إيه|اس|إس|تاب|فولد|فليب|نوت|واتش|[aAsSzZ]\s*\d+)|هواوي|شاومي|ريدمي|بوصة)/.test(combined)
+    /\b(tv|qled|qned|oled|uhd|4k|smart\s*tv|television|sound\s*bar|soundbar|iphone|ipad|airpods|macbook|laptop|tablet|smartwatch|playstation|xbox|earbuds|headphone|headphones|charger|power\s*bank|powerbank|inch|honor|tecno|techno|xiaomi|redmi|huawei)\b/i.test(combined) ||
+    /\b(?:samsung\s+galaxy|galaxy\s+(?:a|s|z|tab|watch|phone|note|fold|flip|\d+)|apple\s+watch)\b/i.test(combined) ||
+    (/(?<![\p{L}\p{N}_])(?:تلفزيون|شاشة|مكبر\s*صوت|ساوند\s*بار|آيفون|آيباد|جوال|تابلت|سماعة|سماعات|ساعة\s*ذكية|تكنو|هونر|سامسونج\s*جالكسي|هواوي|شاومي|ريدمي|بوصة)(?![\p{L}\p{N}_])/u.test(combined) ||
+      /(?<![\p{L}\p{N}_])جالكسي\s*(?:ايه|إيه|اس|إس|تاب|فولد|فليب|نوت|واتش|[aAsSzZ]\s*\d+)(?![\p{L}\p{N}_])/u.test(combined))
   ) {
     return 'electronics';
   }
 
-  // Deterministic appliance check
+  // Deterministic appliance check (kitchen & home appliances; preserve "Kettle Cooked Chips" and dishwasher detergents)
+  const isDishwasherConsumable =
+    /\bdishwasher\s*(?:tablet|pod|capsule|detergent|liquid|gel|salt)s?\b/i.test(combined) ||
+    /غسالات?\s*(?:الأطباق|الصحون).*?(?:أقراص|كبسولات|مسحوق|سائل|ملح)/u.test(combined);
   if (
-    /\b(microwave|blender|air fryer|refrigerator|freezer|kettle|vacuum cleaner|toaster|oven)\b/i.test(combined) ||
-    /(غلاية|ميكروويف|خلاط|قلاية|ثلاجة|مكنسة|فرن)/.test(combined)
+    !isDishwasherConsumable &&
+    (/\b(microwave(?:\s*oven)?|blender|hand\s*blender|food\s*processor|stand\s*mixer|air\s*fryer|airfryer|refrigerator|fridge|mini\s*fridge|freezer|kettle(?![-\s]*(?:cooked|chips?|crisps?))|vacuum(?:\s*cleaner)?|toaster|juicer|citrus\s*juicer|milk\s*frother|frother|washing\s*machine|dishwasher|clothes\s*dryer|rice\s*cooker|coffee\s*maker|espresso\s*machine|water\s*dispenser|steam\s*iron|sandwich\s*maker|waffle\s*maker|electric\s*(?:grill|oven|heater)|oven|hair\s*dryer|air\s*conditioner)\b/i.test(combined) ||
+      /(?<![\p{L}\p{N}_])(?:غلاية|ميكروويف|خلاط|قلاية(?:\s*هوائية)?|ثلاجة|فريزر|مجمدة|مكنسة(?:\s*كهربائية)?|فرن|محمصة(?:\s*خبز)?|توستر|عصارة(?:\s*حمضيات|\s*الحمضيات|\s*فواكه)?|خفاقة\s*(?:حليب|قهوة)|جهاز\s*رغوة|غسالة(?:\s*ملابس|\s*صحون|\s*أطباق)?|نشافة|مكواة|مروحة|مكيف|دفاية|مفرمة|برادة\s*ماء|صانعة\s*(?:قهوة|سندويش|وافل)|آلة\s*(?:تحضير\s*)?القهوة)(?![\p{L}\p{N}_])/u.test(combined))
   ) {
     return 'appliance';
   }
 
-  // Household consumables (detergents, paper products, foil/wrap/trash bags) belong in WP2 household consumables scope
-  const isConsumableHouseholdTitle =
-    /\b(detergent|dishwash(?:ing)?|laundry|softener|bleach|disinfectant|cleaner|facial\s*tissue|tissues?|toilet\s*paper|paper\s*towel|napkin|aluminum\s*foil|cling\s*film|trash\s*bag|garbage\s*bag|sponge|scourer|insecticide|air\s*freshener)\b/i.test(combined) ||
-    /(مسحوق\s*غسيل|منظف|مبيض|مطهر|منعم|مناديل|ورق\s*تواليت|ورق\s*نشاف|قصدير|ورق\s*ألمنيوم|نايلون\s*تغليف|أكياس\s*نفايات|سفرة|معطر\s*جو|مبيد)/.test(combined);
-
-  if (isConsumableHouseholdTitle) {
-    return 'household';
-  }
-
-  // Durable household goods, home textiles, bedding, furniture, luggage, cookware, apparel -> non-grocery consumer exclusion
+  // Durable household goods, home textiles, bedding, furniture, luggage, cookware, apparel -> other_non_grocery
   const isDurableOrTextileNonGroceryTitle =
     /\b(bed\s*sheet|bedsheet|bed\s*spread|bedding|duvet|comforter|quilt|blanket|pillow|cushion|mattress|curtain|rug|carpet|towel|bathrobe|tablecloth|linen|cookware|frying\s*pan|saucepan|pressure\s*cooker|casserole|dinner\s*set|tableware|vacuum\s*flask|thermos|luggage|suitcase|trolley\s*bag|backpack|travel\s*bag|furniture|sofa|chair|dining\s*table|wardrobe|bookshelf|bicycle|treadmill|drill|tool\s*kit|slipper|sneaker|garment|t-?shirt|trouser|jeans)\b/i.test(combined) ||
-    /(شرشف|مفرش|لحاف|بطانية|مخدة|وسادة|مرتبة|ستارة|ستائر|سجاد|سجادة|فوطة|منشفة|مناشف|طقم\s*قدور|قدر\s*(?:ضغط|طبخ)|مقلاة|طقم\s*أواني|أطباق|ترمس|شنطة\s*سفر|حقيبة\s*سفر|طاولة|كرسي|مروحة|دفاية|لمبة|دراجة|ملابس|حذاء|شبشب)/.test(combined);
+    /(?<![\p{L}\p{N}_])(?:شرشف|مفرش|لحاف|بطانية|مخدة|وسادة|مرتبة|ستارة|ستائر|سجاد|سجادة|فوطة|منشفة|مناشف|طقم\s*قدور|قدر\s*(?:ضغط|طبخ)|مقلاة|طقم\s*أواني|أطباق|ترمس|شنطة\s*سفر|حقيبة\s*سفر|طاولة|كرسي|لمبة|دراجة|ملابس|حذاء|شبشب)(?![\p{L}\p{N}_])/u.test(combined);
 
   if (isDurableOrTextileNonGroceryTitle) {
     return 'other_non_grocery';
   }
 
-  // Personal care items belong in WP2 personal care scope
+  // Household consumables (detergents, paper products, foil/wrap/trash bags) -> household
+  const isConsumableHouseholdTitle =
+    /\b(detergent|dishwash(?:ing)?|laundry|softener|bleach|disinfectant|cleaner|facial\s*tissue|tissues?|toilet\s*paper|paper\s*towel|napkin|aluminum\s*foil|cling\s*film|trash\s*bag|garbage\s*bag|sponge|scourer|insecticide|air\s*freshener)\b/i.test(combined) ||
+    /(?<![\p{L}\p{N}_])(?:مسحوق\s*غسيل|منظف|مبيض|مطهر|منعم|مناديل|ورق\s*تواليت|ورق\s*نشاف|قصدير|ورق\s*ألمنيوم|نايلون\s*تغليف|أكياس\s*نفايات|سفرة|معطر\s*جو|مبيد)(?![\p{L}\p{N}_])/u.test(combined);
+
+  if (isConsumableHouseholdTitle) {
+    return 'household';
+  }
+
+  // Personal care items -> personal_care
   if (
     /\b(shampoo|conditioner|shower\s*gel|body\s*wash|hand\s*wash|toothpaste|toothbrush|deodorant|antiperspirant|sunscreen|lotion|moisturizer|diaper|pampers|sanitary\s*pad|razor|shaver)\b/i.test(combined) ||
-    /(شامبو|بلسم|غسول\s*جسم|سائل\s*استحمام|معجون\s*أسنان|فرشاة\s*أسنان|مزيل\s*عرق|حفاضات|فوط\s*صحية|ماكينة\s*حلاقة)/.test(combined)
+    /(?<![\p{L}\p{N}_])(?:شامبو|بلسم|غسول\s*جسم|سائل\s*استحمام|معجون\s*أسنان|فرشاة\s*أسنان|مزيل\s*عرق|حفاضات|فوط\s*صحية|ماكينة\s*حلاقة)(?![\p{L}\p{N}_])/u.test(combined)
   ) {
     return 'personal_care';
   }
 
-  // Structured non-grocery category evidence overrides loose "household" or default fallback
+  // Structured non-grocery category evidence overrides loose defaults
   const nonGroceryCategorySignals = new Set([
     'non_grocery_item',
     'non-grocery',
@@ -253,13 +260,47 @@ export function detectItemDomainFromTitle(
     return 'other_non_grocery';
   }
 
-  if (extractedDomain === 'electronics') return 'electronics';
-  if (extractedDomain === 'appliance') return 'appliance';
-  if (extractedDomain === 'health_beauty' || extractedDomain === 'personal_care') return 'personal_care';
-  if (extractedDomain === 'household') return 'household';
-  if (extractedDomain === 'other_non_grocery') return 'other_non_grocery';
+  // Explicit non-grocery extractedDomain MUST NOT be overridden solely by a generic food keyword
+  if (extractedDomainLower === 'electronics') return 'electronics';
+  if (extractedDomainLower === 'appliance') return 'appliance';
+  if (extractedDomainLower === 'health_beauty' || extractedDomainLower === 'personal_care') return 'personal_care';
+  if (extractedDomainLower === 'household') return 'household';
+  if (extractedDomainLower === 'other_non_grocery' || extractedDomainLower === 'textiles_home') return 'other_non_grocery';
 
-  return 'grocery';
+  // Explicit food/confectionery/grocery check with safe Unicode word boundaries (no substring collisions)
+  if (
+    /\b(chocolates?|cand(?:y|ies)|wafers?|biscuits?|cookies?|miniatures?|mnis|(?:chocolate|candy|galaxy|mars|snickers|twix|bounty).*?\bminis?|jewels|flutes|snacks?|bar|choc|milk|laban|juice|sweets?|bread|croissants?|tomato(?:es)?|potato(?:es)?|chicken|beef|lamb|mutton|fish|cheese|yogurt|cream|butter|olive\s*oil|sunflower\s*oil|corn\s*oil|vegetable\s*oil|cooking\s*oil|rice|pasta|chips?|crisps?|kettle[-\s]*cooked|popcorn|crackers?|pretzels?|water|coffee|tea|sugar|flour|honey|eggs?|dates|tuna|salmon|shrimp|noodles|sauce|ketchup|mayo|mayonnaise|vinegar|jam|oats|cereal|cornflakes|cake|apples?|oranges?|lemons?|grapes?|watermelon|strawberr(?:y|ies)|bananas?|mangoes|onions?|garlic|carrots?|cucumbers?|pepsi|cola|7up|mirinda|mountain\s*dew|shani|sprite|fanta|soda|soft\s*drinks?|beverages?)\b/i.test(combined) ||
+    /(?<![\p{L}\p{N}_])(?:شوكولاته|شوكولاتة|بسكويت|حلوى|ميني|جواهر|فلوتس|عصير|حليب|لبن|خبز|طماطم|بطاطس|دجاج|لحم|سمك|جبن|زبادي|زبدة|قشطة|زيت|أرز|ارز|مكرونة|شيبس|رقائق|ماء|مياه|قهوة|شاي|سكر|دقيق|طحين|عسل|بيض|بيضة|تمر|تونة|نودلز|صلصة|كاتشب|مايونيز|خل|مربى|شوفان|كيك|تفاح|برتقال|ليمون|عنب|بطيخ|فراولة|موز|مانجو|بصل|ثوم|جزر|خيار|عدس|حمص|فول|بيبسي|سفن|ميرندا|مشروب)(?![\p{L}\p{N}_])/u.test(combined)
+  ) {
+    return 'grocery';
+  }
+
+  const reliableGroceryHints = new Set([
+    'grocery',
+    'food',
+    'beverages',
+    'dairy',
+    'produce',
+    'fresh_loose',
+    'bakery_inhouse',
+    'meat',
+    'seafood',
+    'bakery',
+    'pantry',
+    'snacks',
+    'frozen',
+    'confectionery',
+    'breakfast'
+  ]);
+  if (
+    extractedDomainLower === 'grocery' ||
+    reliableGroceryHints.has(categoryHint) ||
+    reliableGroceryHints.has(commodityTag)
+  ) {
+    return 'grocery';
+  }
+
+  return 'unknown';
 }
 
 /**
@@ -389,14 +430,11 @@ export function parseAndNormalizeQuantity(input: ParseQuantityInput): ParseQuant
   // Clean raw size text
   let rawStr = size_text ? normalizeArabicNumerals(size_text).trim() : '';
 
-  // Deterministically verify domain using titles if not explicitly set
-  const effectiveDomain = item_domain || detectItemDomainFromTitle(title_en, title_ar);
-  const isElectronicsOrAppliance =
-    effectiveDomain === 'electronics' ||
-    effectiveDomain === 'appliance' ||
-    effectiveDomain === 'other_non_grocery';
+  // Deterministically verify domain using titles and explicit item_domain (grocery-only commercial unit pricing)
+  const effectiveDomain = detectItemDomainFromTitle(title_en, title_ar, item_domain);
+  const isGroceryDomain = effectiveDomain === 'grocery';
 
-  if (isElectronicsOrAppliance || isTechOrCellularToken(rawStr) || isTechOrCellularToken(unit_type)) {
+  if (isTechOrCellularToken(rawStr) || isTechOrCellularToken(unit_type)) {
     return {
       pack_quantity: 1,
       each_size_value: null,
@@ -407,7 +445,9 @@ export function parseAndNormalizeQuantity(input: ParseQuantityInput): ParseQuant
       standardized_total_value: null,
       standardized_unit_price: null,
       comparison_eligible: false,
-      exclusion_reason: isElectronicsOrAppliance ? 'non_grocery_item' : 'tech_specs_non_comparable',
+      exclusion_reason: !isGroceryDomain
+        ? (effectiveDomain === 'unknown' ? 'unknown_product_domain' : 'non_grocery_item')
+        : 'tech_specs_non_comparable',
       is_narrow_variant_range: false,
       raw_size_text: rawStr || null
     };
@@ -562,9 +602,9 @@ export function parseAndNormalizeQuantity(input: ParseQuantityInput): ParseQuant
     }
   }
 
-  // Attempt 4: AI decomposition fallback / corroboration
+  // Attempt 4: AI decomposition fallback / corroboration (preserve non-tech capacity specs; suppress unit price later if non-grocery)
   if (!parsedFromText && ai_each_size_value && ai_each_size_unit) {
-    if (!isTechOrCellularToken(rawStr) && !isTechOrCellularToken(ai_each_size_unit) && !isElectronicsOrAppliance) {
+    if (!isTechOrCellularToken(rawStr) && !isTechOrCellularToken(ai_each_size_unit)) {
       const canonAiUnit = canonicalizeUnit(ai_each_size_unit);
       if (canonAiUnit) {
         packQuantity = (!isPromoMechanic && ai_pack_quantity && ai_pack_quantity > 0) ? ai_pack_quantity : 1;
@@ -630,13 +670,22 @@ export function parseAndNormalizeQuantity(input: ParseQuantityInput): ParseQuant
       exclusionReason = 'unsupported_comparison_unit';
     }
 
-    if (standardizedUnit && standardizedTotalValue && standardizedTotalValue > 0) {
+    if (!isGroceryDomain) {
+      standardizedUnit = null;
+      standardizedTotalValue = totalContentValue;
+      standardizedUnitPrice = null;
+      comparisonEligible = false;
+      exclusionReason = effectiveDomain === 'unknown' ? 'unknown_product_domain' : 'non_grocery_item';
+    } else if (standardizedUnit && standardizedTotalValue && standardizedTotalValue > 0) {
       if (offer_price && !isNaN(offer_price) && offer_price > 0) {
         standardizedUnitPrice = Number((offer_price / standardizedTotalValue).toFixed(2));
       }
       comparisonEligible = true;
       exclusionReason = null;
     }
+  } else if (!isGroceryDomain) {
+    comparisonEligible = false;
+    exclusionReason = effectiveDomain === 'unknown' ? 'unknown_product_domain' : 'non_grocery_item';
   } else {
     // If unit is known but value is null, or neither is known:
     if (rawStr && /unknownunit/i.test(rawStr)) {

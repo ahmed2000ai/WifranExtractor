@@ -15,7 +15,10 @@ export interface UploadOfferImageInput {
 export async function uploadOfferImage(
   input: UploadOfferImageInput
 ): Promise<{ imageUrl: string; publicUrl?: string; storagePath: string }> {
-  const context: DatabaseContext = input.databaseContext || 'PRODUCTION_UI'
+  const context: DatabaseContext =
+    process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+      ? 'DEVELOPMENT_TEST'
+      : (input.databaseContext || 'PRODUCTION_UI')
   const localPath = input.localFilePath || input.localImagePath
   const bucketName = input.bucket || input.storageBucket
   if (!localPath || !bucketName) {

@@ -108,6 +108,19 @@ const CONCEPT_GROUPS: Array<{ concept: string; conflictingFamily?: string; terms
   { concept: 'egyptian_rice', conflictingFamily: 'grain_variety', terms: ['egyptian rice', 'ارز مصري', 'رز مصري'] },
   { concept: 'rice', terms: ['rice', 'ارز', 'رز'] },
   { concept: 'oil', terms: ['oil', 'زيت'] },
+  { concept: 'olive', conflictingFamily: 'oil_source', terms: ['olive', 'زيتون'] },
+  { concept: 'sunflower', conflictingFamily: 'oil_source', terms: ['sunflower', 'دوار الشمس', 'عباد الشمس'] },
+  { concept: 'corn', conflictingFamily: 'oil_source', terms: ['corn', 'ذره'] },
+  { concept: 'canola', conflictingFamily: 'oil_source', terms: ['canola', 'كانولا'] },
+  { concept: 'vegetable', conflictingFamily: 'oil_source', terms: ['vegetable', 'نباتي'] },
+  { concept: 'frying', conflictingFamily: 'oil_use', terms: ['frying', 'للقلي', 'القلي'] },
+  { concept: 'cooking', conflictingFamily: 'oil_use', terms: ['cooking', 'للطبخ', 'الطبخ'] },
+  { concept: 'organic', terms: ['organic', 'عضوي', 'عضويه'] },
+  { concept: 'extra_virgin', terms: ['extra virgin', 'e-virgin', 'بكر ممتاز', 'عصرة اولى'] },
+  { concept: 'virgin', terms: ['virgin', 'بكر'] },
+  { concept: 'sun_active', terms: ['sun active'] },
+  { concept: 'gold', terms: ['gold', 'جولد', 'ذهبي', 'ذهبيه'] },
+  { concept: 'premium_reserve', terms: ['reserve', 'selection', 'ريزيرف'] },
   { concept: 'water', terms: ['water', 'ماء', 'مياه'] },
   { concept: 'coffee', terms: ['coffee', 'قهوه'] },
   { concept: 'tea', terms: ['tea', 'شاي'] },
@@ -121,6 +134,7 @@ const CONCEPT_GROUPS: Array<{ concept: string; conflictingFamily?: string; terms
 const FLAVOR_MODIFIER_CONCEPTS = new Set([
   'spicy', 'original', 'zero_sugar', 'gluten_free', 'lactose_free', 'fat_free',
   'caffeine_free', 'fragrance_free', 'free_range',
+  'organic', 'extra_virgin', 'virgin', 'sun_active', 'gold', 'premium_reserve',
   'cheese', 'garlic', 'bbq', 'lemon', 'mango',
   'orange', 'strawberry', 'apple', 'mixed_berry', 'chocolate', 'vanilla',
   'salted', 'unsalted', 'fine_sugar', 'coarse_sugar'
@@ -156,7 +170,14 @@ function tokenizeCoreWords(
   textAr: string | null | undefined,
   brandEn?: string | null,
   brandAr?: string | null
-): { enTokens: string[]; arTokens: string[]; concepts: Set<string> } {
+): {
+  enTokens: string[]
+  arTokens: string[]
+  concepts: Set<string>
+  residualTokens: string[]
+  enResidualTokens: string[]
+  arResidualTokens: string[]
+} {
   const stopWords = new Set([
     'g', 'gm', 'gms', 'gram', 'grams', 'kg', 'kgs', 'kilo', 'ml', 'l', 'ltr', 'pack', 'pcs', 'pc',
     'piece', 'pieces', 'promo', 'offer', 'buy', 'for', 'per', 'each', 'carton', 'bag', 'bottle',
@@ -192,16 +213,32 @@ function tokenizeCoreWords(
   const allJoined = `${cleanEn} ${cleanAr}`
 
   const concepts = new Set<string>()
+  const coveredWords = new Set<string>()
   for (const grp of CONCEPT_GROUPS) {
     for (const term of grp.terms) {
-      if (enTokens.includes(term) || arTokens.includes(term) || allJoined.includes(` ${term} `) || allJoined === term) {
+      const paddedAll = ` ${allJoined} `
+      if (enTokens.includes(term) || arTokens.includes(term) || paddedAll.includes(` ${term} `)) {
         concepts.add(grp.concept)
+        for (const t of grp.terms) {
+          const normT = normalizeSearchText(toLatinDigits(t))
+          if (normT) {
+            for (const w of normT.split(' ')) {
+              if (w) coveredWords.add(w)
+            }
+          }
+        }
         break
       }
     }
   }
 
-  return { enTokens, arTokens, concepts }
+  const residualTokens = Array.from(
+    new Set([...enTokens, ...arTokens].filter((t) => !coveredWords.has(t)))
+  ).sort()
+  const enResidualTokens = Array.from(new Set(enTokens.filter((t) => !coveredWords.has(t)))).sort()
+  const arResidualTokens = Array.from(new Set(arTokens.filter((t) => !coveredWords.has(t)))).sort()
+
+  return { enTokens, arTokens, concepts, residualTokens, enResidualTokens, arResidualTokens }
 }
 
 export class TemporaryProductRegistry {
@@ -335,8 +372,8 @@ export class TemporaryProductRegistry {
       fatContent: attrs.fatContent,
       eachSizeValue: attrs.eachSizeValue,
       eachSizeUnit: attrs.eachSizeUnit,
-      innerPackCount: attrs.manufacturerPackCount ?? attrs.innerPackCount ?? 1,
-      saleUnitType: attrs.saleUnitType || 'piece',
+      innerPackCount: attrs.manufacturerPackCount ?? attrs.innerPackCount ?? null,
+      saleUnitType: attrs.saleUnitType || null,
       productForm: attrs.productForm,
       sourceOfferKeys: [sourceOffer.batchOfferKey],
       retailers: sourceOffer.supermarketName ? [sourceOffer.supermarketName] : [],
@@ -366,7 +403,7 @@ export class TemporaryProductRegistry {
     const packCount =
       ('manufacturerPackCount' in input ? input.manufacturerPackCount : undefined) ??
       input.innerPackCount ??
-      1
+      'unknown'
     let sizePart = 'nosize'
     if (input.eachSizeValue && input.eachSizeUnit) {
       let val = Number(input.eachSizeValue)
@@ -383,7 +420,7 @@ export class TemporaryProductRegistry {
       sizePart = `${Number(val.toFixed(4))}${unit}`
     }
 
-    const { enTokens, arTokens, concepts } = tokenizeCoreWords(
+    const { enTokens, arTokens, concepts, residualTokens } = tokenizeCoreWords(
       input.productNameEn,
       input.productNameAr,
       input.brandNameEn,
@@ -394,7 +431,10 @@ export class TemporaryProductRegistry {
     const formStr = normalizeSearchText(toLatinDigits(input.productForm || '')) || '-'
     const semanticPart =
       concepts.size > 0
-        ? Array.from(concepts).sort().join('+')
+        ? [
+            ...Array.from(concepts).sort(),
+            ...(residualTokens.length > 0 ? [residualTokens.join('_')] : [])
+          ].join('+')
         : [...enTokens, ...arTokens].sort().join('_') || 'unnamed'
 
     return `${input.brandKey}|${semanticPart}|${sizePart}_x${packCount}|v:${variantStr}|f:${fatStr}|m:${formStr}`
@@ -491,10 +531,13 @@ export class TemporaryProductRegistry {
       if (family === 'cut' && !conceptB) return false
       // A specific grain variety (e.g. calrose, basmati) must never merge with an unspecified/generic rice title
       if (family === 'grain_variety' && !conceptB) return false
+      // A specific oil source or usage (e.g. olive, sunflower, frying) must never merge with an unspecified/generic oil title
+      if ((family === 'oil_source' || family === 'oil_use') && !conceptB) return false
     }
     for (const [family] of familyMapB.entries()) {
       if (family === 'cut' && !familyMapA.has('cut')) return false
       if (family === 'grain_variety' && !familyMapA.has('grain_variety')) return false
+      if ((family === 'oil_source' || family === 'oil_use') && !familyMapA.has(family)) return false
     }
 
     // 8. Distinguishing flavor/recipe modifiers must be symmetric across both sides
@@ -502,7 +545,29 @@ export class TemporaryProductRegistry {
       if (tokensA.concepts.has(mod) !== tokensB.concepts.has(mod)) return false
     }
 
-    // 9. Token-level same-language OR strict bilingual concept matching (never naive substring .includes())
+    // 9. General distinguishing residual-token guard (§2.1):
+    // Uncovered distinguishing tokens (not mapped to a bilingual concept) must never be
+    // silently dropped by Jaccard >= 0.7 or concepts.size >= 2 merges.
+    const sameStringSet = (xs: string[], ys: string[]) => {
+      if (xs.length !== ys.length) return false
+      const setY = new Set(ys)
+      return xs.every((x) => setY.has(x))
+    }
+    const bothHaveEn = tokensA.enTokens.length > 0 && tokensB.enTokens.length > 0
+    const bothHaveAr = tokensA.arTokens.length > 0 && tokensB.arTokens.length > 0
+    if (bothHaveEn && !sameStringSet(tokensA.enResidualTokens, tokensB.enResidualTokens)) {
+      return false
+    }
+    if (bothHaveAr && !sameStringSet(tokensA.arResidualTokens, tokensB.arResidualTokens)) {
+      return false
+    }
+    // Pure cross-language pair (one side EN-only, other side AR-only): only merge when all
+    // meaningful distinguishing tokens are accounted for by shared verified concepts.
+    if (!bothHaveEn && !bothHaveAr && (tokensA.residualTokens.length > 0 || tokensB.residualTokens.length > 0)) {
+      return false
+    }
+
+    // 10. Token-level same-language OR strict bilingual concept matching (never naive substring .includes())
     const tokenJaccard = (list1: string[], list2: string[]): number => {
       if (list1.length === 0 || list2.length === 0) return 0
       const s1 = new Set(list1)
@@ -520,7 +585,7 @@ export class TemporaryProductRegistry {
     }
 
     // Bilingual fallback (e.g. English-only offer vs Arabic-only offer of same SKU):
-    // Requires matching concepts without stray unmatched flavor/cut concepts
+    // Requires matching concepts without stray unmatched flavor/cut concepts or residual tokens
     if (tokensA.concepts.size > 0 && tokensA.concepts.size === tokensB.concepts.size) {
       const allConceptsMatch = Array.from(tokensA.concepts).every((c) => tokensB.concepts.has(c))
       if (allConceptsMatch) {
@@ -545,6 +610,20 @@ export class TemporaryProductRegistry {
 
   public getGroup(temporaryId: string): TemporaryProductGroup | null {
     return this.groups.get(temporaryId) || null
+  }
+
+  public detachOffer(temporaryId: string, batchOfferKey: string): boolean {
+    const grp = this.groups.get(temporaryId)
+    if (!grp) return false
+    const nextKeys = grp.sourceOfferKeys.filter((k) => k !== batchOfferKey)
+    if (nextKeys.length === grp.sourceOfferKeys.length) return false
+    if (nextKeys.length === 0) {
+      this.groups.delete(temporaryId)
+    } else {
+      grp.sourceOfferKeys = nextKeys
+      grp.updatedAt = new Date().toISOString()
+    }
+    return true
   }
 
   public setDecision(

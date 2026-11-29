@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useEscapeToClose } from '../../hooks/useEscapeToClose'
 import { ImageEnrichmentWorkflow } from './ImageEnrichmentWorkflow'
 
 interface CatalogEnrichmentPanelProps {
@@ -7,6 +8,7 @@ interface CatalogEnrichmentPanelProps {
 }
 
 export function CatalogEnrichmentPanel({ initialTab = 'images', onClose }: CatalogEnrichmentPanelProps): JSX.Element {
+  useEscapeToClose(Boolean(onClose), () => onClose?.())
   const [activeTab, setActiveTab] = useState<'resolution' | 'images'>(initialTab)
 
   // Step 1: Resolution state

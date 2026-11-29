@@ -5,6 +5,7 @@ import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerIpcHandlers } from './ipc/registerIpcHandlers'
 import * as logger from './logging/logger'
+import { sharedCrashReporterService } from './logging/crashReporterService'
 import {
   isOfflineUatMode,
   installOfflineUatFetchGuard,
@@ -58,6 +59,46 @@ function createWindow(): void {
     shell.openExternal(details.url)
     return { action: 'deny' }
   })
+
+  // Crash and lifecycle safety: record renderer terminations and prevent persistent white screens
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    const reason = details.reason;
+    const exitCode = details.exitCode;
+    logger.error(`[Main] Renderer process gone (reason: ${reason}, exitCode: ${exitCode})`);
+
+    sharedCrashReporterService.recordCrash({
+      timestamp: new Date().toISOString(),
+      type: 'render-process-gone',
+      details: { reason, exitCode }
+    });
+
+    const fallbackHtml = sharedCrashReporterService.getFallbackCrashHtml(
+      'Renderer Process Terminated',
+      `The Electron display process encountered an unexpected issue (${reason}, code ${exitCode}) and was stopped.`,
+      `Reason: ${reason}\nExit Code: ${exitCode}\nTimestamp: ${new Date().toISOString()}`
+    );
+    void mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(fallbackHtml)}`);
+  });
+
+  mainWindow.webContents.on('unresponsive', () => {
+    logger.warn('[Main] Window webContents became unresponsive.');
+    sharedCrashReporterService.recordCrash({
+      timestamp: new Date().toISOString(),
+      type: 'unresponsive',
+      details: { url: mainWindow.webContents.getURL() }
+    });
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (isMainFrame) {
+      logger.error(`[Main] Window failed to load main frame (${errorCode}): ${errorDescription} at ${validatedURL}`);
+      sharedCrashReporterService.recordCrash({
+        timestamp: new Date().toISOString(),
+        type: 'did-fail-load',
+        details: { errorCode, errorDescription, validatedURL }
+      });
+    }
+  });
 
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.

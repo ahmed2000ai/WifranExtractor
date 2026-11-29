@@ -9,6 +9,7 @@ export interface PreExtractionCompatibilityProfile {
   promptVersion: string
   schemaVersion: string
   coordinateSpace?: 'norm_0_1000' | 'pixel_space'
+  renderDpi?: number
 }
 
 export const CURRENT_HYBRID_COMPATIBILITY_PROFILE: PreExtractionCompatibilityProfile = {
@@ -109,6 +110,188 @@ export function quantizeNormalizedBbox(
 }
 
 /**
+ * Scales normalized bounding box to 0..1000 coordinate space cleanly.
+ */
+export function normalizeBoxTo1000(
+  bbox?: readonly number[] | null
+): [number, number, number, number] | null {
+  if (!Array.isArray(bbox) || bbox.length < 4) return null
+  const vals = bbox.slice(0, 4).map(Number)
+  if (vals.some((v) => !Number.isFinite(v))) return null
+  const maxVal = Math.max(...vals.map(Math.abs))
+  const scale = maxVal <= 1.05 ? 1000 : 1
+  return [
+    Math.max(0, Math.min(1000, Math.round(vals[0] * scale))),
+    Math.max(0, Math.min(1000, Math.round(vals[1] * scale))),
+    Math.max(0, Math.min(1000, Math.round(vals[2] * scale))),
+    Math.max(0, Math.min(1000, Math.round(vals[3] * scale)))
+  ]
+}
+
+/**
+ * Computes Intersection over Union (IoU) between two bounding boxes.
+ */
+export function computeBboxIoU(
+  bboxA?: readonly number[] | null,
+  bboxB?: readonly number[] | null
+): number {
+  const boxA = normalizeBoxTo1000(bboxA)
+  const boxB = normalizeBoxTo1000(bboxB)
+  if (!boxA || !boxB) return 0
+
+  const yMin = Math.max(boxA[0], boxB[0])
+  const xMin = Math.max(boxA[1], boxB[1])
+  const yMax = Math.min(boxA[2], boxB[2])
+  const xMax = Math.min(boxA[3], boxB[3])
+
+  const interW = Math.max(0, xMax - xMin)
+  const interH = Math.max(0, yMax - yMin)
+  const interArea = interW * interH
+
+  const areaA = Math.max(0, boxA[2] - boxA[0]) * Math.max(0, boxA[3] - boxA[1])
+  const areaB = Math.max(0, boxB[2] - boxB[0]) * Math.max(0, boxB[3] - boxB[1])
+  const unionArea = areaA + areaB - interArea
+
+  return unionArea > 0 ? interArea / unionArea : 0
+}
+
+/**
+ * Computes Euclidean centroid distance between two bounding boxes in 0..1000 coordinate space.
+ */
+export function computeBboxCentroidDistance(
+  bboxA?: readonly number[] | null,
+  bboxB?: readonly number[] | null
+): number {
+  const boxA = normalizeBoxTo1000(bboxA)
+  const boxB = normalizeBoxTo1000(bboxB)
+  if (!boxA || !boxB) return 9999
+
+  const cyA = (boxA[0] + boxA[2]) / 2
+  const cxA = (boxA[1] + boxA[3]) / 2
+  const cyB = (boxB[0] + boxB[2]) / 2
+  const cxB = (boxB[1] + boxB[3]) / 2
+
+  return Math.sqrt((cxA - cxB) ** 2 + (cyA - cyB) ** 2)
+}
+
+/**
+ * Computes word-level token Jaccard similarity between two product titles.
+ */
+export function computeTitleTokenSimilarity(
+  titleA?: string | null,
+  titleB?: string | null
+): number {
+  const normA = normalizeTextForAnchor(titleA)
+  const normB = normalizeTextForAnchor(titleB)
+  const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2))
+  const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2))
+  if (tokensA.size === 0 || tokensB.size === 0) return 0
+  let intersection = 0
+  for (const t of tokensA) {
+    if (tokensB.has(t)) intersection++
+  }
+  const union = new Set([...tokensA, ...tokensB]).size
+  return union > 0 ? intersection / union : 0
+}
+
+/**
+ * Computes character-level Levenshtein similarity (0..1) between two titles.
+ */
+export function computeTitleLevenshteinSimilarity(
+  titleA?: string | null,
+  titleB?: string | null
+): number {
+  const a = normalizeTextForAnchor(titleA).replace(/\s+/g, '')
+  const b = normalizeTextForAnchor(titleB).replace(/\s+/g, '')
+  if (!a && !b) return 1
+  if (!a || !b) return 0
+  const maxLen = Math.max(a.length, b.length)
+  if (maxLen === 0) return 1
+
+  const d: number[][] = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0))
+  for (let i = 0; i <= a.length; i++) d[i][0] = i
+  for (let j = 0; j <= b.length; j++) d[0][j] = j
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+    }
+  }
+  return Math.max(0, 1 - d[a.length][b.length] / maxLen)
+}
+
+/**
+ * Determines whether a string is a temporary Gemini extraction reference (e.g. lulu_p002_006,
+ * makkah_p001_001, card_01, p002_006, 006) rather than a durable persistent physical offer ID.
+ */
+export function isExtractionReferencePlaceholder(sourceId?: string | null): boolean {
+  if (!sourceId) return true
+  const s = sourceId.trim()
+  if (!s) return true
+  if (/^(?:card|crop|item|slot)[_-]?\d+(?:_sub\d+)?$/i.test(s)) return true
+  // Matches: p002_006, p2_o6, lulu_p002_006, makkah_p001_001, danube_p3_12, etc.
+  if (/^(?:[a-z0-9_-]+[_-])?p\d+[_-]o?\d+(?:_sub\d+)?$/i.test(s)) return true
+  if (/^leaflet-\d+[:_-]/i.test(s)) return true
+  return false
+}
+
+/**
+ * Generates a durable, order-invariant, spatially-anchored and semantically-distinguished
+ * item anchor for a genuinely new offer. Does not depend on Gemini array enumeration order.
+ */
+export function generateDurableItemAnchor(params: {
+  brand?: string | null
+  titleEn?: string | null
+  titleAr?: string | null
+  innerPackCount?: number | null
+  eachSizeValue?: number | null
+  eachSizeUnit?: string | null
+  variantOrFlavor?: string | null
+  bboxNorm?: readonly number[] | null
+  fallbackRawId?: string | null
+}): string {
+  const normTitle = normalizeTextForAnchor(params.titleEn) || normalizeTextForAnchor(params.titleAr) || ''
+  const normBrand = normalizeTextForAnchor(params.brand)
+
+  const stopWords = new Set([
+    'the', 'and', 'with', 'for', 'in', 'of', 'free', 'pcs', 'pack', 'special', 'offer', 'promo', 'sar'
+  ])
+  const distinctiveTokens = normTitle
+    .split(' ')
+    .filter((t) => t.length >= 3 && !stopWords.has(t))
+    .slice(0, 3)
+
+  const brandSlug = (normBrand || 'item').split(' ')[0].slice(0, 14)
+  const productSlug = [brandSlug, ...distinctiveTokens].filter(Boolean).join('_').slice(0, 28)
+
+  let packSizeSlug = ''
+  if (params.innerPackCount && params.innerPackCount > 1 && params.eachSizeValue && params.eachSizeUnit) {
+    packSizeSlug = `${params.innerPackCount}x${params.eachSizeValue}${params.eachSizeUnit}`
+  } else if (params.eachSizeValue && params.eachSizeUnit) {
+    packSizeSlug = `${params.eachSizeValue}${params.eachSizeUnit}`
+  }
+  packSizeSlug = packSizeSlug.replace(/[^a-z0-9]/gi, '_')
+
+  const varSlug = params.variantOrFlavor
+    ? normalizeTextForAnchor(params.variantOrFlavor).replace(/\s+/g, '_').slice(0, 10)
+    : ''
+
+  const box = normalizeBoxTo1000(params.bboxNorm)
+  let spatialSlug = 'pos_unk'
+  if (box) {
+    const cy = Math.round((box[0] + box[2]) / 2)
+    const cx = Math.round((box[1] + box[3]) / 2)
+    spatialSlug = `y${Math.round(cy / 10) * 10}_x${Math.round(cx / 10) * 10}`
+  }
+
+  const hashInput = `${brandSlug}|${normTitle}|${packSizeSlug}|${varSlug}|${spatialSlug}`
+  const hash = fnv1a64Hex(hashInput).slice(0, 6)
+
+  const parts = [productSlug, packSizeSlug, varSlug, spatialSlug, hash].filter(Boolean)
+  return parts.join('_').replace(/_+/g, '_').slice(0, 52)
+}
+
+/**
  * Computes a stable, array-index-independent semantic+spatial anchor for an offer card on a page.
  * Ensures re-extracting the same leaflet yields consistent identity even if OCR returns cards in another order.
  */
@@ -183,6 +366,13 @@ export function isArtifactProfileCompatible(
     recorded.coordinateSpace !== current.coordinateSpace
   ) {
     reasons.push(`Coordinate space changed (${recorded.coordinateSpace} != ${current.coordinateSpace}).`)
+  }
+  if (
+    typeof recorded.renderDpi === 'number' &&
+    typeof current.renderDpi === 'number' &&
+    recorded.renderDpi !== current.renderDpi
+  ) {
+    reasons.push(`Render resolution changed (${recorded.renderDpi} DPI != ${current.renderDpi} DPI).`)
   }
   return { compatible: reasons.length === 0, reasons }
 }

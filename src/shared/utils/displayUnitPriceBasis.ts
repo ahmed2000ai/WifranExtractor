@@ -39,9 +39,10 @@ export function selectDisplayUnitPriceBasis(input: {
     return result;
   }
 
-  // Check domain (hide for electronics/appliance/other_non_grocery if strict)
-  if (input.itemDomain && ['electronics', 'appliance', 'other_non_grocery'].includes(input.itemDomain)) {
-    result.hidden_reason = 'non_grocery_item';
+  // Grocery-only policy: hide commercial unit price for non-grocery and unknown/unreliable domains
+  const normalizedDomain = (input.itemDomain || 'unknown').toLowerCase().trim();
+  if (normalizedDomain !== 'grocery') {
+    result.hidden_reason = normalizedDomain === 'unknown' ? 'unknown_product_domain' : 'non_grocery_item';
     return result;
   }
 

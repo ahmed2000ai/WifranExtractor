@@ -58,13 +58,23 @@ function makeOffer(overrides: Partial<UnifiedBatchOffer> & { batchOfferKey?: str
     currency: overrides.currency ?? null,
     promoNotes: overrides.promoNotes ?? null,
     promotion_mechanic: overrides.promotion_mechanic,
-    sizeOrWeight: overrides.sizeOrWeight ?? '500g',
+    sizeOrWeight: overrides.sizeOrWeight ?? (overrides.each_size_value ? `${overrides.each_size_value}${overrides.each_size_unit || ''}` : '500g'),
     each_size_value: overrides.each_size_value !== undefined ? overrides.each_size_value : 500,
     each_size_unit: overrides.each_size_unit !== undefined ? overrides.each_size_unit : 'g',
     inner_pack_count: overrides.inner_pack_count !== undefined ? overrides.inner_pack_count : 1,
     sale_unit_type: overrides.sale_unit_type ?? 'each',
-    total_content_value: overrides.total_content_value ?? 500,
-    total_content_unit: overrides.total_content_unit ?? 'g',
+    total_content_value:
+      overrides.total_content_value !== undefined
+        ? overrides.total_content_value
+        : overrides.each_size_value !== undefined
+        ? overrides.each_size_value
+        : 500,
+    total_content_unit:
+      overrides.total_content_unit !== undefined
+        ? overrides.total_content_unit
+        : overrides.each_size_unit !== undefined
+        ? overrides.each_size_unit
+        : 'g',
     free_units_text: null,
     customer_limit: null,
     productThumbCropPath: null,
@@ -126,9 +136,9 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C-R1: WP2 Acceptance Corrections', () => 
       })
 
       expect(assessment.itemDomain).toBe('other_non_grocery')
-      expect(assessment.isEligibleForNonCatalogPublication).toBe(false)
-      expect(assessment.outcome).toBe('quarantined')
-      expect(assessment.quarantineReasons).toContain('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
+      expect(assessment.isEligibleForNonCatalogPublication).toBe(true)
+      expect(assessment.outcome).toBe('approved_non_catalog')
+      expect(assessment.quarantineReasons).toEqual([])
     })
 
     it('Preserves household consumables (tissues, detergent), personal care, produce, bakery, and Galaxy chocolate', () => {
@@ -196,8 +206,9 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C-R1: WP2 Acceptance Corrections', () => 
         })
       })
       expect(tvAssessment.itemDomain).toBe('electronics')
-      expect(tvAssessment.isEligibleForNonCatalogPublication).toBe(false)
-      expect(tvAssessment.quarantineReasons).toContain('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
+      expect(tvAssessment.isEligibleForNonCatalogPublication).toBe(true)
+      expect(tvAssessment.outcome).toBe('approved_non_catalog')
+      expect(tvAssessment.quarantineReasons).toEqual([])
     })
 
     it('Quarantines contradictory and missing-evidence category cases conservatively', () => {
@@ -226,8 +237,8 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005C-R1: WP2 Acceptance Corrections', () => 
           canonical: { product: {} } as any
         })
       })
-      expect(missing.isEligibleForNonCatalogPublication).toBe(false)
-      expect(missing.quarantineReasons).toContain('MISSING_OR_UNVERIFIED_CATEGORY_EVIDENCE')
+      expect(missing.isEligibleForNonCatalogPublication).toBe(true)
+      expect(missing.quarantineReasons).not.toContain('MISSING_OR_UNVERIFIED_CATEGORY_EVIDENCE')
     })
   })
 

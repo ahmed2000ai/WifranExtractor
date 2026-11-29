@@ -164,30 +164,49 @@ export const PublicationHistoryRecoveryPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Schema Readiness Card */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
-        <div className="flex items-center justify-between">
-          <strong className="text-white">Database Schema Parity ({dbContext})</strong>
-          {schemaLoading ? (
-            <span className="text-slate-400">Checking...</span>
-          ) : schemaReport ? (
-            <span
-              className={`px-2 py-0.5 rounded font-semibold ${
-                schemaReport.compatible
-                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-700'
-                  : 'bg-rose-950 text-rose-300 border border-rose-700'
-              }`}
+      {/* Standalone Read-Only Database Preflight Diagnostic */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <strong className="text-white">Standalone Read-Only Database Preflight Diagnostic ({dbContext})</strong>
+            <p className="text-[11px] text-slate-400">
+              Read-only inspection of connectivity, project identity, Migrations 009 &amp; 010 parity, schema readiness, and publication prerequisites. Never publishes or authorizes writes.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={schemaLoading}
+              onClick={() => void loadAdvancedData(dbContext)}
+              className="px-3 py-1 bg-indigo-700 hover:bg-indigo-600 disabled:opacity-40 text-white text-[11px] font-semibold rounded"
             >
-              {schemaReport.compatible ? 'COMPATIBLE (009 + 010 Verified)' : 'BLOCKED (Missing Schema Parity)'}
-            </span>
-          ) : null}
+              Run Read-Only DB Preflight Diagnostic
+            </button>
+            {schemaLoading ? (
+              <span className="text-slate-400">Checking...</span>
+            ) : schemaReport ? (
+              <span
+                className={`px-2 py-0.5 rounded font-semibold ${
+                  schemaReport.compatible
+                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-700'
+                    : 'bg-rose-950 text-rose-300 border border-rose-700'
+                }`}
+              >
+                {schemaReport.compatible ? 'COMPATIBLE (009 + 010 Verified)' : 'BLOCKED (Missing Schema Parity)'}
+              </span>
+            ) : null}
+          </div>
         </div>
         {schemaReport && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-300 pt-1">
+            <div>Project: <code className="text-cyan-300">{schemaReport.projectRef || 'unknown'}</code></div>
+            <div>Connectivity: {schemaReport.connectivityVerified === false ? 'Failed' : 'Connected'}</div>
             <div>Migration 009: {schemaReport.hasMigration009 ? 'Yes' : 'Missing'}</div>
             <div>Migration 010: {schemaReport.hasMigration010 ? 'Yes' : 'Missing'}</div>
             <div>Unique source_offer_id: {schemaReport.hasSourceOfferUniqueIndex ? 'Yes' : 'Missing'}</div>
             <div>v_consumer_offers: {schemaReport.hasConsumerView ? 'Yes' : 'Missing'}</div>
+            <div>Required Columns: {schemaReport.hasRequiredColumns === false ? 'Missing' : 'Yes'}</div>
+            <div>Write Auth Granted: <span className="text-slate-400 font-semibold">No (Read-Only)</span></div>
           </div>
         )}
         {schemaReport?.missingDependencies?.length > 0 && (

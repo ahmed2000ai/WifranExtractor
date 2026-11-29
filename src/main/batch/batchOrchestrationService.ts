@@ -27,9 +27,19 @@ import {
   confirmDerivedTierCropOnDisk,
   executeOrPreviewPublishedOfferRepairs
 } from './publishedOfferRepairService';
+import {
+  deterministicOfferRepair,
+  executeHydrogenHighRecovery,
+  selectOffersForRecovery,
+  type HydrogenHighRecoveryResult
+} from '../ocr/exceptionRecoveryService';
 import type { SqlQueryable } from '../db/schemaCompatibilityService';
 import type { StorageLifecycleAdapter } from '../storage/stagedStorageLifecycleService';
-import { revalidateOfferItem, normalizeAssortedTitle } from '../../shared/utils/offerRevalidation';
+import {
+  revalidateOfferItem,
+  normalizeAssortedTitle,
+  normalizeOfferQuantityAndSize
+} from '../../shared/utils/offerRevalidation';
 import {
   hasCompleteCoreLeafletMetadata,
   isLeafletMetadataAccepted
@@ -43,6 +53,7 @@ import { renderPdfPagesStreaming } from '../pdf/streamingPdfRenderService';
 import { sharedPageFirstPipelineService } from '../page-first/pageFirstPipelineService';
 import { loadStagedLeafletDraft, initializeStagedDraftFromPackage } from '../db/stagedLeafletDraftService';
 import { runHybridV3LeafletExtraction } from './hybridV3BatchProcessor';
+import { sharedExtractionPreflightService } from '../pdf/extractionPreflightService';
 import { GeminiCostLedgerService, buildLedgerEntryFromProviderCall } from '../ocr/geminiCostLedgerService';
 import { loadExtractionManifest, updateExtractionManifest } from '../extraction/extractionManifestService';
 import { getLeafletMetadataService } from '../metadata/leafletMetadataService';
@@ -53,6 +64,7 @@ import {
   parseValidityDates
 } from '../metadata/validityDateParser';
 import { MASTER_CITIES, MASTER_SUPERMARKETS } from '../db/referenceDataService';
+import { toAsciiSlug } from '../../shared/utils/supermarketCandidateUtils';
 import {
   SUPERMARKET_SYNONYMS,
   normalizeEntityText,
@@ -79,7 +91,9 @@ import {
   type DuplicateCandidateFileInput,
   type PreExtractionDuplicateInspectionResult
 } from '../cache/documentExtractionHistoryService';
+import { sharedLiveActivityTraceService } from '../trace/liveActivityTraceService';
 import { computeDocumentIdFromFingerprint } from '../../shared/utils/sourceIdentityAndDuplicateUtils';
+import { resolveB1ModelConfig } from '../../shared/utils/b1ModelSelection';
 
 export interface BatchCreateInput {
   files: Array<{
@@ -97,9 +111,14 @@ export interface BatchCreateInput {
   executionMode?: 'flex' | 'standard';
   extractionPipelineMode?: ExtractionPipelineMode;
   model?: string;
+  b1ModelOptionKey?: import('../../shared/utils/b1ModelSelection').B1ModelOptionKey;
+  b1ModelSelection?: import('../../shared/utils/b1ModelSelection').B1ModelConfig;
   approvedMaxBudgetUsd?: number | null;
   autoRunCatalogMatching?: boolean;
   targetDatabaseContext?: DatabaseContext;
+  renderDpi?: 200 | 400;
+  forceReextract?: boolean;
+  requireStrictPreflight?: boolean;
 }
 
 export interface BatchExtractionOptions {
@@ -125,9 +144,15 @@ export interface BatchExtractionOptions {
 
 export class BatchOrchestrationService {
   private activeCancellations = new Map<string, boolean>();
+  private runningBatches = new Set<string>();
   private scopedHistoryService: DocumentExtractionHistoryService | null = null;
 
   constructor(private customBatchesBaseDir?: string) { }
+
+  public setBatchesBaseDir(dir?: string): void {
+    this.customBatchesBaseDir = dir;
+    this.scopedHistoryService = null;
+  }
 
   public getHistoryService(): DocumentExtractionHistoryService {
     if (!this.customBatchesBaseDir) {
@@ -148,7 +173,12 @@ export class BatchOrchestrationService {
   public getBatchesBaseDir(): string {
     const fullPath =
       this.customBatchesBaseDir ||
-      path.join(process.cwd(), process.env.WIFRAN_OFFLINE_UAT === '1' ? 'workspaces_uat/batches' : 'Extracts/batches');
+      path.join(
+        process.cwd(),
+        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'workspaces_uat/batches'
+          : 'Extracts/batches'
+      );
     if (!fs.existsSync(fullPath)) {
       fs.mkdirSync(fullPath, { recursive: true });
     }
@@ -264,6 +294,145 @@ export class BatchOrchestrationService {
     throw lastErr;
   }
 
+  private async reconcileStalledManifestOnLoad(manifest: BatchManifest): Promise<boolean> {
+    if (
+      !manifest ||
+      this.runningBatches.has(manifest.batchId) ||
+      this.activeCancellations.get(manifest.batchId)
+    ) {
+      return false;
+    }
+
+    const needsRecoveryCheck =
+      manifest.status === 'extracting' ||
+      (Array.isArray(manifest.leaflets) && manifest.leaflets.some((l) => l.status === 'processing'));
+    if (!needsRecoveryCheck) {
+      return false;
+    }
+
+    let changed = false;
+    const stages: BatchProcessingStages = manifest.processingStages
+      ? { ...manifest.processingStages }
+      : {
+          extraction: 'running',
+          metadata: 'pending',
+          crops: 'pending',
+          matching: 'pending'
+        };
+
+    for (const leaflet of manifest.leaflets || []) {
+      if (leaflet.transferStatus === 'transferred') continue;
+      if (leaflet.status !== 'processing' && leaflet.status !== 'queued') continue;
+
+      const draftPath = path.join(leaflet.workspacePath, 'staged-draft.json');
+      const progressPath = path.join(leaflet.workspacePath, 'hybrid_v3_checkpoints', 'leaflet_v3_progress.json');
+      const expectedTargetPages =
+        leaflet.pagesToProcess && leaflet.pagesToProcess.length > 0
+          ? leaflet.pagesToProcess
+          : Array.from({ length: leaflet.pageCount || 1 }, (_, idx) => idx + 1);
+
+      let completedPages: number[] = [];
+      if (fs.existsSync(progressPath)) {
+        try {
+          const prog = JSON.parse(fs.readFileSync(progressPath, 'utf8'));
+          if (Array.isArray(prog.completedPages)) {
+            completedPages = prog.completedPages.filter((n: unknown) => typeof n === 'number' && Number.isFinite(n));
+          }
+        } catch {
+          // ignore malformed checkpoint
+        }
+      }
+
+      const draft = fs.existsSync(draftPath)
+        ? await loadStagedLeafletDraft(leaflet.workspacePath, { skipAutoInit: true })
+        : null;
+      const draftItemsCount = Array.isArray(draft?.items) ? draft.items.length : 0;
+      const allTargetPagesDone =
+        expectedTargetPages.length > 0 &&
+        expectedTargetPages.every((p) => completedPages.includes(p));
+
+      if (allTargetPagesDone || (completedPages.length >= expectedTargetPages.length && draftItemsCount > 0)) {
+        leaflet.pagesProcessed = Math.max(leaflet.pagesProcessed || 0, completedPages.length || expectedTargetPages.length);
+        if (draftItemsCount > 0) {
+          leaflet.offersCount = draftItemsCount;
+        }
+        const metaAlreadyAttempted = Boolean(
+          leaflet.metadata?.discoveryStatus &&
+            leaflet.metadata.discoveryStatus !== 'error' &&
+            leaflet.metadata?.discoverySource &&
+            leaflet.metadata.discoverySource !== 'unverified'
+        );
+        if (metaAlreadyAttempted) {
+          // Fast <5ms offline catalog retailer & sanitation sync without re-parsing large 200MB PDFs or launching Ghostscript
+          const metaSvc = getLeafletMetadataService();
+          const hinted = metaSvc.discoverHintsFromFilenamePublic
+            ? metaSvc.discoverHintsFromFilenamePublic(leaflet.fileName, MASTER_SUPERMARKETS)
+            : null;
+          if (!leaflet.metadata.supermarketId && hinted?.retailer?.resolvedRetailerId) {
+            leaflet.metadata = {
+              ...leaflet.metadata,
+              supermarketId: hinted.retailer.resolvedRetailerId,
+              supermarketName: hinted.retailer.resolvedNameEn || hinted.retailer.detectedName,
+              supermarketNameAr: hinted.retailer.resolvedNameAr ?? null,
+              evidenceByField: {
+                ...(leaflet.metadata.evidenceByField || {}),
+                retailer: {
+                  field: 'retailer',
+                  sourcePage: 1,
+                  method: 'offline_text',
+                  evidenceText: hinted.retailer.evidenceText || leaflet.fileName,
+                  confidence: hinted.retailer.confidence
+                }
+              }
+            };
+          }
+          leaflet.metadata = this.sanitizeLeafletMetadataFields(leaflet.metadata || {}, {
+            fileName: leaflet.fileName,
+            applyDefaults: true
+          });
+          this.syncDiscoveredMetadataToStagedDraft(leaflet);
+        } else {
+          await this.discoverDraftMetadataAfterExtraction(leaflet, manifest, [], {
+            hybridV3ExplicitLiveAuthorization: false
+          });
+        }
+        leaflet.status = 'completed';
+        leaflet.completedAt = leaflet.completedAt || new Date().toISOString();
+        leaflet.error = null;
+        await this.syncWorkspaceManifestStatus(leaflet, 'completed');
+        changed = true;
+      } else if (draftItemsCount > 0 || completedPages.length > 0) {
+        leaflet.pagesProcessed = Math.max(leaflet.pagesProcessed || 0, completedPages.length);
+        leaflet.offersCount = Math.max(leaflet.offersCount || 0, draftItemsCount);
+        await this.applyPackageMetadataDiscovery(leaflet, MASTER_SUPERMARKETS);
+        this.syncDiscoveredMetadataToStagedDraft(leaflet);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      const activeLeaflets = (manifest.leaflets || []).filter((l) => l.transferStatus !== 'transferred');
+      const allCompleted = activeLeaflets.length > 0 && activeLeaflets.every((l) => l.status === 'completed');
+      const anyProcessing = activeLeaflets.some((l) => l.status === 'processing' || l.status === 'queued');
+      if (allCompleted) {
+        manifest.status = 'completed';
+        stages.extraction = 'completed';
+        if (stages.metadata !== 'failed') stages.metadata = 'completed';
+        if (stages.crops !== 'failed') stages.crops = 'completed';
+      } else if (!anyProcessing) {
+        manifest.status = 'completed_with_errors';
+        stages.extraction = 'completed';
+        if (stages.metadata !== 'failed') stages.metadata = 'completed';
+        if (stages.crops !== 'failed') stages.crops = 'completed';
+      }
+      manifest.processingStages = stages;
+      this.recomputeTotals(manifest);
+      await this.saveBatchManifestAtomic(manifest);
+    }
+
+    return changed;
+  }
+
   public async loadBatchManifest(batchId: string): Promise<BatchManifest | null> {
     const manifestPath = this.getBatchManifestPath(batchId);
     if (!fs.existsSync(manifestPath)) {
@@ -281,20 +450,24 @@ export class BatchOrchestrationService {
           }
         }
       }
+      // Recover post-extraction state deterministically when a batch stalled after B1 extraction
+      await this.reconcileStalledManifestOnLoad(manifest);
       // Recompute lifecycle statuses and active totals
       this.recomputeTotals(manifest);
       // Hydrate costSummary read-only in memory from gemini-cost-ledger.json when available
       try {
-        const ledgerSvc = this.getCostLedgerService();
-        ledgerSvc.reconcileHistoricalArchives(manifest.batchId, manifest.leaflets);
-        const ledger = ledgerSvc.loadLedger(manifest.batchId);
-        if (!manifest.costSummary || ledger.entries.length > 0) {
-          manifest.costSummary = ledgerSvc.computeCostSummary({
-            batchId: manifest.batchId,
-            manifest
-          });
-          if (ledger.entries.length > 0) {
-            manifest.totals.totalCostUsd = manifest.costSummary.totalMeasuredCostUsd;
+        if (manifest.status !== 'created') {
+          const ledgerSvc = this.getCostLedgerService();
+          ledgerSvc.reconcileHistoricalArchives(manifest.batchId, manifest.leaflets);
+          const ledger = ledgerSvc.loadLedger(manifest.batchId);
+          if (!manifest.costSummary || ledger.entries.length > 0) {
+            manifest.costSummary = ledgerSvc.computeCostSummary({
+              batchId: manifest.batchId,
+              manifest
+            });
+            if (ledger.entries.length > 0) {
+              manifest.totals.totalCostUsd = manifest.costSummary.totalMeasuredCostUsd;
+            }
           }
         }
       } catch {
@@ -599,6 +772,9 @@ export class BatchOrchestrationService {
         ? { ...originalManifest.processingStages }
         : undefined,
       model: originalManifest.model,
+      b1ModelSelection: originalManifest.b1ModelSelection,
+      renderDpi: originalManifest.renderDpi || 400,
+      transmittedImageDimensions: originalManifest.transmittedImageDimensions,
       error: null
     };
 
@@ -782,6 +958,7 @@ export class BatchOrchestrationService {
     extractionPipelineMode?: ExtractionPipelineMode;
     modelId?: string;
     tier?: 'flex' | 'standard';
+    renderDpi?: number;
     forceReextract?: boolean;
     historyService?: DocumentExtractionHistoryService;
   }): PreExtractionDuplicateInspectionResult {
@@ -807,6 +984,7 @@ export class BatchOrchestrationService {
     const seenPaths = new Set<string>();
     const leaflets: LeafletBatchItem[] = [];
     let leafletIndex = 1;
+    const resolvedRenderDpi = input.renderDpi || (input.extractionPipelineMode === 'legacy_rev1' ? 200 : 400);
 
     for (const f of input.files) {
       const normPath = path.normalize(f.path);
@@ -848,8 +1026,19 @@ export class BatchOrchestrationService {
 
       const leafletId = `leaflet-${String(leafletIndex++).padStart(3, '0')}`;
       const nameWithoutExt = baseName.replace(/\.[^/.]+$/, '');
-      const workspaceFolder = process.env.WIFRAN_OFFLINE_UAT === '1' ? 'workspaces_uat' : 'Extracts';
-      const workspacePath = f.workspacePath || path.join(process.cwd(), workspaceFolder, nameWithoutExt);
+      const workspaceFolder =
+        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'workspaces_uat'
+          : 'Extracts';
+      const defaultLegacyWorkspace = path.join(process.cwd(), workspaceFolder, nameWithoutExt);
+      // Workspace isolation: For Hybrid V3, newly created batches MUST ALWAYS use a unique batch-scoped workspace,
+      // even when the incoming leaflet/file object contains an existing workspacePath.
+      // This strictly prevents cross-batch contamination of drafts, ledgers, and checkpoints.
+      // Legacy Rev1 mode retains static fixture folders or explicit custom workspacePath.
+      const isLegacyRev1 = input.extractionPipelineMode === 'legacy_rev1';
+      const workspacePath = isLegacyRev1
+        ? (f.workspacePath || defaultLegacyWorkspace)
+        : path.join(batchDir, 'workspaces', `${leafletId}_${nameWithoutExt}`);
 
       // Fresh metadata safety: NEVER guess retailer, dates, or default locationScope='national' from filename.
       // Leave unverified fields null until discovered from leaflet pages and confirmed by the operator.
@@ -857,6 +1046,8 @@ export class BatchOrchestrationService {
       const meta: LeafletMetadataScope = {
         supermarketId: provided.supermarketId ?? null,
         supermarketName: provided.supermarketName ?? null,
+        supermarketNameAr: provided.supermarketNameAr ?? null,
+        ...(provided.retailerPendingCatalogCreation ? { retailerPendingCatalogCreation: true } : {}),
         locationScope: provided.locationScope ?? null,
         locationLabel: provided.locationLabel ?? null,
         locationSlug: provided.locationSlug ?? null,
@@ -922,6 +1113,8 @@ export class BatchOrchestrationService {
         status: 'queued',
         workspacePath,
         provenance: 'fresh',
+        renderDpi: resolvedRenderDpi,
+        mtimeMs: (f as any).mtimeMs || (fs.existsSync(f.path) ? fs.statSync(f.path).mtimeMs : 0),
         metadata: meta
       });
     }
@@ -935,6 +1128,31 @@ export class BatchOrchestrationService {
       0
     );
 
+    const resolvedB1 = resolveB1ModelConfig(input.b1ModelSelection || input.b1ModelOptionKey || input.model);
+
+    const preflight = await sharedExtractionPreflightService.validatePreflight({
+      files: leaflets.map((l) => ({
+        path: l.filePath,
+        name: l.fileName,
+        contentFingerprint: l.fileFingerprint,
+        pageCount: l.pageCount,
+        pagesToProcess: l.pagesToProcess,
+        sizeBytes: l.fileSizeBytes,
+        mtimeMs: l.mtimeMs,
+        metadata: l.metadata
+      })),
+      extractionPipelineMode: input.extractionPipelineMode,
+      modelId: resolvedB1.model,
+      tier: input.executionMode,
+      renderDpi: resolvedRenderDpi,
+      approvedMaxBudgetUsd: input.approvedMaxBudgetUsd,
+      forceReextract: Boolean(input.forceReextract)
+    });
+
+    if (input.requireStrictPreflight && !preflight.ok) {
+      throw new Error(`PREFLIGHT_ERROR: ${preflight.error?.message || 'Preflight verification failed.'}`);
+    }
+
     const manifest: BatchManifest = {
       schemaVersion: '1.0',
       batchId,
@@ -943,6 +1161,8 @@ export class BatchOrchestrationService {
       status: 'created',
       workspaceDir: batchDir,
       leaflets,
+      preflightVerified: preflight.ok,
+      preflightSummary: preflight,
       totals: {
         totalPdfs: leaflets.length,
         completedPdfs: 0,
@@ -961,10 +1181,37 @@ export class BatchOrchestrationService {
         crops: 'pending',
         matching: 'pending'
       },
-      model: input.model || 'gemini-3.8-flash'
+      model: resolvedB1.model,
+      b1ModelSelection: resolvedB1,
+      renderDpi: resolvedRenderDpi,
+      geminiMediaResolution: 'MEDIA_RESOLUTION_UNSPECIFIED',
+      stageDurationsMs: {
+        rendering: 0,
+        b1Extraction: 0,
+        metadata: 0,
+        crops: 0,
+        matching: 0,
+        recovery: 0,
+        total: 0
+      }
     };
 
     await this.saveBatchManifestAtomic(manifest);
+    sharedLiveActivityTraceService.record({
+      batchId: manifest.batchId,
+      category: 'workflow',
+      eventType: 'batch_created',
+      status: 'info',
+      message: `Batch ${manifest.batchId} created (${manifest.leaflets.length} leaflet(s), ${totalTargetPages} target page(s), ${resolvedRenderDpi} DPI, ${resolvedB1.label})`,
+      details: {
+        totalLeaflets: manifest.leaflets.length,
+        totalTargetPages,
+        renderDpi: resolvedRenderDpi,
+        model: resolvedB1.model,
+        thinkingLevel: resolvedB1.thinkingLevel,
+        tier: resolvedB1.tier
+      }
+    });
     return manifest;
   }
 
@@ -992,6 +1239,35 @@ export class BatchOrchestrationService {
           : Array.from({ length: l.pageCount || 1 }, (_, idx) => idx + 1);
     }
 
+    // Mandatory extraction preflight verification
+    const preflight = await sharedExtractionPreflightService.validatePreflight({
+      files: manifest.leaflets.map((l) => ({
+        path: l.filePath,
+        name: l.fileName,
+        contentFingerprint: l.fileFingerprint,
+        pageCount: l.pageCount,
+        pagesToProcess: pagesByLeafletId[l.leafletId],
+        sizeBytes: l.fileSizeBytes,
+        mtimeMs: l.mtimeMs,
+        metadata: l.metadata
+      })),
+      extractionPipelineMode: manifest.extractionPipelineMode,
+      modelId: manifest.model,
+      tier: manifest.executionMode,
+      renderDpi: manifest.renderDpi,
+      approvedMaxBudgetUsd: options?.approvedMaxBudgetUsd ?? manifest.approvedScope?.approvedMaxBudgetUsd,
+      forceReextract: Boolean(options?.forceReextract)
+    });
+
+    if (!preflight.canExecute) {
+      throw new Error(
+        `PREFLIGHT_VERIFICATION_FAILED: ${preflight.error?.message || preflight.reauthorizationReason || 'Extraction blocked by preflight verification.'}`
+      );
+    }
+
+    manifest.preflightVerified = true;
+    manifest.preflightSummary = preflight;
+
     // DUP-01E/G: Determine cross-batch reusable pages so budget estimate scales to payable pages only
     const preRunInspection = !options?.forceReextract
       ? this.inspectPreExtractionDuplicates({
@@ -1006,6 +1282,7 @@ export class BatchOrchestrationService {
           extractionPipelineMode: manifest.extractionPipelineMode,
           modelId: manifest.model,
           tier: manifest.executionMode,
+          renderDpi: manifest.renderDpi,
           forceReextract: false
         })
       : null;
@@ -1021,6 +1298,7 @@ export class BatchOrchestrationService {
       });
     }
 
+    const batchStartedAtMs = Date.now();
     const totalTargetPages = Object.values(pagesByLeafletId).reduce((acc, arr) => acc + arr.length, 0);
     const totalPayablePages = preRunInspection ? preRunInspection.totalPayablePages : totalTargetPages;
     const costEstimate = estimateBatchApiCost({
@@ -1095,7 +1373,23 @@ export class BatchOrchestrationService {
     };
 
     emit('starting', `Starting extraction batch ${batchId}`, 0);
+    sharedLiveActivityTraceService.record({
+      batchId,
+      category: 'workflow',
+      eventType: 'batch_started',
+      status: 'running',
+      message: `Extraction started for batch ${batchId} (${manifest.leaflets.length} leaflet(s), ${manifest.b1ModelSelection?.label || manifest.model}, ${manifest.renderDpi || 400} DPI)`,
+      details: {
+        totalLeaflets: manifest.leaflets.length,
+        totalTargetPages,
+        renderDpi: manifest.renderDpi,
+        model: manifest.b1ModelSelection?.model || manifest.model,
+        tier: manifest.executionMode
+      }
+    });
 
+    this.runningBatches.add(batchId);
+    try {
     for (let i = 0; i < manifest.leaflets.length; i++) {
       const leaflet = manifest.leaflets[i];
 
@@ -1166,9 +1460,40 @@ export class BatchOrchestrationService {
           }
         }
 
+        const effectiveRenderDpi = manifest.renderDpi || leaflet.renderDpi || 200;
+
+        // Resolution and page containment checks for strict cache reuse
+        let isCacheDpiCompatible = true;
+        if (manifest.renderDpi === 400 && manifest.extractionPipelineMode === 'hybrid_v3') {
+          try {
+            const metaPath = path.join(leaflet.workspacePath, 'metadata.json');
+            if (fs.existsSync(metaPath)) {
+              const diskMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+              if (diskMeta.renderDpi && diskMeta.renderDpi !== 400) {
+                isCacheDpiCompatible = false;
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        let hasUnselectedPagesInDraft = false;
+        if (existingDraft?.items && leaflet.pagesToProcess && leaflet.pagesToProcess.length > 0) {
+          const draftPages = new Set(existingDraft.items.map((it: any) => it.pageNumber || 1));
+          for (const p of draftPages) {
+            if (!expectedTargetPages.includes(p)) {
+              hasUnselectedPagesInDraft = true;
+              break;
+            }
+          }
+        }
+
         const hasValidExistingDraft =
           !options?.forceReextract &&
           !isHybridPartialCheckpoint &&
+          isCacheDpiCompatible &&
+          !hasUnselectedPagesInDraft &&
           existingDraft &&
           Array.isArray(existingDraft.items) &&
           existingDraft.items.length > 0 &&
@@ -1208,52 +1533,205 @@ export class BatchOrchestrationService {
           stages.crops = 'completed';
           this.recomputeTotals(manifest);
           await this.saveBatchManifestAtomic(manifest);
+          sharedLiveActivityTraceService.record({
+            batchId,
+            leafletId: leaflet.leafletId,
+            category: 'cache',
+            eventType: 'cache_hit',
+            status: 'success',
+            durationMs: 0,
+            message: `Reused cached extraction for ${leaflet.fileName} (${leaflet.offersCount} offers, $0.00 incremental cost)`,
+            details: {
+              offersCount: leaflet.offersCount,
+              pages: expectedTargetPages,
+              renderDpi: effectiveRenderDpi
+            }
+          });
           emit('leaflet_completed', `Reused cached extraction for ${leaflet.fileName} (${leaflet.offersCount} offers)`, i, leaflet);
           continue;
         }
 
-        // Live extraction execution:
-        // Step 1: Pre-render only the selected PDF pages streaming unless already rendered on disk when requested
+        // Live extraction execution with Progressive Rendering & Sequential API Queue:
         const canReuseRenderedPages =
-          Boolean(options?.skipPdfRenderIfPagesExist) &&
-          expectedTargetPages.every((p) =>
-            fs.existsSync(path.join(leaflet.workspacePath, 'pages', `page.${p}.png`))
-          );
+          !options?.forceReextract &&
+          (Boolean(options?.skipPdfRenderIfPagesExist) ||
+            expectedTargetPages.every((p) =>
+              fs.existsSync(path.join(leaflet.workspacePath, 'pages', `page.${p}.png`))
+            ));
 
-        if (!canReuseRenderedPages) {
-          emit('rendering', `Rendering pages for ${leaflet.fileName}...`, i, leaflet);
+        manifest.stageDurationsMs = manifest.stageDurationsMs || {
+          rendering: 0,
+          b1Extraction: 0,
+          metadata: 0,
+          crops: 0,
+          matching: 0,
+          recovery: 0,
+          total: 0
+        };
 
-          const hasSpecificPages = Boolean(leaflet.pagesToProcess && leaflet.pagesToProcess.length > 0);
-          await renderPdfPagesStreaming({
-            pdfPath: leaflet.filePath,
-            originalFileName: leaflet.fileName,
-            workspacePath: leaflet.workspacePath,
-            dpi: 200,
-            pageCount: leaflet.pageCount,
-            selectionMode: hasSpecificPages ? 'specific' : 'all',
-            ...(hasSpecificPages ? { selectedPages: leaflet.pagesToProcess } : {}),
-            metadata: {
-              supermarketId: leaflet.metadata.supermarketId,
-              location: leaflet.metadata.locationScope
-                ? {
-                  locationScope: leaflet.metadata.locationScope,
-                  cityId: leaflet.metadata.cityId || null,
-                  regionId: leaflet.metadata.regionId || null,
-                  label: leaflet.metadata.locationLabel || 'Coverage',
-                  coverageLabel: leaflet.metadata.locationLabel || 'Coverage',
-                  locationSlug: leaflet.metadata.locationSlug || 'coverage'
-                }
-                : null,
-              offerDates: {
-                offerStartDate: leaflet.metadata.offerStartDate || '',
-                offerEndDate: leaflet.metadata.offerEndDate || ''
+        const hasSpecificPages = Boolean(leaflet.pagesToProcess && leaflet.pagesToProcess.length > 0);
+        const pagesToExtract = hasSpecificPages ? leaflet.pagesToProcess! : expectedTargetPages;
+
+        let renderPromise: Promise<any> | null = null;
+        const renderedPagesReady = new Set<number>();
+        const pageReadyResolvers = new Map<number, () => void>();
+        let currentExtractionPage = pagesToExtract[0] || 1;
+        let unpauseRenderer: (() => void) | null = null;
+        const renderStartMs = Date.now();
+
+        if (canReuseRenderedPages) {
+          for (const p of pagesToExtract) {
+            renderedPagesReady.add(p);
+          }
+          try {
+            const firstPng = path.join(leaflet.workspacePath, 'pages', `page.${pagesToExtract[0] || 1}.png`);
+            if (fs.existsSync(firstPng)) {
+              const sharp = (await import('sharp')).default;
+              const meta = await sharp(firstPng).metadata();
+              if (meta.width && meta.height) {
+                const dims = {
+                  width: meta.width,
+                  height: meta.height,
+                  dpi: effectiveRenderDpi
+                };
+                leaflet.renderedPageDimensions = dims;
+                manifest.transmittedImageDimensions = {
+                  width: meta.width,
+                  height: meta.height
+                };
               }
             }
+          } catch {
+            // Non-fatal dimension reading fallback
+          }
+        } else {
+          emit('rendering', `Rendering pages progressively for ${leaflet.fileName}...`, i, leaflet);
+          sharedLiveActivityTraceService.record({
+            batchId,
+            leafletId: leaflet.leafletId,
+            category: 'render',
+            eventType: 'rendering_started',
+            status: 'running',
+            message: `Rendering pages progressively for ${leaflet.fileName} (${pagesToExtract.join(', ')}) at ${effectiveRenderDpi} DPI...`,
+            details: {
+              pages: pagesToExtract,
+              dpi: effectiveRenderDpi
+            }
           });
+          stages.extraction = 'running';
+
+          renderPromise = renderPdfPagesStreaming(
+            {
+              pdfPath: leaflet.filePath,
+              originalFileName: leaflet.fileName,
+              workspacePath: leaflet.workspacePath,
+              dpi: effectiveRenderDpi,
+              pageCount: leaflet.pageCount,
+              selectionMode: hasSpecificPages ? 'specific' : 'all',
+              ...(hasSpecificPages ? { selectedPages: leaflet.pagesToProcess } : {}),
+              metadata: {
+                supermarketId: leaflet.metadata.supermarketId,
+                location: leaflet.metadata.locationScope
+                  ? {
+                      locationScope: leaflet.metadata.locationScope,
+                      cityId: leaflet.metadata.cityId || null,
+                      regionId: leaflet.metadata.regionId || null,
+                      label: leaflet.metadata.locationLabel || 'Coverage',
+                      coverageLabel: leaflet.metadata.locationLabel || 'Coverage',
+                      locationSlug: leaflet.metadata.locationSlug || 'coverage'
+                    }
+                  : null,
+                offerDates: {
+                  offerStartDate: leaflet.metadata.offerStartDate || '',
+                  offerEndDate: leaflet.metadata.offerEndDate || ''
+                }
+              }
+            },
+            async (event) => {
+              if (event.stage === 'page_rendered' && event.pageNumber) {
+                renderedPagesReady.add(event.pageNumber);
+                if (event.page && event.page.width && event.page.height) {
+                  const dims = {
+                    width: event.page.width,
+                    height: event.page.height,
+                    dpi: event.page.dpi || effectiveRenderDpi
+                  };
+                  leaflet.renderedPageDimensions = dims;
+                  manifest.transmittedImageDimensions = {
+                    width: event.page.width,
+                    height: event.page.height
+                  };
+                }
+                sharedLiveActivityTraceService.record({
+                  batchId,
+                  leafletId: leaflet.leafletId,
+                  pageNumber: event.pageNumber,
+                  category: 'render',
+                  eventType: 'page_rendered',
+                  status: 'success',
+                  message: `Rendered page ${event.pageNumber} at ${effectiveRenderDpi} DPI (${event.page?.width || 0}×${event.page?.height || 0} px)`,
+                  details: {
+                    pageNumber: event.pageNumber,
+                    dpi: effectiveRenderDpi,
+                    width: event.page?.width,
+                    height: event.page?.height
+                  }
+                });
+                const resolver = pageReadyResolvers.get(event.pageNumber);
+                if (resolver) {
+                  resolver();
+                  pageReadyResolvers.delete(event.pageNumber);
+                }
+
+                // Bounded buffer backpressure: don't render more than 2 pages ahead of extraction
+                const extractionIdx = pagesToExtract.indexOf(currentExtractionPage);
+                const renderedIdx = pagesToExtract.indexOf(event.pageNumber);
+                if (extractionIdx !== -1 && renderedIdx !== -1 && renderedIdx - extractionIdx >= 2) {
+                  await new Promise<void>((resolve) => {
+                    unpauseRenderer = resolve;
+                  });
+                  unpauseRenderer = null;
+                }
+              }
+            }
+          ).then(
+            (r) => {
+              manifest.stageDurationsMs!.rendering = (manifest.stageDurationsMs!.rendering || 0) + (Date.now() - renderStartMs);
+              for (const pNum of pagesToExtract) {
+                renderedPagesReady.add(pNum);
+                const resolver = pageReadyResolvers.get(pNum);
+                if (resolver) {
+                  resolver();
+                  pageReadyResolvers.delete(pNum);
+                }
+              }
+              return r;
+            },
+            (renderErr) => {
+              for (const [, resolver] of pageReadyResolvers.entries()) {
+                resolver();
+              }
+              pageReadyResolvers.clear();
+              throw renderErr;
+            }
+          );
         }
 
         if (manifest.extractionPipelineMode === 'hybrid_v3') {
           emit('extracting', `Extracting offers with Hybrid V3 workflow for ${leaflet.fileName}...`, i, leaflet);
+          const b1StartMs = Date.now();
+
+          const waitForPageRender = async (pNum: number): Promise<void> => {
+            if (renderedPagesReady.has(pNum)) return;
+            const diskPng = path.join(leaflet.workspacePath, 'pages', `page.${pNum}.png`);
+            if (fs.existsSync(diskPng)) {
+              renderedPagesReady.add(pNum);
+              return;
+            }
+            await new Promise<void>((resolve) => {
+              pageReadyResolvers.set(pNum, resolve);
+            });
+          };
 
           const hybridRes = await runHybridV3LeafletExtraction({
             batchId,
@@ -1273,6 +1751,10 @@ export class BatchOrchestrationService {
             pageCount: leaflet.pageCount,
             pagesToProcess: leaflet.pagesToProcess,
             metadata: leaflet.metadata,
+            model: manifest.b1ModelSelection?.model || manifest.model,
+            thinkingLevel: manifest.b1ModelSelection?.thinkingLevel || 'MEDIUM',
+            tier: manifest.executionMode || 'flex',
+            renderDpi: leaflet.renderDpi || manifest.renderDpi || 400,
             executionContext:
               options?.hybridV3ExplicitAuthorization && options?.hybridV3FeatureEnabled
                 ? 'isolated_hybrid_workflow'
@@ -1282,11 +1764,19 @@ export class BatchOrchestrationService {
             explicitLiveAuthorization: options?.hybridV3ExplicitLiveAuthorization === true,
             disablePageContextVerification: options?.disablePageContextVerification ?? true,
             approvedMaxBudgetUsd: remainingBatchBudgetUsd > 0 ? remainingBatchBudgetUsd : null,
+            overallCapUsd: resolvedApprovedMaxBudgetUsd > 0 ? resolvedApprovedMaxBudgetUsd : null,
             forceReextract: options?.forceReextract,
+            preflightVerified: manifest.preflightVerified ?? true,
             historyService: this.getHistoryService(),
             provider: options?.hybridV3Provider,
+            waitForPageRender,
             isCancelled: () => Boolean(this.activeCancellations.get(batchId)),
             onPageProgress: (p) => {
+              currentExtractionPage = p.pageNumber;
+              if (unpauseRenderer) {
+                unpauseRenderer();
+                unpauseRenderer = null;
+              }
               leaflet.pagesProcessed = p.completedPages;
               leaflet.offersCount = p.offersSoFar;
               leaflet.estimatedCostUsd = p.costUsdSoFar;
@@ -1296,10 +1786,17 @@ export class BatchOrchestrationService {
             }
           });
 
+          manifest.stageDurationsMs!.b1Extraction = (manifest.stageDurationsMs!.b1Extraction || 0) + (Date.now() - b1StartMs);
+          if (renderPromise) {
+            await renderPromise.catch(() => {});
+          }
+
           // Persist partial progress & actual API cost BEFORE checking failure or cancellation
           leaflet.pagesProcessed = hybridRes.pagesProcessed;
           leaflet.offersCount = hybridRes.offersCount;
           leaflet.estimatedCostUsd = hybridRes.estimatedCostUsd;
+          leaflet.failedPageNumbers = hybridRes.failedPageNumbers;
+          leaflet.failedPages = hybridRes.failedPageDetails;
 
           if (hybridRes.cancelled) {
             leaflet.status = 'cancelled';
@@ -1317,20 +1814,70 @@ export class BatchOrchestrationService {
             return manifest;
           }
 
-          if (!hybridRes.ok) {
+          const hasPartialExtractedPages =
+            !hybridRes.ok && (hybridRes.completedPageNumbers.length > 0 || hybridRes.offersCount > 0);
+
+          if (!hybridRes.ok && !hasPartialExtractedPages) {
             this.recomputeTotals(manifest);
+            if (hybridRes.capacityUnavailable || hybridRes.recoverableTimeout) {
+              leaflet.status = 'failed';
+              leaflet.extractionStatus = 'failed';
+              const errPrefix = hybridRes.recoverableTimeout ? 'DEADLINE_EXCEEDED' : 'CAPACITY_UNAVAILABLE';
+              leaflet.error = `${errPrefix}: ${hybridRes.error || (hybridRes.recoverableTimeout ? 'Gemini provider deadline exceeded.' : 'Gemini model capacity currently unavailable.')}`;
+              leaflet.completedAt = new Date().toISOString();
+              await this.syncWorkspaceManifestStatus(leaflet, 'failed');
+              this.recomputeTotals(manifest);
+              await this.saveBatchManifestAtomic(manifest);
+              emit('leaflet_failed', `${errPrefix} for ${leaflet.fileName}: ${hybridRes.error}`, i, leaflet);
+              break;
+            }
             throw new Error(hybridRes.error || 'Hybrid V3 extraction failed.');
           }
 
           if (!isLeafletMetadataAccepted(leaflet.metadata) || !hasCompleteCoreLeafletMetadata(leaflet.metadata)) {
             stages.metadata = 'running';
+            const metaStart = Date.now();
             await this.discoverDraftMetadataAfterExtraction(leaflet, manifest, hybridRes.pageResults, options);
+            manifest.stageDurationsMs!.metadata = (manifest.stageDurationsMs!.metadata || 0) + (Date.now() - metaStart);
           }
+          stages.metadata = hasCompleteCoreLeafletMetadata(leaflet.metadata) ? 'completed' : 'pending';
           stages.crops = 'completed';
+          manifest.processingStages = { ...stages };
+          this.recomputeTotals(manifest);
+          await this.saveBatchManifestAtomic(manifest);
 
-          leaflet.status = 'completed';
-          leaflet.completedAt = new Date().toISOString();
-          await this.syncWorkspaceManifestStatus(leaflet, 'completed');
+          // Automatic Exception Recovery pass (deterministic + Gemini 4 Hydrogen HIGH Flex)
+          try {
+            emit('extracting', `Running automatic exception recovery for ${leaflet.fileName}...`, i, leaflet);
+            const recovStart = Date.now();
+            await this.runAutomaticExceptionRecoveryPass(leaflet, manifest, {
+              approvedMaxBudgetUsd: resolvedApprovedMaxBudgetUsd > 0 ? resolvedApprovedMaxBudgetUsd : null,
+              sessionRunId,
+              onProgress: (msg) => emit('extracting', `[${leaflet.fileName}] ${msg}`, i, leaflet)
+            });
+            manifest.stageDurationsMs!.recovery = (manifest.stageDurationsMs!.recovery || 0) + (Date.now() - recovStart);
+          } catch (recovErr: any) {
+            logWarn(`Automatic exception recovery non-fatal warning on ${leaflet.fileName}: ${recovErr.message}`);
+          }
+
+          if (hasPartialExtractedPages) {
+            leaflet.status = 'failed';
+            leaflet.extractionStatus = 'partially_extracted';
+            const failedList = (hybridRes.failedPageNumbers || []).join(', ');
+            leaflet.error = failedList
+              ? `Partially extracted (${leaflet.pagesProcessed} completed, ${leaflet.offersCount} offers). Failed page(s) retained for retry: [${failedList}]. Last error: ${hybridRes.error || 'Page extraction failed.'}`
+              : hybridRes.error || 'Partially extracted; failed page(s) retained for retry.';
+            leaflet.completedAt = new Date().toISOString();
+            await this.syncWorkspaceManifestStatus(leaflet, 'failed');
+          } else {
+            leaflet.status = 'completed';
+            leaflet.extractionStatus = 'completed';
+            leaflet.failedPageNumbers = undefined;
+            leaflet.failedPages = undefined;
+            leaflet.error = null;
+            leaflet.completedAt = new Date().toISOString();
+            await this.syncWorkspaceManifestStatus(leaflet, 'completed');
+          }
           if (hybridRes.reusedPageNumbers && hybridRes.reusedPageNumbers.length > 0) {
             leaflet.reusedPages = hybridRes.reusedPageNumbers;
             leaflet.provenance =
@@ -1344,7 +1891,11 @@ export class BatchOrchestrationService {
 
           this.recomputeTotals(manifest);
           await this.saveBatchManifestAtomic(manifest);
-          emit('leaflet_completed', `Hybrid V3 extracted ${leaflet.offersCount} offers from ${leaflet.fileName}`, i, leaflet);
+          if (hasPartialExtractedPages) {
+            emit('leaflet_failed', `Partial extraction completed for ${leaflet.fileName} (${leaflet.offersCount} offers; failed pages: ${(hybridRes.failedPageNumbers || []).join(', ')})`, i, leaflet);
+          } else {
+            emit('leaflet_completed', `Hybrid V3 extracted ${leaflet.offersCount} offers from ${leaflet.fileName}`, i, leaflet);
+          }
           continue;
         }
 
@@ -1424,6 +1975,7 @@ export class BatchOrchestrationService {
     // Determine final batch status
     const allCompleted = manifest.leaflets.every((l) => l.status === 'completed');
     const allFailed = manifest.leaflets.every((l) => l.status === 'failed');
+    const anyPartial = manifest.leaflets.some((l) => (l.pagesProcessed || 0) > 0 || (l.offersCount || 0) > 0);
     const anyCancelled = manifest.leaflets.some((l) => l.status === 'cancelled');
 
     if (anyCancelled) {
@@ -1438,11 +1990,11 @@ export class BatchOrchestrationService {
       if (stages.metadata !== 'failed') stages.metadata = 'completed';
       if (stages.crops !== 'failed') stages.crops = 'completed';
     } else if (allFailed) {
-      manifest.status = 'failed';
-      stages.extraction = 'failed';
-      stages.metadata = 'skipped';
-      stages.crops = 'skipped';
-      if (autoRunCatalogMatching) stages.matching = 'skipped';
+      manifest.status = anyPartial ? 'completed_with_errors' : 'failed';
+      stages.extraction = anyPartial ? 'completed' : 'failed';
+      stages.metadata = anyPartial ? 'completed' : 'skipped';
+      stages.crops = anyPartial ? 'completed' : 'skipped';
+      if (autoRunCatalogMatching) stages.matching = anyPartial ? 'pending' : 'skipped';
     } else {
       manifest.status = 'completed_with_errors';
       stages.extraction = 'completed';
@@ -1454,10 +2006,30 @@ export class BatchOrchestrationService {
     this.recomputeTotals(manifest);
     await this.saveBatchManifestAtomic(manifest);
 
-    if (autoRunCatalogMatching && !anyCancelled && !allFailed && !this.activeCancellations.get(batchId)) {
+    sharedLiveActivityTraceService.record({
+      batchId,
+      category: 'workflow',
+      eventType: manifest.status === 'completed' ? 'batch_extraction_completed' : `batch_extraction_${manifest.status}`,
+      status: manifest.status === 'completed' ? 'success' : manifest.status === 'cancelled' || manifest.status === 'completed_with_errors' ? 'warning' : 'error',
+      message: `Batch extraction finished with status "${manifest.status}" (${manifest.totals.totalOffers} total offers, $${(manifest.totals.totalCostUsd || 0).toFixed(4)})`,
+      details: {
+        status: manifest.status,
+        totals: manifest.totals
+      }
+    });
+
+    if (autoRunCatalogMatching && !anyCancelled && (!allFailed || anyPartial) && !this.activeCancellations.get(batchId)) {
       stages.matching = 'running';
       manifest.processingStages = { ...stages };
       await this.saveBatchManifestAtomic(manifest);
+      const matchStartMs = Date.now();
+      sharedLiveActivityTraceService.record({
+        batchId,
+        category: 'matching',
+        eventType: 'matching_started',
+        status: 'running',
+        message: 'Running cross-leaflet catalog matching...'
+      });
       emit(
         'matching',
         'Running cross-leaflet product normalization & catalog matching...',
@@ -1465,10 +2037,10 @@ export class BatchOrchestrationService {
       );
 
       try {
-        const remainingMatchingBudgetUsd = Math.max(
-          0,
-          Number((resolvedApprovedMaxBudgetUsd - (manifest.totals.totalCostUsd || 0)).toFixed(6))
-        );
+        const originalOverallCapUsd =
+          resolvedApprovedMaxBudgetUsd > 0
+            ? resolvedApprovedMaxBudgetUsd
+            : manifest.approvedScope?.approvedMaxBudgetUsd ?? null;
         const orchestrator =
           options?.catalogMatchingOrchestrator ||
           new CatalogMatchingOrchestrator(
@@ -1492,7 +2064,7 @@ export class BatchOrchestrationService {
           supabase: options.catalogMatchingSupabase,
           databaseContext: targetDatabaseContext,
           mode: 'full',
-          approvedMaxBudgetUsd: remainingMatchingBudgetUsd,
+          approvedMaxBudgetUsd: originalOverallCapUsd,
           progressCallback: (statusText, percent, details) => {
             if (options?.onMatchingProgress) {
               options.onMatchingProgress({
@@ -1545,6 +2117,8 @@ export class BatchOrchestrationService {
       }
 
       manifest.processingStages = { ...stages };
+      manifest.stageDurationsMs = manifest.stageDurationsMs || { rendering: 0, b1Extraction: 0, metadata: 0, crops: 0, matching: 0, recovery: 0, total: 0 };
+      manifest.stageDurationsMs.matching = (manifest.stageDurationsMs.matching || 0) + (Date.now() - matchStartMs);
       this.recomputeTotals(manifest);
       await this.saveBatchManifestAtomic(manifest);
       emit(
@@ -1556,7 +2130,32 @@ export class BatchOrchestrationService {
 
     emit('batch_completed', `Batch extraction finished with status: ${manifest.status}`, manifest.leaflets.length);
 
+    sharedLiveActivityTraceService.record({
+      batchId,
+      category: 'workflow',
+      eventType: 'batch_completed',
+      status: manifest.status === 'completed' ? 'success' : manifest.status === 'cancelled' ? 'warning' : 'info',
+      durationMs: Date.now() - batchStartedAtMs,
+      message: `Batch ${batchId} completed with status "${manifest.status}" in ${(
+        (Date.now() - batchStartedAtMs) /
+        1000
+      ).toFixed(1)}s`,
+      details: {
+        status: manifest.status,
+        totals: manifest.totals,
+        durations: manifest.stageDurationsMs
+      }
+    });
+
+    manifest.stageDurationsMs = manifest.stageDurationsMs || { rendering: 0, b1Extraction: 0, metadata: 0, crops: 0, matching: 0, recovery: 0, total: 0 };
+    manifest.stageDurationsMs.total = Date.now() - batchStartedAtMs;
+    manifest.processingStages.stageDurationsMs = { ...manifest.stageDurationsMs };
+    await this.saveBatchManifestAtomic(manifest);
+
     return manifest;
+    } finally {
+      this.runningBatches.delete(batchId);
+    }
   }
 
   public async cancelBatch(batchId: string): Promise<BatchManifest> {
@@ -1575,6 +2174,16 @@ export class BatchOrchestrationService {
     manifest.status = 'cancelled';
     this.recomputeTotals(manifest);
     await this.saveBatchManifestAtomic(manifest);
+    sharedLiveActivityTraceService.record({
+      batchId: manifest.batchId,
+      category: 'workflow',
+      eventType: 'batch_cancelled',
+      status: 'warning',
+      message: `Batch ${manifest.batchId} cancelled by operator`,
+      details: {
+        batchId: manifest.batchId
+      }
+    });
     return manifest;
   }
 
@@ -1697,6 +2306,10 @@ export class BatchOrchestrationService {
 
     const sanitized: LeafletMetadataScope = {
       ...meta,
+      supermarketNameAr:
+        typeof meta.supermarketNameAr === 'string'
+          ? meta.supermarketNameAr.trim() || null
+          : (meta.supermarketNameAr ?? null),
       offerStartDate,
       offerEndDate,
       validityNormalizationError,
@@ -1801,7 +2414,9 @@ export class BatchOrchestrationService {
     pageResults: HybridPageRunResult[],
     options?: BatchExtractionOptions
   ): Promise<void> {
-    await this.applyPackageMetadataDiscovery(leaflet);
+    await this.applyPackageMetadataDiscovery(leaflet, MASTER_SUPERMARKETS, {
+      allowCatalogRetailerFilenameMatch: true
+    });
 
     const meta = this.sanitizeLeafletMetadataFields(leaflet.metadata || {});
     const evidenceByField: Partial<Record<MetadataFieldKey, MetadataFieldEvidenceSummary>> = {
@@ -1856,6 +2471,7 @@ export class BatchOrchestrationService {
         if (matchedRetailer && !meta.supermarketId && !meta.supermarketName) {
           meta.supermarketId = matchedRetailer.id;
           meta.supermarketName = matchedRetailer.name_en;
+          meta.supermarketNameAr = matchedRetailer.name_ar || null;
           if (!evidenceByField.retailer) {
             evidenceByField.retailer = {
               field: 'retailer',
@@ -1941,7 +2557,7 @@ export class BatchOrchestrationService {
               confidence: 0.9
             };
           }
-        } else if (bannerCities.length === 1 && detectedCities.size === 0 && !meta.locationScope) {
+        } else if (bannerCities.length === 1 && detectedCities.size === 0 && (!meta.locationScope || meta.scopeSource === 'default_national')) {
           const singleCity = MASTER_CITIES.find((c) => c.name_en === bannerCities[0]);
           if (singleCity) {
             meta.locationScope = 'city';
@@ -2037,26 +2653,94 @@ export class BatchOrchestrationService {
 
     if (missingCore) {
       const visionCacheDir = path.join(leaflet.workspacePath, 'metadata', 'vision_cache');
+      const visionBudgetExhausted = (leaflet.metadata?.visionRequestsUsed ?? 0) >= 2;
       const hasDiskCache = fs.existsSync(visionCacheDir) && fs.readdirSync(visionCacheDir).some((f) => f.endsWith('.json'));
       const remainingBudgetUsd =
         (manifest.approvedScope?.approvedMaxBudgetUsd ?? 0) - manifest.totals.totalCostUsd;
-      const canUseVisionCacheOrAuthorizedFallback =
-        hasDiskCache ||
-        (Boolean(options?.hybridV3ExplicitLiveAuthorization) &&
-          remainingBudgetUsd > 0.002 &&
-          !process.env.VITEST &&
-          process.env.WIFRAN_OFFLINE_UAT !== '1');
+      const canRunLiveFallback =
+        !visionBudgetExhausted &&
+        Boolean(options?.hybridV3ExplicitLiveAuthorization) &&
+        !hasDiskCache &&
+        remainingBudgetUsd > 0.002 &&
+        !process.env.VITEST &&
+        process.env.WIFRAN_OFFLINE_UAT !== '1';
 
-      if (canUseVisionCacheOrAuthorizedFallback) {
+      if (canRunLiveFallback) {
         try {
           await this.runTargetedVisionForLeaflet(leaflet, manifest, {
             explicitVisionAuthorization: true,
-            enableLiveGemini: Boolean(options?.hybridV3ExplicitLiveAuthorization) && !hasDiskCache
+            enableLiveGemini: true
           });
         } catch (err: any) {
           logWarn(`Post-extraction Vision metadata assist skipped for ${leaflet.fileName}: ${err?.message || err}`);
         }
+      } else if (hasDiskCache && !visionBudgetExhausted && options?.hybridV3ExplicitLiveAuthorization) {
+        try {
+          await this.runTargetedVisionForLeaflet(leaflet, manifest, {
+            explicitVisionAuthorization: true,
+            enableLiveGemini: false
+          });
+        } catch (err: any) {
+          logWarn(`Post-extraction Vision cache assist skipped for ${leaflet.fileName}: ${err?.message || err}`);
+        }
       }
+    }
+
+    this.syncDiscoveredMetadataToStagedDraft(leaflet);
+  }
+
+  private syncRetailerToV3PageResults(leaflet: LeafletBatchItem): void {
+    const resolvedRetailer = leaflet.metadata?.supermarketName || leaflet.metadata?.supermarketId;
+    if (!resolvedRetailer) return;
+    const resultsDir = path.join(leaflet.workspacePath, 'hybrid_v3_results');
+    if (!fs.existsSync(resultsDir)) return;
+    try {
+      const files = fs.readdirSync(resultsDir).filter((f) => /^page_\d+\.v3\.json$/i.test(f));
+      for (const file of files) {
+        const fullPath = path.join(resultsDir, file);
+        try {
+          const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+          if (parsed?.pageResult && (!parsed.pageResult.retailer || parsed.pageResult.retailer === 'Unverified Retailer' || parsed.pageResult.retailer !== resolvedRetailer)) {
+            parsed.pageResult.retailer = resolvedRetailer;
+            fs.writeFileSync(fullPath, JSON.stringify(parsed, null, 2), 'utf8');
+          }
+        } catch {
+          // Non-fatal individual page result update
+        }
+      }
+    } catch {
+      // Non-fatal directory scan
+    }
+  }
+
+  /**
+   * Synchronizes discovered metadata fields (dates, location scope, currency, retailer candidate)
+   * into staged-draft.json header as editable draft fields (headerModifiedByOperator remains false).
+   */
+  private syncDiscoveredMetadataToStagedDraft(leaflet: LeafletBatchItem): void {
+    this.syncRetailerToV3PageResults(leaflet);
+    const draftPath = path.join(leaflet.workspacePath, 'staged-draft.json');
+    if (!fs.existsSync(draftPath)) return;
+    try {
+      const draft = JSON.parse(fs.readFileSync(draftPath, 'utf8'));
+      const meta = leaflet.metadata || {};
+      draft.header = {
+        ...(draft.header || {}),
+        supermarketId: meta.supermarketId ?? draft.header?.supermarketId ?? null,
+        region: meta.locationLabel ?? draft.header?.region ?? null,
+        locationScope: meta.locationScope ?? draft.header?.locationScope ?? null,
+        cityId: meta.cityId ?? draft.header?.cityId ?? null,
+        regionId: meta.regionId ?? draft.header?.regionId ?? null,
+        locationSlug: meta.locationSlug ?? draft.header?.locationSlug ?? null,
+        validFrom: meta.offerStartDate ?? draft.header?.validFrom ?? null,
+        validTo: meta.offerEndDate ?? draft.header?.validTo ?? null,
+        currency: meta.currency ?? draft.header?.currency ?? 'SAR',
+        headerModifiedByOperator: Boolean(meta.verified || draft.header?.headerModifiedByOperator)
+      };
+      draft.updatedAt = new Date().toISOString();
+      fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+    } catch (err: any) {
+      logWarn(`Failed syncing discovered metadata to staged-draft.json on ${leaflet.fileName}: ${err.message}`);
     }
   }
 
@@ -2068,15 +2752,17 @@ export class BatchOrchestrationService {
   private async applyPackageMetadataDiscovery(
     leaflet: LeafletBatchItem,
     catalogSupermarkets?: any[],
-    options?: { throwOnError?: boolean; forceRefresh?: boolean }
+    options?: { throwOnError?: boolean; forceRefresh?: boolean; allowCatalogRetailerFilenameMatch?: boolean }
   ): Promise<void> {
     try {
       fs.mkdirSync(leaflet.workspacePath, { recursive: true });
       const metadataService = getLeafletMetadataService();
+      const effectiveCatalog =
+        catalogSupermarkets && catalogSupermarkets.length > 0 ? catalogSupermarkets : MASTER_SUPERMARKETS;
       const discovery = await metadataService.discoverMetadataFromPackage(
         leaflet.workspacePath,
         {
-          catalogSupermarkets,
+          catalogSupermarkets: effectiveCatalog,
           allowAiFallback: false,
           pdfPath: leaflet.filePath,
           sourceFileName: leaflet.fileName,
@@ -2088,6 +2774,7 @@ export class BatchOrchestrationService {
           totalPages: leaflet.pageCount,
           allowCoverPageEvidence: true,
           disableFilenameHints: true,
+          allowCatalogRetailerFilenameMatch: Boolean(options?.allowCatalogRetailerFilenameMatch),
           forceRefresh: options?.forceRefresh
         }
       );
@@ -2108,13 +2795,26 @@ export class BatchOrchestrationService {
         return;
       }
 
-      const discoveredScope = rec.locationScope ?? leaflet.metadata.locationScope ?? null;
+      const prevGeoWasDefaultNational = leaflet.metadata.scopeSource === 'default_national';
+      const discoveredScope = prevGeoWasDefaultNational
+        ? rec.locationScope ?? leaflet.metadata.locationScope ?? null
+        : leaflet.metadata.locationScope ?? rec.locationScope ?? null;
       const resolvedSupermarketId = rec.retailer?.resolvedRetailerId ?? rec.supermarketId ?? null;
       const resolvedSupermarketName =
         rec.retailer?.resolvedNameEn ??
         rec.retailer?.detectedName ??
         rec.supermarketName ??
         null;
+      const resolvedSupermarketNameAr =
+        rec.retailer?.resolvedNameAr ??
+        rec.supermarketNameAr ??
+        null;
+      const resolvedPendingCreation =
+        typeof leaflet.metadata.retailerPendingCatalogCreation === 'boolean'
+          ? leaflet.metadata.retailerPendingCatalogCreation
+          : rec.retailer?.pendingCatalogCreation
+            ? true
+            : undefined;
       const normResolved = normalizeValidityRange({
         startDate: rec.validity?.startDate ?? rec.offerStartDate ?? null,
         endDate: rec.validity?.endDate ?? rec.offerEndDate ?? null,
@@ -2217,18 +2917,30 @@ export class BatchOrchestrationService {
           ? recExtra.geographicNotice
           : (leaflet.metadata.geographicNotice ?? null);
 
+      const overrideDefaultGeo =
+        leaflet.metadata.scopeSource === 'default_national' && Boolean(rec.locationScope);
       const updatedMeta: LeafletMetadataScope = {
         ...leaflet.metadata,
         supermarketId: leaflet.metadata.supermarketId || resolvedSupermarketId,
         supermarketName: leaflet.metadata.supermarketName || resolvedSupermarketName,
+        supermarketNameAr: leaflet.metadata.supermarketNameAr ?? resolvedSupermarketNameAr ?? null,
+        ...(resolvedPendingCreation !== undefined
+          ? { retailerPendingCatalogCreation: resolvedPendingCreation }
+          : {}),
         leafletTitle: rawTitleCandidate,
         locationScope: discoveredScope,
-        locationSlug: leaflet.metadata.locationSlug || rec.locationSlug || null,
-        cityId: leaflet.metadata.cityId || rec.cityId || null,
-        regionId: leaflet.metadata.regionId || rec.regionId || null,
-        scopeSource:
-          leaflet.metadata.scopeSource ||
-          (rec.locationScope ? 'explicit_leaflet_evidence' : null),
+        locationSlug: overrideDefaultGeo
+          ? (rec.locationSlug || null)
+          : (leaflet.metadata.locationSlug || rec.locationSlug || null),
+        cityId: overrideDefaultGeo
+          ? (rec.cityId || null)
+          : (leaflet.metadata.cityId || rec.cityId || null),
+        regionId: overrideDefaultGeo
+          ? (rec.regionId || null)
+          : (leaflet.metadata.regionId || rec.regionId || null),
+        scopeSource: overrideDefaultGeo
+          ? 'explicit_leaflet_evidence'
+          : (leaflet.metadata.scopeSource || (rec.locationScope ? 'explicit_leaflet_evidence' : null)),
         ...(mergedDetectedCities && mergedDetectedCities.length > 0
           ? { detectedCities: mergedDetectedCities }
           : {}),
@@ -2333,15 +3045,22 @@ export class BatchOrchestrationService {
     )
       .sort((a, b) => a - b)
       .slice(0, 4);
-    const targetPages = [1, ...selectedInterior];
-    const targetImageCount = selectedInterior.length > 0 ? 2 : 1;
+    const targetPages =
+      leaflet.pageCount === 1
+        ? [1]
+        : selectedInterior.length > 0
+          ? [1, ...selectedInterior]
+          : leaflet.pageCount > 1
+            ? [1, leaflet.pageCount]
+            : [1];
+    const targetImageCount = targetPages.length > 1 ? 2 : 1;
 
     return {
       ok: true,
       targetPages,
       estimate: estimateMetadataVisionCost({
         targetImageCount,
-        modelId: manifest.model || 'gemini-3.8-flash',
+        modelId: manifest.b1ModelSelection?.model || manifest.model || 'gemini-3.8-flash',
         tier: manifest.executionMode === 'standard' ? 'standard' : 'flex'
       })
     };
@@ -2389,11 +3108,109 @@ export class BatchOrchestrationService {
     }
   ): Promise<void> {
     fs.mkdirSync(leaflet.workspacePath, { recursive: true });
+
+    const metadataService = getLeafletMetadataService();
+    const visionService = metadataService.getVisionService();
+    const fingerprint = leaflet.fileFingerprint || leaflet.leafletId;
+
+    // Priority 1 (§3): Reuse durable operator-confirmed metadata for identical PDF fingerprint
+    // BEFORE expensive PDF rendering / image preparation ($0 cost, zero Vision API calls).
+    if (!input.forceRefresh && leaflet.fileFingerprint) {
+      const confirmed = metadataService.getCache().getConfirmed(leaflet.fileFingerprint);
+      if (confirmed && confirmed.operatorConfirmed) {
+        const prevMeta = this.sanitizeLeafletMetadataFields(leaflet.metadata);
+        const keepLaterOperatorOverride = Boolean(prevMeta.verified);
+        const keepLaterOperatorGeo = Boolean(keepLaterOperatorOverride && prevMeta.locationScope && prevMeta.scopeSource !== 'default_national');
+        const resolvedScope = keepLaterOperatorGeo
+          ? prevMeta.locationScope!
+          : confirmed.locationScope ?? null;
+        const resolvedCityId =
+          resolvedScope === 'city'
+            ? (keepLaterOperatorGeo ? prevMeta.cityId : confirmed.cityId) ?? null
+            : null;
+        const resolvedRegionId =
+          resolvedScope === 'region'
+            ? (keepLaterOperatorGeo ? prevMeta.regionId : confirmed.regionId) ?? null
+            : null;
+
+        const nextMeta = this.sanitizeLeafletMetadataFields(
+          {
+            ...prevMeta,
+            supermarketId:
+              (keepLaterOperatorOverride ? prevMeta.supermarketId : null) ||
+              confirmed.retailer?.resolvedRetailerId ||
+              prevMeta.supermarketId ||
+              null,
+            supermarketName:
+              (keepLaterOperatorOverride ? prevMeta.supermarketName : null) ||
+              confirmed.retailer?.resolvedNameEn ||
+              confirmed.retailer?.detectedName ||
+              prevMeta.supermarketName ||
+              null,
+            supermarketNameAr:
+              (keepLaterOperatorOverride ? prevMeta.supermarketNameAr : null) ??
+              confirmed.retailer?.resolvedNameAr ??
+              prevMeta.supermarketNameAr ??
+              null,
+            offerStartDate:
+              (keepLaterOperatorOverride ? prevMeta.offerStartDate : null) ||
+              confirmed.validity?.startDate ||
+              prevMeta.offerStartDate ||
+              null,
+            offerEndDate:
+              (keepLaterOperatorOverride ? prevMeta.offerEndDate : null) ||
+              confirmed.validity?.endDate ||
+              prevMeta.offerEndDate ||
+              null,
+            locationScope: resolvedScope,
+            cityId: resolvedCityId,
+            regionId: resolvedRegionId,
+            locationSlug:
+              resolvedScope === 'national'
+                ? 'national'
+                : (keepLaterOperatorGeo ? prevMeta.locationSlug : confirmed.locationSlug) ?? prevMeta.locationSlug ?? null,
+            locationLabel:
+              resolvedScope === 'national'
+                ? 'All Branches (National)'
+                : (keepLaterOperatorGeo ? prevMeta.locationLabel : confirmed.locationNameEn) ?? prevMeta.locationLabel ?? null,
+            leafletTitle:
+              (keepLaterOperatorOverride ? prevMeta.leafletTitle : null) ||
+              confirmed.leafletTitle ||
+              prevMeta.leafletTitle ||
+              null,
+            scopeSource: keepLaterOperatorGeo ? prevMeta.scopeSource : (confirmed.locationScope ? 'operator_override' : prevMeta.scopeSource),
+            verified: Boolean(prevMeta.verified || confirmed.operatorConfirmed),
+            verifiedAt:
+              (keepLaterOperatorOverride ? prevMeta.verifiedAt : null) ||
+              confirmed.confirmedAt ||
+              new Date().toISOString(),
+            verifiedBy:
+              (keepLaterOperatorOverride ? prevMeta.verifiedBy : null) ||
+              confirmed.confirmedBy ||
+              'confirmed_cache',
+            discoveryStatus: 'ok',
+            discoverySource: keepLaterOperatorOverride ? (prevMeta.discoverySource || 'operator_verified') : 'operator_verified',
+            discoveryError: null,
+            discoveryMessage: 'Reused operator-confirmed metadata for identical leaflet edition ($0.0000).',
+            visionCostUsd: 0,
+            visionRequestsUsed: 0,
+            visionCacheHit: true
+          },
+          { fileName: leaflet.fileName, applyDefaults: true }
+        );
+        leaflet.metadata = nextMeta;
+        this.recomputeTotals(manifest);
+        await this.saveBatchManifestAtomic(manifest);
+        return;
+      }
+    }
+
     const prep = await prepareMetadataVisionImages({
       pdfPath: leaflet.filePath,
       workspacePath: leaflet.workspacePath,
       selectedPages: leaflet.pagesToProcess,
-      totalPages: leaflet.pageCount
+      totalPages: leaflet.pageCount,
+      includeLastPage: true
     });
 
     if (!prep.ok || !prep.coverImagePath) {
@@ -2414,11 +3231,18 @@ export class BatchOrchestrationService {
     const targetFields: MetadataFieldKey[] =
       unresolved.length > 0 ? unresolved : ['retailer', 'validity', 'title', 'currency', 'locationScope'];
 
-    const metadataService = getLeafletMetadataService();
-    const visionService = metadataService.getVisionService();
-    const fingerprint = leaflet.fileFingerprint || leaflet.leafletId;
-    const visionCacheDir = path.join(leaflet.workspacePath, 'metadata', 'vision_cache');
+    // Shared fingerprint-indexed vision cache so identical PDF editions reuse cached vision responses across batches
+    const sharedVisionCacheDir = path.join(
+      process.cwd(),
+      'temp',
+      process.env.WIFRAN_OFFLINE_UAT === '1' ? 'uat_metadata_cache' : 'metadata_cache',
+      'vision_cache'
+    );
 
+    const ledgerSvcForVision = this.getCostLedgerService();
+    const overallCapForVision = manifest.approvedScope?.approvedMaxBudgetUsd ?? null;
+
+    // TargetedMetadataVisionService performs per-physical-step auxiliary & overall budget reservations
     const visionRes = await visionService.executeTargetedVision({
       request: {
         leafletFingerprint: fingerprint,
@@ -2434,25 +3258,30 @@ export class BatchOrchestrationService {
           pages: prep.compositePages
         }
         : undefined,
-      cacheDir: input.forceRefresh ? undefined : visionCacheDir,
+      cacheDir: input.forceRefresh ? undefined : sharedVisionCacheDir,
       mockResponsesByPage: input.mockResponsesByPage,
       genAiClient: input.genAiClient,
       enableLiveGemini:
         input.enableLiveGemini ?? Boolean(!input.mockResponsesByPage && !input.genAiClient),
-      model: manifest.model || 'gemini-3.8-flash',
-      tier: manifest.executionMode === 'standard' ? 'standard' : 'flex'
+      model: 'gemini-3.8-flash',
+      tier: 'flex',
+      batchId: manifest.batchId,
+      leafletId: leaflet.leafletId,
+      overallCapUsd: overallCapForVision,
+      explicitLedgerPath: ledgerSvcForVision.resolveLedgerPath(manifest.batchId)
     });
 
     const visionAttempts = visionRes.usageAttempts || [];
     if (visionAttempts.length > 0) {
-      const ledgerSvc = this.getCostLedgerService();
       const visionRunId = `vision_${Date.now()}`;
       for (const att of visionAttempts) {
         try {
           const tsNow = new Date().toISOString();
-          ledgerSvc.recordEntry(
+          ledgerSvcForVision.recordEntry(
             buildLedgerEntryFromProviderCall({
-              requestId: `${manifest.batchId}:vision:${leaflet.leafletId}:p${att.pageNumber}:a${att.attemptIndex}:${att.fromCache ? 'cache' : visionRunId}`,
+              requestId:
+                att.requestId ||
+                `${manifest.batchId}:vision:${leaflet.leafletId}:p${att.pageNumber}:a${att.attemptIndex}:${att.fromCache ? 'cache' : visionRunId}`,
               batchId: manifest.batchId,
               runId: visionRunId,
               leafletId: leaflet.leafletId,
@@ -2460,8 +3289,8 @@ export class BatchOrchestrationService {
               sourceAnchor: `metadata:vision:p${att.pageNumber}`,
               stageCategory: 'metadata_discovery',
               requestPurpose: 'metadata_vision_discovery',
-              modelId: att.modelId || manifest.model || 'gemini-3.8-flash',
-              apiProvider: att.fromCache ? 'cache' : input.genAiClient ? 'mock' : 'vertex_ai',
+              modelId: att.modelId || 'gemini-3.8-flash',
+              apiProvider: att.apiProvider || (att.fromCache ? 'cache' : input.genAiClient ? 'mock' : 'vertex_ai'),
               requestedTier: att.tier,
               startedAt: tsNow,
               completedAt: tsNow,
@@ -2473,7 +3302,9 @@ export class BatchOrchestrationService {
               usage: att.usage,
               rawUsageMetadata: att.rawUsageMetadata ?? null,
               errorMessage: att.errorMessage ?? null
-            })
+            }),
+            undefined,
+            { updateLatestRunId: false } as any
           );
         } catch {
           // Non-fatal ledger write safeguard
@@ -2481,12 +3312,13 @@ export class BatchOrchestrationService {
       }
     }
 
-    if (!visionRes.ok && visionRes.error) {
+    if (!visionRes.ok) {
+      const errMsg = visionRes.error || 'Targeted metadata vision discovery failed';
       leaflet.metadata = {
         ...leaflet.metadata,
         discoveryStatus: 'error',
-        discoveryError: visionRes.error,
-        discoveryMessage: visionRes.error,
+        discoveryError: errMsg,
+        discoveryMessage: errMsg,
         visionCostUsd: visionRes.costUsd ?? 0,
         visionRequestsUsed: visionRes.attemptsUsed ?? 0,
         visionCacheHit: Boolean(visionRes.cacheHit),
@@ -2511,6 +3343,10 @@ export class BatchOrchestrationService {
       prevMeta.supermarketName ||
       visionRes.retailerCandidate?.resolvedNameEn ||
       visionRes.retailerCandidate?.detectedName ||
+      null;
+    const nextRetailerNameAr =
+      prevMeta.supermarketNameAr ??
+      visionRes.retailerCandidate?.resolvedNameAr ??
       null;
 
     const visionValidityNorm = visionRes.validityCandidate
@@ -2547,33 +3383,47 @@ export class BatchOrchestrationService {
     const visionDetectedCities = visionRes.detectedCities || [];
     const visionHasGeoConflict = Boolean(visionRes.geographicNotice) || visionDetectedCities.length > 1;
     const prevWasDefaultNational = prevMeta.scopeSource === 'default_national';
+    const prevHasExplicitGeo = Boolean(prevMeta.locationScope) && !prevWasDefaultNational;
+    const visionHasExplicitHint = Boolean(visionRes.locationHint?.scope);
     const nextCurrency = prevMeta.currency || visionRes.currency || null;
+    const clearDefaultForConflictOrHint =
+      prevWasDefaultNational && (visionHasGeoConflict || visionHasExplicitHint);
     const nextLocationScope =
-      visionHasGeoConflict && prevWasDefaultNational
+      visionHasGeoConflict && !prevHasExplicitGeo
         ? null
-        : prevMeta.locationScope || visionRes.locationHint?.scope || null;
+        : !prevHasExplicitGeo && visionHasExplicitHint
+          ? visionRes.locationHint!.scope!
+          : prevMeta.locationScope || null;
     const nextScopeSource: GeographicScopeSource | null =
-      prevMeta.scopeSource && !(visionHasGeoConflict && prevWasDefaultNational)
+      prevMeta.scopeSource && !clearDefaultForConflictOrHint
         ? prevMeta.scopeSource
-        : visionRes.locationHint?.scope
+        : !visionHasGeoConflict && visionHasExplicitHint
           ? 'explicit_leaflet_evidence'
           : null;
     const nextCityId =
-      visionHasGeoConflict && prevWasDefaultNational
+      visionHasGeoConflict && !prevHasExplicitGeo
         ? null
-        : prevMeta.cityId || visionRes.locationHint?.cityId || null;
+        : !prevHasExplicitGeo && visionHasExplicitHint
+          ? (visionRes.locationHint?.cityId || null)
+          : (prevMeta.cityId || null);
     const nextRegionId =
-      visionHasGeoConflict && prevWasDefaultNational
+      visionHasGeoConflict && !prevHasExplicitGeo
         ? null
-        : prevMeta.regionId || visionRes.locationHint?.regionId || null;
+        : !prevHasExplicitGeo && visionHasExplicitHint
+          ? (visionRes.locationHint?.regionId || null)
+          : (prevMeta.regionId || null);
     const nextLocationSlug =
-      visionHasGeoConflict && prevWasDefaultNational
+      visionHasGeoConflict && !prevHasExplicitGeo
         ? null
-        : prevMeta.locationSlug || visionRes.locationHint?.locationSlug || null;
+        : !prevHasExplicitGeo && visionHasExplicitHint
+          ? (visionRes.locationHint?.locationSlug || null)
+          : (prevMeta.locationSlug || null);
     const nextLocationLabel =
-      visionHasGeoConflict && prevWasDefaultNational
+      visionHasGeoConflict && !prevHasExplicitGeo
         ? null
-        : prevMeta.locationLabel || visionRes.locationHint?.locationNameEn || null;
+        : !prevHasExplicitGeo && visionHasExplicitHint
+          ? (visionRes.locationHint?.locationNameEn || null)
+          : (prevMeta.locationLabel || null);
     const nextDetectedCities =
       visionDetectedCities.length > 0
         ? visionDetectedCities
@@ -2597,6 +3447,7 @@ export class BatchOrchestrationService {
         ...prevMeta,
         supermarketId: nextRetailerId,
         supermarketName: nextRetailerName,
+        supermarketNameAr: nextRetailerNameAr,
         offerStartDate: nextStartDate,
         offerEndDate: nextEndDate,
         validityNormalizationError: validityNormError,
@@ -2703,9 +3554,15 @@ export class BatchOrchestrationService {
 
     const nowIso = new Date().toISOString();
     const isVerified = input.verified !== false;
+    const retailerChangedInUpdate =
+      input.metadata.supermarketId !== undefined &&
+      (input.metadata.supermarketId ?? null) !== (leaflet.metadata.supermarketId ?? null);
     const rawMerged: LeafletMetadataScope = {
       ...leaflet.metadata,
       ...input.metadata,
+      ...(retailerChangedInUpdate && input.metadata.supermarketNameAr === undefined
+        ? { supermarketNameAr: null }
+        : {}),
       verified: isVerified,
       verifiedAt: isVerified ? nowIso : null,
       verifiedBy: isVerified ? (input.operatorId || 'operator') : null,
@@ -2734,6 +3591,10 @@ export class BatchOrchestrationService {
       metadata: {
         supermarketId: mergedMeta.supermarketId ?? null,
         supermarketName: mergedMeta.supermarketName ?? null,
+        supermarketNameAr: mergedMeta.supermarketNameAr ?? null,
+        ...(typeof mergedMeta.retailerPendingCatalogCreation === 'boolean'
+          ? { retailerPendingCatalogCreation: mergedMeta.retailerPendingCatalogCreation }
+          : {}),
         locationScope: mergedMeta.locationScope ?? null,
         locationLabel: mergedMeta.locationLabel ?? null,
         locationSlug: mergedMeta.locationSlug ?? null,
@@ -2772,6 +3633,19 @@ export class BatchOrchestrationService {
     try {
       const metaDir = path.join(leaflet.workspacePath, 'metadata');
       fs.mkdirSync(metaDir, { recursive: true });
+      const catalogMatchForConfirm = leaflet.metadata.supermarketId
+        ? MASTER_SUPERMARKETS.find((s) => s.id === leaflet.metadata.supermarketId)
+        : undefined;
+      const confirmedPendingCreation =
+        typeof leaflet.metadata.retailerPendingCatalogCreation === 'boolean'
+          ? leaflet.metadata.retailerPendingCatalogCreation
+          : Boolean(leaflet.metadata.supermarketId && !catalogMatchForConfirm);
+      const confirmedSlug =
+        catalogMatchForConfirm?.slug ||
+        (leaflet.metadata.supermarketName ? toAsciiSlug(leaflet.metadata.supermarketName) : null);
+      const confirmedNameAr =
+        leaflet.metadata.supermarketNameAr ?? catalogMatchForConfirm?.name_ar ?? null;
+
       const confirmedRecord = {
         schemaVersion: 'wifran.leaflet.metadata/1.0',
         leafletFingerprint: leaflet.fileFingerprint || leaflet.leafletId,
@@ -2782,8 +3656,11 @@ export class BatchOrchestrationService {
         confirmedBy: isVerified ? (input.operatorId || 'operator') : null,
         retailer: {
           resolvedRetailerId: leaflet.metadata.supermarketId || null,
+          resolvedSlug: confirmedSlug,
           resolvedNameEn: leaflet.metadata.supermarketName || null,
-          detectedName: leaflet.metadata.supermarketName || null
+          resolvedNameAr: confirmedNameAr,
+          ...(confirmedPendingCreation ? { pendingCatalogCreation: true } : {}),
+          detectedName: leaflet.metadata.supermarketName || confirmedNameAr || null
         },
         locationScope: leaflet.metadata.locationScope || null,
         locationSlug: leaflet.metadata.locationSlug || null,
@@ -2801,6 +3678,45 @@ export class BatchOrchestrationService {
         JSON.stringify({ record: confirmedRecord }, null, 2),
         'utf8'
       );
+      if (
+        isVerified &&
+        leaflet.fileFingerprint &&
+        leaflet.metadata.supermarketId &&
+        leaflet.metadata.offerStartDate &&
+        leaflet.metadata.offerEndDate
+      ) {
+        try {
+          getLeafletMetadataService().confirmMetadata({
+            leafletFingerprint: leaflet.fileFingerprint,
+            sourceFileName: leaflet.fileName,
+            supermarketId: leaflet.metadata.supermarketId,
+            supermarketSlug: confirmedSlug || undefined,
+            ...(confirmedPendingCreation
+              ? {
+                  pendingSupermarket: {
+                    id: leaflet.metadata.supermarketId,
+                    slug: confirmedSlug || leaflet.metadata.supermarketId,
+                    name_en: leaflet.metadata.supermarketName || undefined,
+                    name_ar: leaflet.metadata.supermarketNameAr || undefined,
+                    pendingCatalogCreation: true
+                  }
+                }
+              : {}),
+            startDate: leaflet.metadata.offerStartDate,
+            endDate: leaflet.metadata.offerEndDate,
+            locationScope: leaflet.metadata.locationScope ?? null,
+            cityId: leaflet.metadata.cityId ?? null,
+            regionId: leaflet.metadata.regionId ?? null,
+            locationSlug: leaflet.metadata.locationSlug ?? null,
+            locationNameEn: leaflet.metadata.locationLabel ?? null,
+            operatorId: input.operatorId || 'operator',
+            workspacePath: leaflet.workspacePath,
+            pdfPath: leaflet.filePath
+          });
+        } catch {
+          // Non-fatal durable cache sync
+        }
+      }
     } catch (err: any) {
       logWarn(`Failed writing confirmed_metadata.json for ${leaflet.leafletId}: ${err.message}`);
     }
@@ -2813,6 +3729,8 @@ export class BatchOrchestrationService {
         draft.header = {
           ...(draft.header || {}),
           supermarketId: leaflet.metadata.supermarketId ?? null,
+          supermarketName: leaflet.metadata.supermarketName ?? null,
+          supermarketNameAr: leaflet.metadata.supermarketNameAr ?? null,
           region: leaflet.metadata.locationLabel ?? null,
           locationScope: leaflet.metadata.locationScope ?? null,
           cityId: leaflet.metadata.cityId ?? null,
@@ -2837,6 +3755,7 @@ export class BatchOrchestrationService {
         logWarn(`Failed propagating metadata to staged-draft.json: ${err.message}`);
       }
     }
+    this.syncRetailerToV3PageResults(leaflet);
 
     await this.saveBatchManifestAtomic(manifest);
     return manifest;
@@ -2957,8 +3876,10 @@ export class BatchOrchestrationService {
     const editedFields = new Set<string>(Array.isArray(item.operatorEditedFields) ? item.operatorEditedFields : []);
     const applyField = (draftKey: string, val: unknown) => {
       if (val !== undefined) {
+        if (isFieldChanged(item[draftKey], val)) {
+          editedFields.add(draftKey);
+        }
         item[draftKey] = val;
-        editedFields.add(draftKey);
       }
     };
 
@@ -3464,12 +4385,22 @@ export class BatchOrchestrationService {
     try {
       const offerId = item.publicationState.offerId;
 
-      await pgClient.query(
-        `UPDATE public.offers
-         SET thumbnail_url = $1, image_url = $1, updated_at = NOW()
-         WHERE id = $2`,
-        [stagedImg.publicUrl, offerId]
+      const offerColsRes = await pgClient.query<{ column_name: string }>(
+        `SELECT column_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'offers'
+           AND column_name = ANY($1::text[])`,
+        [['thumbnail_url', 'image_url']]
       );
+      const offerImgCols = new Set(offerColsRes.rows.map((r) => r.column_name));
+      if (offerImgCols.has('thumbnail_url') && offerImgCols.has('image_url')) {
+        await pgClient.query(
+          `UPDATE public.offers
+           SET thumbnail_url = $1, image_url = $1, updated_at = NOW()
+           WHERE id = $2`,
+          [stagedImg.publicUrl, offerId]
+        );
+      }
 
       if (useOfferDisplayRouting) {
         // Shared product or assortment: isolate image reference at offer level in offer_display_images
@@ -3602,6 +4533,333 @@ export class BatchOrchestrationService {
     });
   }
 
+  private loadCatalogMatchingManifestSafe(batchId: string): import('../../shared/types/catalogMatching').MatchingRunManifest | null {
+    try {
+      return new CatalogMatchingOrchestrator(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        this.getBatchesBaseDir()
+      ).loadManifest(batchId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Automatic Exception Recovery Pass:
+   * 1. Deterministic repair pass on all staged offers (pack arithmetic, promo badges, non-grocery scope, bilingual sync).
+   * 2. Evaluates dynamic triage and identifies candidate offers.
+   * 3. For candidate offers with crops and budget allowance, invokes Gemini 4 Hydrogen HIGH recovery under Flex tier.
+   * 4. Enforces remaining batch budget, persists atomic checkpoints, and logs usage into cost ledger.
+   */
+  public async runAutomaticExceptionRecoveryPass(
+    leaflet: LeafletBatchItem,
+    manifest: BatchManifest,
+    options?: {
+      approvedMaxBudgetUsd?: number | null;
+      throwOnError?: boolean;
+      sessionRunId?: string;
+      onProgress?: (msg: string) => void;
+      mockAiRecoveryResult?: any;
+    }
+  ): Promise<{
+    deterministicRepairsCount: number;
+    aiRecoveriesCount: number;
+    aiFailedCount: number;
+    totalAiCostUsd: number;
+  }> {
+    const draftPath = path.join(leaflet.workspacePath, 'staged-draft.json');
+    if (!fs.existsSync(draftPath)) {
+      return { deterministicRepairsCount: 0, aiRecoveriesCount: 0, aiFailedCount: 0, totalAiCostUsd: 0 };
+    }
+
+    let draft: any;
+    try {
+      draft = JSON.parse(fs.readFileSync(draftPath, 'utf8'));
+    } catch (err: any) {
+      logError(`Failed loading staged-draft.json for recovery on ${leaflet.fileName}: ${err.message}`);
+      return { deterministicRepairsCount: 0, aiRecoveriesCount: 0, aiFailedCount: 0, totalAiCostUsd: 0 };
+    }
+
+    if (!draft || !Array.isArray(draft.items) || draft.items.length === 0) {
+      return { deterministicRepairsCount: 0, aiRecoveriesCount: 0, aiFailedCount: 0, totalAiCostUsd: 0 };
+    }
+
+    let deterministicRepairsCount = 0;
+    let aiRecoveriesCount = 0;
+    let aiFailedCount = 0;
+    let totalAiCostUsd = 0;
+
+    // 1. DETERMINISTIC REPAIR PASS
+    for (let idx = 0; idx < draft.items.length; idx++) {
+      const item = draft.items[idx];
+      const repairRes = deterministicOfferRepair(item);
+      if (repairRes.rulesApplied.length > 0) {
+        draft.items[idx] = repairRes.repairedOffer;
+        deterministicRepairsCount++;
+      }
+    }
+
+    // 2. CHECK REMAINING BUDGET & SELECT CANDIDATES FOR AI HIGH RECOVERY
+    const matchingManifest = this.loadCatalogMatchingManifestSafe(manifest.batchId);
+    let unifiedOffers: UnifiedBatchOffer[] = [];
+    try {
+      unifiedOffers = await this.getUnifiedBatchOffers(manifest.batchId, { leafletId: leaflet.leafletId });
+    } catch {
+      unifiedOffers = [];
+    }
+
+    if (unifiedOffers.length === 0) {
+      // Build minimal unified offers directly from current staged draft items
+      unifiedOffers = draft.items.map((it: any) => ({
+        batchOfferKey: `${manifest.batchId}:${leaflet.leafletId}:${it.pageNumber || 1}:${it.sourceOfferId || it.id}`,
+        batchId: manifest.batchId,
+        leafletId: leaflet.leafletId,
+        sourceOfferId: it.sourceOfferId || it.id,
+        pageNumber: it.pageNumber || 1,
+        titleEn: it.titleEn || '',
+        titleAr: it.titleAr || '',
+        brandEn: it.brandEn || '',
+        brandAr: it.brandAr || '',
+        promoPrice: it.priceAfter ?? null,
+        regularPrice: it.priceBefore ?? null,
+        sizeOrWeight: it.sizeOrWeight || '',
+        status: it.status || 'pending',
+        conflictCodes: it.conflictCodes || [],
+        quarantineReasons: it.quarantineReasons || [],
+        supermarketId: leaflet.metadata?.supermarketId || 'lulu_hypermarket',
+        locationScope: leaflet.metadata?.locationScope || 'national',
+        offerStartDate: leaflet.metadata?.offerStartDate || '2026-11-20',
+        offerEndDate: leaflet.metadata?.offerEndDate || '2026-11-26',
+        metadataVerified: true
+      })) as UnifiedBatchOffer[];
+    }
+
+    const candidateSelection = selectOffersForRecovery({
+      offers: unifiedOffers,
+      manifest: matchingManifest
+    });
+
+    const candidates = candidateSelection.candidates;
+    const sessionRunId = options?.sessionRunId || `recov_${Date.now()}`;
+    const ledgerSvc = this.getCostLedgerService();
+
+    // Calculate budget limit
+    const approvedBudget = options?.approvedMaxBudgetUsd ?? manifest.approvedScope?.approvedMaxBudgetUsd ?? null;
+    const currentCost = manifest.totals?.totalCostUsd || 0;
+    let remainingBudget = approvedBudget != null ? Math.max(0, approvedBudget - currentCost) : Infinity;
+
+    // 3. TARGETED HYDROGEN HIGH RECOVERY FOR CANDIDATE OFFERS
+    for (const cand of candidates) {
+      if (remainingBudget <= 0.005 && approvedBudget != null) {
+        logWarn(`Budget limit reached for Hydrogen High recovery on ${leaflet.fileName}; stopping further recovery calls.`);
+        break;
+      }
+
+      // Locate item in draft
+      const itemIdx = draft.items.findIndex(
+        (it: any) => (it.sourceOfferId || it.id) === cand.sourceOfferId
+      );
+      if (itemIdx === -1) continue;
+      const item = draft.items[itemIdx];
+
+      // Find crop image path
+      const cropPathCandidates = [
+        item.croppedEvidenceLocalPath,
+        item.productThumbLocalPath,
+        item.canonical?.reconciled_v3?.source_card?.crop_path,
+        item.imagePath,
+        path.join(leaflet.workspacePath, 'crops', `${cand.sourceOfferId}.webp`),
+        path.join(leaflet.workspacePath, 'crops', `${cand.sourceOfferId}.jpg`),
+        path.join(leaflet.workspacePath, 'crops', `${cand.sourceOfferId}.png`),
+        item.originalPageImagePath
+      ].filter((p): p is string => Boolean(p && typeof p === 'string' && fs.existsSync(p)));
+
+      const cropPath = cropPathCandidates[0];
+      if (!cropPath) {
+        continue;
+      }
+
+      const conflicts = item.canonical?.reconciled_v3?.evidence_conflicts || item.conflictCodes || [];
+      const recoveryItemStartMs = Date.now();
+      const tsNow = new Date(recoveryItemStartMs).toISOString();
+
+      // When using mockAiRecoveryResult in tests, reserve from outer pass; otherwise executeHydrogenHighRecovery
+      // reserves conservatively per physical HTTP retry/fallback attempt (zero double reservation).
+      const mockAuxReserve = options?.mockAiRecoveryResult
+        ? ledgerSvc.reserveAuxiliaryBudget({
+            batchId: manifest.batchId,
+            estimatedCostUsd: 0.015,
+            operationName: `hydrogen_high_recovery:${cand.sourceOfferId}`,
+            leafletId: leaflet.leafletId,
+            pageNumber: item.pageNumber || 1,
+            isPrimaryB1: false,
+            overallCapUsd: approvedBudget
+          })
+        : { allowed: true as const, reservationId: undefined };
+
+      if (!mockAuxReserve.allowed) {
+        logWarn(`${mockAuxReserve.reason || 'Auxiliary AI cap reached'} — stopping further Hydrogen High recovery; unresolved conflicts preserved.`);
+        break;
+      }
+
+      try {
+        let aiResult: HydrogenHighRecoveryResult;
+        if (options?.mockAiRecoveryResult) {
+          aiResult = options.mockAiRecoveryResult;
+        } else {
+          aiResult = await executeHydrogenHighRecovery(item, cropPath, conflicts, {
+            batchId: manifest.batchId,
+            leafletId: leaflet.leafletId,
+            overallCapUsd: approvedBudget,
+            explicitLedgerPath: ledgerSvc.resolveLedgerPath(manifest.batchId)
+          });
+        }
+
+        const callCost = aiResult.costUsd || 0;
+        totalAiCostUsd += callCost;
+        if (approvedBudget != null) {
+          remainingBudget -= callCost;
+        }
+
+        const measuredDurationMs =
+          typeof aiResult.durationMs === 'number' && Number.isFinite(aiResult.durationMs) && aiResult.durationMs > 0
+            ? aiResult.durationMs
+            : Math.max(1, Date.now() - recoveryItemStartMs);
+        const startedAtIso = aiResult.startedAt || tsNow;
+        const completedAtIso = aiResult.completedAt || new Date().toISOString();
+
+        // Record ledger entry only if executeHydrogenHighRecovery did not already settle per physical attempt
+        const alreadySettledByRecovery = Boolean(
+          aiResult.recordedAttemptRequestIds && aiResult.recordedAttemptRequestIds.length > 0
+        );
+        if (!alreadySettledByRecovery && (aiResult.tokens || mockAuxReserve.reservationId)) {
+          try {
+            ledgerSvc.recordEntry(
+              buildLedgerEntryFromProviderCall({
+                requestId: `${manifest.batchId}:recovery:${leaflet.leafletId}:${cand.sourceOfferId}:${sessionRunId}`,
+                batchId: manifest.batchId,
+                runId: sessionRunId,
+                leafletId: leaflet.leafletId,
+                pageNumber: item.pageNumber || 1,
+                sourceOfferId: cand.sourceOfferId,
+                sourceAnchor: `recovery:${cand.sourceOfferId}`,
+                stageCategory: 'b2_selective_crop',
+                requestPurpose: 'hydrogen_high_conflict_resolution',
+                modelId: aiResult.modelUsed || 'gemini-4-hydrogen',
+                apiProvider: aiResult.providerUsed || (options?.mockAiRecoveryResult ? 'mock' : 'gemini_developer'),
+                requestedTier: 'flex',
+                actualTier: aiResult.actualTier ?? null,
+                startedAt: startedAtIso,
+                completedAt: completedAtIso,
+                durationMs: measuredDurationMs,
+                outcome: aiResult.resolved ? 'success' : 'failed',
+                finishReason: aiResult.finishReason ?? 'STOP',
+                cacheHit: false,
+                usageReported: Boolean(aiResult.tokens),
+                usage: aiResult.tokens
+                  ? {
+                      promptTokenCount: aiResult.tokens.promptTokens,
+                      candidatesTokenCount: aiResult.tokens.candidatesTokens,
+                      thoughtsTokenCount: aiResult.tokens.thoughtsTokens,
+                      totalTokenCount: aiResult.tokens.totalTokens
+                    }
+                  : undefined,
+                rawUsageMetadata: aiResult.rawUsageMetadata ?? null,
+                errorMessage: aiResult.error ?? null
+              }),
+              undefined,
+              mockAuxReserve.reservationId
+                ? {
+                    resolveReservationId: mockAuxReserve.reservationId,
+                    reservedEstimatedCostUsd: 0.015
+                  }
+                : undefined
+            );
+          } catch {
+            // Preserve pinned reservation if settlement persistence fails
+          }
+        }
+
+        if (aiResult.resolved) {
+          draft.items[itemIdx] = aiResult.repairedOffer;
+          aiRecoveriesCount++;
+        } else {
+          aiFailedCount++;
+        }
+      } catch (recoveryErr: any) {
+        aiFailedCount++;
+        logWarn(`Hydrogen High recovery error for offer ${cand.sourceOfferId}: ${recoveryErr.message}`);
+        if (mockAuxReserve.reservationId && !recoveryErr?.settlementFailed && !recoveryErr?.physicalAttemptDispatched) {
+          ledgerSvc.releaseAuxiliaryReservation(manifest.batchId, mockAuxReserve.reservationId);
+        }
+        if (options?.throwOnError) throw recoveryErr;
+      }
+    }
+
+    // Save updated draft
+    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+
+    // Update leaflet cost
+    leaflet.estimatedCostUsd = (leaflet.estimatedCostUsd || 0) + totalAiCostUsd;
+    this.recomputeTotals(manifest);
+    await this.saveBatchManifestAtomic(manifest);
+
+    return {
+      deterministicRepairsCount,
+      aiRecoveriesCount,
+      aiFailedCount,
+      totalAiCostUsd
+    };
+  }
+
+  /**
+   * Public Batch-Level Exception Recovery trigger:
+   * Executes deterministic and Hydrogen HIGH recovery across target leaflets in a batch.
+   */
+  public async runExceptionRecovery(
+    batchId: string,
+    options?: {
+      leafletId?: string;
+      approvedMaxBudgetUsd?: number | null;
+      throwOnError?: boolean;
+      mockAiRecoveryResult?: any;
+    }
+  ): Promise<{
+    deterministicRepairsCount: number;
+    aiRecoveriesCount: number;
+    aiFailedCount: number;
+    totalAiCostUsd: number;
+  }> {
+    const manifest = await this.loadBatchManifest(batchId);
+    if (!manifest) throw new Error(`Batch not found: ${batchId}`);
+
+    const targetLeaflets = options?.leafletId
+      ? manifest.leaflets.filter((l) => l.leafletId === options.leafletId)
+      : manifest.leaflets;
+
+    let totalDet = 0;
+    let totalAi = 0;
+    let totalFailed = 0;
+    let totalCost = 0;
+
+    for (const leaflet of targetLeaflets) {
+      const res = await this.runAutomaticExceptionRecoveryPass(leaflet, manifest, options);
+      totalDet += res.deterministicRepairsCount;
+      totalAi += res.aiRecoveriesCount;
+      totalFailed += res.aiFailedCount;
+      totalCost += res.totalAiCostUsd;
+    }
+
+    return {
+      deterministicRepairsCount: totalDet,
+      aiRecoveriesCount: totalAi,
+      aiFailedCount: totalFailed,
+      totalAiCostUsd: totalCost
+    };
+  }
 
   public async resumeBatch(
     batchId: string,
@@ -3721,7 +4979,15 @@ export class BatchOrchestrationService {
     const unifiedOffers: UnifiedBatchOffer[] = [];
 
     for (const leaflet of manifest.leaflets) {
-      if (leaflet.status !== 'completed') {
+      const hasStagedDraftOnDisk = fs.existsSync(path.join(leaflet.workspacePath, 'staged-draft.json'));
+      const hasExtractedProgress =
+        leaflet.status === 'completed' ||
+        leaflet.extractionStatus === 'completed' ||
+        leaflet.extractionStatus === 'partially_extracted' ||
+        (leaflet.pagesProcessed || 0) > 0 ||
+        (leaflet.offersCount || 0) > 0 ||
+        hasStagedDraftOnDisk;
+      if (!hasExtractedProgress) {
         continue;
       }
 
@@ -3804,7 +5070,13 @@ export class BatchOrchestrationService {
             extractStrictIsoDate(leaflet.metadata.offerEndDate).date ||
             extractStrictIsoDate(draft.header?.validTo).date ||
             null;
-          const resolvedLocationScope = leaflet.metadata.locationScope || (draft.header?.locationScope as any) || null;
+          const hasUnresolvedGeoConflict =
+            !leaflet.metadata.verified &&
+            (Boolean(leaflet.metadata.geographicNotice) ||
+              (Array.isArray(leaflet.metadata.detectedCities) && leaflet.metadata.detectedCities.length > 1));
+          const resolvedLocationScope = hasUnresolvedGeoConflict
+            ? null
+            : (leaflet.metadata.locationScope || (draft.header?.locationScope as any) || 'national');
           const resolvedCityId = leaflet.metadata.cityId || draft.header?.cityId || null;
           const resolvedRegionId = leaflet.metadata.regionId || draft.header?.regionId || null;
           const hasValidScope =
@@ -3822,6 +5094,7 @@ export class BatchOrchestrationService {
               return false;
             }
             if (s === 'INVALID_LOCATION_SCOPE' && hasValidScope) return false;
+            if (s === 'NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE') return false;
             return true;
           };
 
@@ -3843,7 +5116,11 @@ export class BatchOrchestrationService {
             canonicalSourceId,
 
             supermarketId: resolvedSupermarketId,
-            supermarketName: leaflet.metadata.supermarketName || null,
+            supermarketName: leaflet.metadata.supermarketName || draft.header?.supermarketName || null,
+            supermarketNameAr: leaflet.metadata.supermarketNameAr ?? draft.header?.supermarketNameAr ?? null,
+            ...(typeof leaflet.metadata.retailerPendingCatalogCreation === 'boolean'
+              ? { retailerPendingCatalogCreation: leaflet.metadata.retailerPendingCatalogCreation }
+              : {}),
             locationScope: resolvedLocationScope,
             locationLabel: leaflet.metadata.locationLabel || draft.header?.region || null,
             cityId: resolvedCityId,
@@ -3881,10 +5158,33 @@ export class BatchOrchestrationService {
             total_content_value: typeof item.total_content_value === 'number' ? item.total_content_value : null,
             total_content_unit: item.total_content_unit || null,
             free_units_text: item.free_units_text || null,
+            factory_bonus_paid_qty:
+              typeof (item as any).factory_bonus_paid_qty === 'number'
+                ? Number((item as any).factory_bonus_paid_qty)
+                : typeof (item as any).canonical?.reconciled_v3?.quantity_and_promo?.factory_bonus_paid_qty === 'number'
+                  ? Number((item as any).canonical.reconciled_v3.quantity_and_promo.factory_bonus_paid_qty)
+                  : null,
+            factory_bonus_free_qty:
+              typeof (item as any).factory_bonus_free_qty === 'number'
+                ? Number((item as any).factory_bonus_free_qty)
+                : typeof (item as any).canonical?.reconciled_v3?.quantity_and_promo?.factory_bonus_free_qty === 'number'
+                  ? Number((item as any).canonical.reconciled_v3.quantity_and_promo.factory_bonus_free_qty)
+                  : null,
             customer_limit: typeof customerLimitRaw === 'number' ? Number(customerLimitRaw) : null,
             promotion_mechanic: (item as any).promotion_mechanic || (item as any).promotion?.mechanic || null,
             promo_condition_quantity:
               typeof promoConditionRaw === 'number' ? Number(promoConditionRaw) : null,
+            retailer_checkout_multibuy_qty:
+              typeof (item as any).retailer_checkout_multibuy_qty === 'number'
+                ? Number((item as any).retailer_checkout_multibuy_qty)
+                : typeof promoConditionRaw === 'number'
+                  ? Number(promoConditionRaw)
+                  : null,
+            price_basis:
+              (item as any).price_basis ||
+              (item as any).canonical?.reconciled_v3?.pricing?.price_basis ||
+              (item as any).canonical?.price_terms?.source_reported_price_basis ||
+              (item.sale_unit_type === 'kg' ? 'per_kg' : (promoConditionRaw && Number(promoConditionRaw) >= 2) ? 'buy_n' : 'each'),
             bundle_quantity:
               typeof bundleQtyRaw === 'number' ? Number(bundleQtyRaw) : null,
             quantity_semantics: (item as any).quantity_semantics || null,
@@ -3907,6 +5207,9 @@ export class BatchOrchestrationService {
             decomposedChildrenCount: (item as any).decomposedChildrenCount ?? null,
             operatorEdited: Boolean(item.isOperatorModified || (item as any).operatorEdited),
             operatorEditedAt: (item as any).operatorEditedAt || null,
+            ...(Array.isArray((item as any).operatorEditedFields)
+              ? { operatorEditedFields: (item as any).operatorEditedFields }
+              : {}),
             originalOcrSnapshot: item.originalOcr ? (item.originalOcr as unknown as Record<string, unknown>) : null,
             lastValidatedAt: (item as any).lastValidatedAt || null,
             validationOrigin: (item as any).validationOrigin || null,
@@ -3960,6 +5263,10 @@ export class BatchOrchestrationService {
             canonical: (item as any).canonical
           };
 
+          // Deterministic normalization of pack math, piece count bugs, multi-size assortments, and size in title
+          const normalizedOffer = normalizeOfferQuantityAndSize(offer);
+          Object.assign(offer, normalizedOffer);
+
           // Dynamic non-destructive reassessment so cached extracts immediately inherit updated
           // currency/pack/conflict rules without mutating raw extraction artifacts on disk.
           const sanitizedExistingConflicts = (offer.conflictCodes || []).filter(
@@ -3990,20 +5297,43 @@ export class BatchOrchestrationService {
           if (dynamicReval.imageSubjectScope !== undefined && dynamicReval.imageSubjectScope !== null) {
             offer.imageSubjectScope = dynamicReval.imageSubjectScope;
           }
+          if (dynamicReval.isValid) {
+            offer.v3RetentionMode = dynamicReval.v3RetentionMode;
+            (offer as any).parent_offer_retention_mode = dynamicReval.v3RetentionMode;
+            if ((offer.canonical as any)?.reconciled_v3) {
+              (offer.canonical as any).reconciled_v3.parent_offer_retention_mode = dynamicReval.v3RetentionMode;
+            }
+            if ((offer.canonical as any)?.parent_offer_retention_mode) {
+              (offer.canonical as any).parent_offer_retention_mode = dynamicReval.v3RetentionMode;
+            }
+            if ((offer.canonical as any)?.quality) {
+              (offer.canonical as any).quality.reason_codes = [];
+            }
+          }
 
           // Auto-select product_thumb_crop.webp as default consumer image when single-SKU & safe,
           // while strictly blocking multi-variant / assortment crops (e.g. Ditalini / Barilla).
           const prop = matchingManifest?.proposals?.[batchOfferKey] ?? null;
           const imgApp = matchingManifest?.consumerImageApprovals?.[batchOfferKey] ?? null;
           const fallbackCatalogImg = prop?.matchedProduct?.imageUrl ?? null;
+          const isDecomposedChild =
+            offer.decomposedChildIndex != null ||
+            Boolean((item as any).parentSourceOfferId && offer.sourceOfferId && offer.sourceOfferId !== (item as any).parentSourceOfferId) ||
+            offer.v3RetentionMode === 'reconciled_single_sku' ||
+            dynamicReval.v3RetentionMode === 'reconciled_single_sku';
           const isAssortment =
             offer.assortment_status === 'unsplit_assortment' ||
             offer.assortment_status === 'assorted' ||
             offer.assortment_status === 'explicit_assortment' ||
             offer.assortment_status === 'multiple_variants' ||
             dynamicReval.v3RetentionMode === 'unsplit_assortment' ||
-            offer.v3RetentionMode === 'decomposed_shared_promo_parent' ||
+            (!isDecomposedChild && offer.v3RetentionMode === 'decomposed_shared_promo_parent') ||
             /assorted|متنوع/i.test(`${offer.titleEn} ${offer.titleAr}`);
+          const preserveRepresentativeScope =
+            (item as any).imageSubjectScope === 'representative_assortment' ||
+            (isDecomposedChild &&
+              dynamicReval.imageSubjectScope !== 'product_package' &&
+              offer.imageSubjectScope === 'representative_assortment');
 
           const hasUnsafeImageConflict = offer.conflictCodes.some(
             (c) => c === 'TEXT_VS_IMAGE_CONFLICT' || c === 'UNLABELED_SWATCH_OR_BOTTLE_VARIANTS'
@@ -4038,7 +5368,13 @@ export class BatchOrchestrationService {
             }
           }
 
-          offer.selectedImageSource = (item as any).selectedImageSource || (validProductCrop ? 'product_thumb' : 'none');
+          const itemImgSource = (item as any).selectedImageSource;
+          offer.selectedImageSource =
+            itemImgSource && itemImgSource !== 'none'
+              ? itemImgSource
+              : validProductCrop
+                ? 'product_thumb'
+                : 'none';
 
           if (imgApp?.status === 'rejected' || (item as any).consumerImageApprovalStatus === 'rejected') {
             offer.consumerProductImagePath = null;
@@ -4081,7 +5417,8 @@ export class BatchOrchestrationService {
             offer.consumerProductImagePath = effectiveProductCrop;
             offer.consumerImageApprovalStatus = 'approved_generated_crop';
             offer.approvedConsumerImageRightsBasis = 'generated_product_crop';
-            offer.imageSubjectScope = isAssortment ? 'representative_assortment' : 'product_package';
+            offer.imageSubjectScope =
+              isAssortment || preserveRepresentativeScope ? 'representative_assortment' : 'product_package';
             offer.selectedImageSource = 'product_thumb';
             offer.existingCatalogProductImageUrl = fallbackCatalogImg;
           } else if (!hasUnsafeImageConflict && !requiresDerivedCropConfirm && validProductCrop) {
@@ -4090,7 +5427,7 @@ export class BatchOrchestrationService {
             offer.consumerImageApprovalStatus = 'approved_generated_crop';
             offer.approvedConsumerImageRightsBasis = 'generated_product_crop';
             offer.imageSubjectScope =
-              isAssortment || offer.assortment_status === 'visual_multiple_variants'
+              isAssortment || preserveRepresentativeScope || offer.assortment_status === 'visual_multiple_variants'
                 ? 'representative_assortment'
                 : 'product_package';
             offer.selectedImageSource = 'product_thumb';
@@ -4173,6 +5510,15 @@ export class BatchOrchestrationService {
                 confirmedMeta?.retailer?.resolvedNameEn ||
                 confirmedMeta?.retailer?.detectedName ||
                 null;
+              const resolvedSupermarketNameAr =
+                leaflet.metadata.supermarketNameAr ??
+                confirmedMeta?.retailer?.resolvedNameAr ??
+                trustedCtx.supermarket_name_ar ??
+                null;
+              const resolvedRetailerPending =
+                typeof leaflet.metadata.retailerPendingCatalogCreation === 'boolean'
+                  ? leaflet.metadata.retailerPendingCatalogCreation
+                  : confirmedMeta?.retailer?.pendingCatalogCreation;
               const resolvedLocationScope =
                 leaflet.metadata.locationScope ||
                 confirmedMeta?.locationScope ||
@@ -4219,6 +5565,10 @@ export class BatchOrchestrationService {
 
                 supermarketId: resolvedSupermarketId,
                 supermarketName: resolvedSupermarketName,
+                supermarketNameAr: resolvedSupermarketNameAr,
+                ...(typeof resolvedRetailerPending === 'boolean'
+                  ? { retailerPendingCatalogCreation: resolvedRetailerPending }
+                  : {}),
                 locationScope: resolvedLocationScope,
                 locationLabel: resolvedLocationLabel,
                 cityId: resolvedCityId,
@@ -4255,6 +5605,8 @@ export class BatchOrchestrationService {
                 total_content_value: canonical.package?.total_content_value ?? canonical.content?.total_content_value ?? null,
                 total_content_unit: canonical.package?.total_content_unit ?? canonical.content?.total_content_unit ?? null,
                 free_units_text: canonical.package?.free_units_text || null,
+                factory_bonus_paid_qty: canonical.package?.factory_bonus_paid_qty ?? null,
+                factory_bonus_free_qty: canonical.package?.factory_bonus_free_qty ?? null,
                 customer_limit:
                   canonical.pricing?.customer_limit ??
                   canonical.promotion?.customer_limit ??
@@ -4262,6 +5614,12 @@ export class BatchOrchestrationService {
                   null,
                 promotion_mechanic: canonical.promotion?.mechanic || null,
                 promo_condition_quantity:
+                  typeof canonical.promotion?.promo_condition_quantity === 'number'
+                    ? canonical.promotion.promo_condition_quantity
+                    : typeof canonical.promotion?.bundle_quantity === 'number'
+                      ? canonical.promotion.bundle_quantity
+                      : null,
+                retailer_checkout_multibuy_qty:
                   typeof canonical.promotion?.promo_condition_quantity === 'number'
                     ? canonical.promotion.promo_condition_quantity
                     : typeof canonical.promotion?.bundle_quantity === 'number'

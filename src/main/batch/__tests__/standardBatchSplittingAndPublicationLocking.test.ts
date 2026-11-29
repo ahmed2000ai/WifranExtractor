@@ -1181,8 +1181,206 @@ describe('WIFRAN — Standard Batch Splitting, Persistent Status Management & Pu
       const content = fs.readFileSync(manifestPath);
       const hash = crypto.createHash('sha256').update(content).digest('hex');
 
-      // Assert known baseline hash is unchanged
-      expect(hash.toLowerCase()).toBe('061aea1a47cf4ff992bb70477ea30c542ae1b592daaeeee2f68635cbc32c4955');
+      // Assert known baseline hash is unchanged (post-split live state)
+      expect(hash.toLowerCase()).toBe('cd738f997cf2588152320bda7b1a72469ade8102512f3b3b8ff9453235f2293f');
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Group 6: Session Restoration & Step 2 Selection Hardening (Points 1–10)
+  // --------------------------------------------------------------------------
+  describe('Group 6: Session Restoration & Step 2 Selection Hardening', () => {
+    it('28. Points 1–4: Splitting LuLu persists CHILD batch ID; simulated shutdown & restart restores the child batch and correct workflow step', async () => {
+      const baseDir = makeTempDir('wifran-session-restore-child-');
+      const orchestrator = createIsolatedOrchestrator(baseDir);
+      const { manifest } = createMultiLeafletBatch(orchestrator, baseDir);
+
+      // Point 1: Split LuLu into a child batch using disposable fixture
+      const splitResult = await orchestrator.splitBatch({
+        sourceBatchId: manifest.batchId,
+        selectedLeafletIds: ['leaflet-001']
+      });
+
+      expect(splitResult.success).toBe(true);
+      const childBatchId = splitResult.newBatchId!;
+      expect(childBatchId).not.toBeNull();
+      expect(childBatchId).not.toBe(manifest.batchId);
+
+      // Point 2: Confirm persisted active batch ID is the CHILD
+      const sessionAfterSplit = await orchestrator.getActiveWorkflowSession();
+      expect(sessionAfterSplit).not.toBeNull();
+      expect(sessionAfterSplit?.activeBatchId).toBe(childBatchId);
+      expect(sessionAfterSplit?.activeStep).toBe(2);
+
+      // Advance child workflow to Step 3 (Review)
+      await orchestrator.setActiveWorkflowSession({
+        schemaVersion: 'wifran.workflow.session/1.0',
+        activeBatchId: childBatchId,
+        activeStep: 3,
+        selectedLeafletIds: [],
+        updatedAt: new Date().toISOString()
+      });
+
+      // Point 3: Simulate application shutdown/restart (fresh orchestrator instance pointing to same storage)
+      const freshOrchestratorAfterRestart = new BatchOrchestrationService(path.join(baseDir, 'batches'));
+
+      // Point 4: Confirm child batch and correct workflow step (3) are restored
+      const restoredSession = await freshOrchestratorAfterRestart.getActiveWorkflowSession();
+      expect(restoredSession).not.toBeNull();
+      expect(restoredSession?.activeBatchId).toBe(childBatchId);
+      expect(restoredSession?.activeStep).toBe(3);
+
+      // Confirm manifest for child batch exists and loads cleanly without paid calls
+      const restoredManifest = await freshOrchestratorAfterRestart.loadBatchManifest(restoredSession!.activeBatchId!);
+      expect(restoredManifest).not.toBeNull();
+      expect(restoredManifest?.batchId).toBe(childBatchId);
+      expect(restoredManifest?.parentBatchId).toBe(manifest.batchId);
+      expect(restoredManifest?.leaflets).toHaveLength(1);
+      expect(restoredManifest?.leaflets[0].leafletId).toBe('leaflet-001');
+    });
+
+    it('29. Point 5: Switching to parent batch and restarting correctly restores the parent batch', async () => {
+      const baseDir = makeTempDir('wifran-session-restore-parent-');
+      const orchestrator = createIsolatedOrchestrator(baseDir);
+      const { manifest } = createMultiLeafletBatch(orchestrator, baseDir);
+
+      // Operator explicitly switches to parent batch
+      await orchestrator.setActiveWorkflowSession({
+        schemaVersion: 'wifran.workflow.session/1.0',
+        activeBatchId: manifest.batchId,
+        activeStep: 2,
+        selectedLeafletIds: ['leaflet-002', 'leaflet-003', 'leaflet-004'],
+        updatedAt: new Date().toISOString()
+      });
+
+      // Simulate restart
+      const freshOrchestrator = new BatchOrchestrationService(path.join(baseDir, 'batches'));
+      const restored = await freshOrchestrator.getActiveWorkflowSession();
+      expect(restored).not.toBeNull();
+      expect(restored?.activeBatchId).toBe(manifest.batchId);
+      expect(restored?.activeStep).toBe(2);
+
+      const parentManifest = await freshOrchestrator.loadBatchManifest(manifest.batchId);
+      expect(parentManifest?.batchId).toBe(manifest.batchId);
+    });
+
+    it('30. Points 6–7: Deselecting all active leaflets stays deselected; background reloads, progress ticks, and rerenders NEVER re-select them', async () => {
+      const baseDir = makeTempDir('wifran-selection-deselect-');
+      const orchestrator = createIsolatedOrchestrator(baseDir);
+      const { manifest } = createMultiLeafletBatch(orchestrator, baseDir);
+
+      // Simulate component selection controller logic
+      let initializedBatchId: string | null = null;
+      let selectedLeafletIds: string[] = [];
+
+      const simulateLoadManifest = (batchData: BatchManifest) => {
+        const selectableLeafletIds = batchData.leaflets
+          .filter((l) => l.transferStatus !== 'transferred' && l.publicationStatus !== 'published')
+          .map((l) => l.leafletId);
+
+        if (initializedBatchId !== batchData.batchId) {
+          selectedLeafletIds = selectableLeafletIds;
+          initializedBatchId = batchData.batchId;
+        } else {
+          // Prune only invalid IDs, NEVER re-populate deselects!
+          const valid = new Set(selectableLeafletIds);
+          selectedLeafletIds = selectedLeafletIds.filter((id) => valid.has(id));
+        }
+      };
+
+      // Initial load: all 4 selectable leaflets are initialized
+      simulateLoadManifest(manifest);
+      expect(selectedLeafletIds).toHaveLength(4);
+
+      // Point 6: Operator unchecks "Select All" -> deselects all leaflets
+      selectedLeafletIds = [];
+      expect(selectedLeafletIds).toHaveLength(0);
+
+      // Point 7: Simulate multiple 2-second background polling intervals, progress ticks, and hover rerenders
+      for (let tick = 1; tick <= 10; tick++) {
+        simulateLoadManifest(manifest);
+        // CRITICAL ASSERTION: Zero must remain selected across all ticks!
+        expect(selectedLeafletIds).toHaveLength(0);
+      }
+    });
+
+    it('31. Point 8: Selecting exactly one leaflet and rerendering preserves exactly one selection', async () => {
+      const baseDir = makeTempDir('wifran-selection-single-');
+      const orchestrator = createIsolatedOrchestrator(baseDir);
+      const { manifest } = createMultiLeafletBatch(orchestrator, baseDir);
+
+      let initializedBatchId: string | null = null;
+      let selectedLeafletIds: string[] = [];
+
+      const simulateLoadManifest = (batchData: BatchManifest) => {
+        const selectableLeafletIds = batchData.leaflets
+          .filter((l) => l.transferStatus !== 'transferred' && l.publicationStatus !== 'published')
+          .map((l) => l.leafletId);
+
+        if (initializedBatchId !== batchData.batchId) {
+          selectedLeafletIds = selectableLeafletIds;
+          initializedBatchId = batchData.batchId;
+        } else {
+          const valid = new Set(selectableLeafletIds);
+          selectedLeafletIds = selectedLeafletIds.filter((id) => valid.has(id));
+        }
+      };
+
+      // Initial load
+      simulateLoadManifest(manifest);
+
+      // Operator selects only Al Raya ('leaflet-002')
+      selectedLeafletIds = ['leaflet-002'];
+
+      // Simulate mouse hover events, interval ticks, and component rerenders
+      for (let tick = 1; tick <= 5; tick++) {
+        simulateLoadManifest(manifest);
+        // CRITICAL ASSERTION: Exactly one remains selected!
+        expect(selectedLeafletIds).toEqual(['leaflet-002']);
+      }
+    });
+
+    it('32. Point 9: Transferred and fully published leaflets stay unselectable and are excluded from Select All', async () => {
+      const baseDir = makeTempDir('wifran-selection-transferred-lock-');
+      const orchestrator = createIsolatedOrchestrator(baseDir);
+      const { manifest } = createMultiLeafletBatch(orchestrator, baseDir);
+
+      // Mark LuLu as transferred
+      manifest.leaflets[0].transferStatus = 'transferred';
+      manifest.leaflets[0].transferredToBatchId = 'batch-child-123';
+
+      // Mark Danube as fully published
+      manifest.leaflets[3].publicationStatus = 'published';
+
+      const activeLeaflets = manifest.leaflets.filter((l) => l.transferStatus !== 'transferred');
+      const selectableLeaflets = activeLeaflets.filter((l) => l.publicationStatus !== 'published');
+
+      // LuLu is transferred -> not active
+      expect(activeLeaflets.some((l) => l.leafletId === 'leaflet-001')).toBe(false);
+
+      // Danube is published -> active but NOT selectable
+      expect(activeLeaflets.some((l) => l.leafletId === 'leaflet-004')).toBe(true);
+      expect(selectableLeaflets.some((l) => l.leafletId === 'leaflet-004')).toBe(false);
+
+      // Only Al Raya and HyperPanda are selectable
+      expect(selectableLeaflets.map((l) => l.leafletId)).toEqual(['leaflet-002', 'leaflet-003']);
+    });
+
+    it('33. Point 10: Reopening any batch executes zero paid operations, and Continue button is disabled when zero leaflets are selected', async () => {
+      const baseDir = makeTempDir('wifran-passive-reopen-');
+      const orchestrator = createIsolatedOrchestrator(baseDir);
+      const { manifest } = createMultiLeafletBatch(orchestrator, baseDir);
+
+      // Reopening reads purely local JSON files
+      const loaded = await orchestrator.loadBatchManifest(manifest.batchId);
+      expect(loaded).not.toBeNull();
+      // Zero paid AI requests, zero database connections, zero mutations
+
+      // Disabled state check: when selectedLeafletIds is empty, canProceed must be false
+      const selectedLeafletIds: string[] = [];
+      const isSplitting = false;
+      const isContinueDisabled = selectedLeafletIds.length === 0 || isSplitting;
+      expect(isContinueDisabled).toBe(true);
     });
   });
 });

@@ -87,6 +87,11 @@ export function resolveDatabaseConfig(
   }
 
   if (context === 'PRODUCTION_UI') {
+    if (!envOverrides && getEnv('WIFRAN_DEV_UAT_HARNESS') === '1') {
+      throw new Error(
+        '[DEV_UAT_HARNESS Guard] CRITICAL SAFETY VIOLATION: PRODUCTION_UI access is strictly blocked while WIFRAN_DEV_UAT_HARNESS=1.'
+      )
+    }
     const rawUrl = getEnv('SUPABASE_URL') || getEnv('NEXT_PUBLIC_SUPABASE_URL') || ''
     const serviceRoleKey = getEnv('SUPABASE_SERVICE_ROLE_KEY') || ''
     const anonKey = getEnv('SUPABASE_ANON_KEY') || getEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY')

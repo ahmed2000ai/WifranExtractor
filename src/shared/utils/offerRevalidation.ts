@@ -1,5 +1,6 @@
 import type { LeafletMetadataScope } from '../types/batchExtraction'
 import { detectItemDomainFromTitle } from './priceAndUnitNormalizer'
+import { validateOfferQuantityConsistency } from './quantityConsistency'
 import {
   assessOfferQuantitySemanticsConflict,
   isFragmentedOrInvalidTitle,
@@ -140,12 +141,18 @@ export function detectEnArUnitVolumeConflict(params: {
         const matchesTotal = maxTotal > 0 && Math.abs(enM.totalValue - arM.totalValue) / maxTotal <= 0.05
         if (!matchesEach && !matchesTotal) return false
         if (!structured || isExplicitAssorted) return true
+
+        const sumMeasures = enMeasures.reduce((acc, m) => acc + (m.unit === structured.unit ? m.value : 0), 0)
+        const isSumMatch = sumMeasures > 0 && Math.abs(sumMeasures - structured.value) / Math.max(sumMeasures, structured.value) <= 0.05
+
         return (
-          enM.unit === structured.unit &&
-          Math.abs(enM.value - structured.value) / Math.max(enM.value, structured.value) <= 0.05
+          (enM.unit === structured.unit &&
+            Math.abs(enM.value - structured.value) / Math.max(enM.value, structured.value) <= 0.05) ||
+          isSumMatch
         )
       })
       if (!hasAgreeingPair) {
+        if (isExplicitAssorted) return null
         const { enM, arM } = sameDimPairs[0]
         return `EN measurement "${enM.rawText}" (${formatMeasure(enM)}) conflicts with Arabic measurement "${arM.rawText}" (${formatMeasure(arM)}).`
       }
@@ -155,7 +162,9 @@ export function detectEnArUnitVolumeConflict(params: {
 
     const en0 = enMeasures[0]
     const ar0 = arMeasures[0]
-    if (en0.unit !== ar0.unit) {
+    const isGramsMlEquiv = (en0.unit === 'g' && ar0.unit === 'ml') || (en0.unit === 'ml' && ar0.unit === 'g')
+    const isEquivValue = Math.abs(en0.value - ar0.value) / Math.max(en0.value, ar0.value) <= 0.05
+    if (en0.unit !== ar0.unit && !(isGramsMlEquiv && isEquivValue) && !isExplicitAssorted) {
       return `EN measurement "${en0.rawText}" (${formatMeasure(en0)}) conflicts with Arabic measurement "${ar0.rawText}" (${formatMeasure(ar0)}).`
     }
   }
@@ -164,13 +173,18 @@ export function detectEnArUnitVolumeConflict(params: {
     const allMeasures = [...enMeasures, ...arMeasures]
     const sameDimMeasures = allMeasures.filter((m) => m.unit === structured.unit)
     const measuresToCheck = sameDimMeasures.length > 0 ? sameDimMeasures : allMeasures
-    for (const m of measuresToCheck) {
-      if (m.unit !== structured.unit) {
-        return `Title measurement "${m.rawText}" (${formatMeasure(m)}) conflicts with structured size ${structured.rawText} (${structured.value}${structured.unit}).`
-      }
-      const maxVal = Math.max(m.value, structured.value)
-      if (maxVal > 0 && Math.abs(m.value - structured.value) / maxVal > 0.05) {
-        return `Title measurement "${m.rawText}" (${formatMeasure(m)}) conflicts with structured size ${structured.rawText} (${structured.value}${structured.unit}).`
+    const sumSameDim = sameDimMeasures.reduce((acc, m) => acc + m.value, 0)
+    const isSumMatch = sumSameDim > 0 && Math.abs(sumSameDim - structured.value) / Math.max(sumSameDim, structured.value) <= 0.05
+
+    if (!isSumMatch) {
+      for (const m of measuresToCheck) {
+        if (m.unit !== structured.unit) {
+          return `Title measurement "${m.rawText}" (${formatMeasure(m)}) conflicts with structured size ${structured.rawText} (${structured.value}${structured.unit}).`
+        }
+        const maxVal = Math.max(m.value, structured.value)
+        if (maxVal > 0 && Math.abs(m.value - structured.value) / maxVal > 0.05) {
+          return `Title measurement "${m.rawText}" (${formatMeasure(m)}) conflicts with structured size ${structured.rawText} (${structured.value}${structured.unit}).`
+        }
       }
     }
   }
@@ -198,6 +212,162 @@ export function normalizeAssortedTitle(title: string, lang: 'en' | 'ar'): string
     }
     return `${trimmed} — متنوع`
   }
+}
+
+/**
+ * Deterministically normalizes offer quantity, size, multipack math, and assortment fields.
+ * Preserves operator-modified offers without altering operator choices.
+ */
+export function normalizeOfferQuantityAndSize<T extends Record<string, any>>(item: T): T {
+  if (!item || item.isOperatorModified || item.operatorEdited) {
+    return item
+  }
+  const out: Record<string, any> = { ...item }
+  const titleEn = String(out.titleEn || '')
+  const titleAr = String(out.titleAr || '')
+  const titleCombined = normalizeArabicDigits(`${titleEn} ${titleAr}`)
+
+  // 1. Squared piece count bug:
+  // When an offer states a piece count (e.g. 12 PCS or 3 Pc Set or 6s), the extraction
+  // occasionally sets inner_pack_count: 12 AND each_size_value: 12, each_size_unit: 'pcs',
+  // resulting in 12 x 12 pcs = 144 pcs.
+  if (
+    typeof out.inner_pack_count === 'number' &&
+    out.inner_pack_count > 1 &&
+    out.inner_pack_count === out.each_size_value &&
+    (out.each_size_unit === 'pcs' || out.each_size_unit === 'piece' || out.each_size_unit === 'حبة')
+  ) {
+    const hasNxNInTitle = new RegExp(`\\b${out.inner_pack_count}\\s*x\\s*${out.inner_pack_count}\\b`, 'i').test(titleCombined)
+    if (!hasNxNInTitle) {
+      out.inner_pack_count = 1
+      out.total_content_value = out.each_size_value
+      out.total_content_unit = out.each_size_unit
+      out.sale_unit_type = 'pack'
+    }
+  }
+
+  // Also catch simple N pcs where total_content_value got squared
+  const simplePcsMatch = titleCombined.match(/\b(\d+)\s*(?:pcs|pc\s*set|pieces|حبة|قطع|حبات)\b/i)
+  if (
+    simplePcsMatch &&
+    typeof out.inner_pack_count === 'number' &&
+    out.inner_pack_count > 1 &&
+    typeof out.each_size_value === 'number' &&
+    out.each_size_value > 1 &&
+    (out.each_size_unit === 'pcs' || out.each_size_unit === 'piece' || out.each_size_unit === 'حبة')
+  ) {
+    const titlePcs = Number(simplePcsMatch[1])
+    if ((out.inner_pack_count === titlePcs && out.each_size_value === titlePcs) || out.total_content_value === titlePcs * titlePcs) {
+      out.inner_pack_count = 1
+      out.each_size_value = titlePcs
+      out.each_size_unit = 'pcs'
+      out.total_content_value = titlePcs
+      out.total_content_unit = 'pcs'
+      out.sale_unit_type = 'pack'
+    }
+  }
+
+  // 2. Multi-size assortments: e.g. "50/60ml", "260/300/325gm", "44s/60s/68s/80s"
+  const multiSizeMatch = titleCombined.match(
+    /\b(\d+(?:\.\d+)?(?:\s*[\/\\,]\s*\d+(?:\.\d+)?)+)\s*(ml|l|ltr|g|gm|gms|kg|s|pcs|حبة|مل|جم|غ|كجم)?\b/i
+  )
+  if (multiSizeMatch) {
+    const rawMultiStr = multiSizeMatch[0].trim()
+    out.assortment_status = 'unsplit_assortment'
+    if (!out.sizeOrWeight) {
+      out.sizeOrWeight = rawMultiStr
+    }
+    if (out.titleEn && !/assorted/i.test(out.titleEn)) {
+      out.titleEn = normalizeAssortedTitle(out.titleEn, 'en')
+    }
+    if (out.titleAr && !/متنوع/u.test(out.titleAr)) {
+      out.titleAr = normalizeAssortedTitle(out.titleAr, 'ar')
+    }
+    out.unit_price = null
+    out.unit_price_unit = null
+    out.informational_inner_unit_price = null
+    out.display_unit_price_label_ar = null
+    out.display_unit_price_label_en = null
+  }
+
+  // 3. Count items (wipes, tea bags, capsules, etc.)
+  const countMatch = titleCombined.match(
+    /\b(\d+)\s*(?:wipes|wet\s*wipes|tea\s*bags|teabags|bags|capsules|مناديل|أكياس|كبسولات|كبسولة|منديل)\b/i
+  )
+  if (countMatch && (!out.each_size_value || Number(out.each_size_value) <= 0)) {
+    const countVal = Number(countMatch[1])
+    if (Number.isFinite(countVal) && countVal > 0) {
+      out.inner_pack_count = out.inner_pack_count || 1
+      out.each_size_value = countVal
+      out.each_size_unit = 'pcs'
+      out.total_content_value = (out.inner_pack_count || 1) * countVal
+      out.total_content_unit = 'pcs'
+      out.sale_unit_type = out.sale_unit_type || 'pack'
+      if (!out.sizeOrWeight) {
+        out.sizeOrWeight = countMatch[0].trim()
+      }
+    }
+  }
+
+  // 4. Multipack reconciliation (N x Size): e.g. "12x34g", "6x540g", "3x350g", "2x100pcs"
+  const nxMatch = titleCombined.match(
+    /\b(\d+)\s*x\s*(\d+(?:\.\d+)?)\s*(g|gm|gms|gram|grams|kg|ml|l|ltr|pcs|جم|جرام|كجم|مل|لتر|حبة)\b/i
+  )
+  if (nxMatch) {
+    const packCount = Number(nxMatch[1])
+    const sizeVal = Number(nxMatch[2])
+    const rawUnit = nxMatch[3].toLowerCase()
+    let normUnit = rawUnit
+    if (['g', 'gm', 'gms', 'gram', 'grams', 'جم', 'جرام'].includes(rawUnit)) normUnit = 'g'
+    else if (['kg', 'كجم'].includes(rawUnit)) normUnit = 'kg'
+    else if (['ml', 'مل'].includes(rawUnit)) normUnit = 'ml'
+    else if (['l', 'ltr', 'لتر'].includes(rawUnit)) normUnit = 'l'
+    else if (['pcs', 'حبة'].includes(rawUnit)) normUnit = 'pcs'
+
+    if (Number.isFinite(packCount) && packCount > 0 && Number.isFinite(sizeVal) && sizeVal > 0) {
+      out.inner_pack_count = packCount
+      out.each_size_value = sizeVal
+      out.each_size_unit = normUnit
+      out.total_content_value = packCount * sizeVal
+      out.total_content_unit = normUnit
+      out.sale_unit_type = 'pack'
+      if (Array.isArray(out.conflictCodes)) {
+        out.conflictCodes = out.conflictCodes.filter((c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT')
+      }
+      if (Array.isArray(out.quarantineReasons)) {
+        out.quarantineReasons = out.quarantineReasons.filter((c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT')
+      }
+    }
+  }
+
+  // 5. Explicit single size in title if size is missing (missing unit size recovery)
+  if ((!out.each_size_value || Number(out.each_size_value) <= 0) && !multiSizeMatch && !countMatch) {
+    const singleSizeMatch = titleCombined.match(
+      /\b(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|gram|grams|l|ltr|litre|liter|ml|كجم|جم|جرام|لتر|مل)\b/i
+    )
+    if (singleSizeMatch) {
+      const val = Number(singleSizeMatch[1])
+      const rawUnit = singleSizeMatch[2].toLowerCase()
+      let normUnit: string = rawUnit
+      if (['g', 'gm', 'gms', 'gram', 'grams', 'جم', 'جرام'].includes(rawUnit)) normUnit = 'g'
+      else if (['kg', 'كجم'].includes(rawUnit)) normUnit = 'kg'
+      else if (['ml', 'مل'].includes(rawUnit)) normUnit = 'ml'
+      else if (['l', 'ltr', 'litre', 'liter', 'لتر'].includes(rawUnit)) normUnit = 'l'
+
+      if (Number.isFinite(val) && val > 0) {
+        out.each_size_value = val
+        out.each_size_unit = normUnit
+        out.inner_pack_count = out.inner_pack_count || 1
+        out.total_content_value = (out.inner_pack_count || 1) * val
+        out.total_content_unit = normUnit
+        if (!out.sizeOrWeight) {
+          out.sizeOrWeight = `${val}${normUnit}`
+        }
+      }
+    }
+  }
+
+  return out as T
 }
 
 export function revalidateOfferItem(params: {
@@ -233,10 +403,6 @@ export function revalidateOfferItem(params: {
       categoryHint: category
     }
   )
-  if (domain !== 'grocery' && domain !== 'household' && domain !== 'personal_care') {
-    quarantineReasons.push('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
-    blockingErrors.push(`Offer domain '${domain}' is outside default grocery consumer scope.`)
-  }
 
   if (isFragmentedOrInvalidTitle(titleEn, titleAr)) {
     quarantineReasons.push('FRAGMENTED_OR_MISSING_TITLE')
@@ -259,20 +425,42 @@ export function revalidateOfferItem(params: {
     }
   }
 
-  // Size / weight sufficiency (weighted loose items allowed without fixed unit size)
+  // Size / weight sufficiency (weighted loose items allowed without fixed unit size;
+  // item-priced merchandise, non-grocery goods, and packaged items with established sale unit 'piece' / 'pack' and valid price are size-optional for non-catalog publication)
   const saleUnit = String(item.sale_unit_type || '').toLowerCase()
   const isWeighted = saleUnit === 'kg' || saleUnit === 'weighted'
+  const domainStr = String(domain || '')
+  const isNonGroceryMerchandise =
+    domainStr === 'electronics' ||
+    domainStr === 'appliance' ||
+    domainStr === 'textiles_home' ||
+    domainStr === 'other_non_grocery' ||
+    category === 'non-grocery' ||
+    /\b(?:smart\s*tv|television|microwave|air\s*fryer|vacuum|blender|food\s*processor|kettle(?!\s*(?:cooked|chips?|crisps?))|iron|heater|washing\s*machine|refrigerator|freezer|laptop|tablet|smartphone|luggage|blanket|cookware|pan|pot|pillow|bedsheet|towel)\b/i.test(
+      `${titleEn} ${titleAr}`
+    )
+  const hasEstablishedSaleUnit =
+    (saleUnit === 'piece' || saleUnit === 'pack' || saleUnit === '' || isNonGroceryMerchandise) &&
+    Number.isFinite(promoPrice) &&
+    promoPrice > 0
   const hasSize =
     (typeof item.each_size_value === 'number' && Number.isFinite(item.each_size_value) && item.each_size_value > 0 && Boolean(item.each_size_unit)) ||
     (typeof item.total_content_value === 'number' && Number.isFinite(item.total_content_value) && item.total_content_value > 0 && Boolean(item.total_content_unit)) ||
-    isWeighted
+    isWeighted ||
+    (isExplicitAssorted && Boolean(item.sizeOrWeight))
   if (!hasSize) {
-    quarantineReasons.push('MISSING_UNIT_SIZE')
-    blockingErrors.push('Size value and unit (e.g., 400g, 1.5l, or kg) are required.')
+    if (hasEstablishedSaleUnit) {
+      warnings.push(
+        'Net unit size/weight is unspecified; offer is eligible for size-optional non-catalog publication without unit comparison.'
+      )
+    } else {
+      quarantineReasons.push('MISSING_UNIT_SIZE')
+      blockingErrors.push('Size value and unit (e.g., 400g, 1.5l, or kg) are required.')
+    }
   }
 
   if (!brand && !isWeighted) {
-    warnings.push('Brand name is missing; verify catalog or non-catalog brand identity.')
+    // Missing brand alone stays non-blocking and does not emit an actionable warning unless conflicting brand evidence exists
   }
 
   // EN vs AR weight/volume check
@@ -332,6 +520,27 @@ export function revalidateOfferItem(params: {
     }
   }
 
+  // Internal quantity consistency check (catches contradictory pack count vs total content)
+  const internalQty = validateOfferQuantityConsistency({
+    inner_pack_count: item.inner_pack_count ?? null,
+    each_size_value: item.each_size_value ?? null,
+    each_size_unit: item.each_size_unit ?? null,
+    total_content_value: item.total_content_value ?? null,
+    total_content_unit: item.total_content_unit ?? null,
+    sale_unit_type: item.sale_unit_type ?? null,
+    sizeOrWeight: item.sizeOrWeight ?? null,
+    quantity_semantics: (item as any).quantity_semantics ?? null,
+    assortment_status: item.assortment_status ?? null,
+    is_per_weight_pricing: (item as any).is_per_weight_pricing ?? null
+  })
+  if (!internalQty.isValid) {
+    const code = internalQty.code || 'CONTRADICTORY_QUANTITY_FIELDS'
+    if (!nextConflicts.includes(code)) nextConflicts.push(code)
+    if (!quarantineReasons.includes('FACT_OR_PROMO_CONFLICT')) quarantineReasons.push('FACT_OR_PROMO_CONFLICT')
+    if (!quarantineReasons.includes(code)) quarantineReasons.push(code)
+    blockingErrors.push(internalQty.reason || 'Contradictory quantity or pack fields.')
+  }
+
   // Assortment ambiguity check
   const isAmbiguousAssortment =
     !isExplicitAssorted &&
@@ -345,11 +554,22 @@ export function revalidateOfferItem(params: {
   }
 
   // Carry over other unconfirmed extraction-time conflicts until explicitly resolved after fixing facts
+  const isUntouchedOperatorItem = !(item.isOperatorModified || item.operatorEdited || confirmConflictResolution)
   for (const code of existingConflicts) {
     if (
-      code === 'SINGLE_DAY_OFFER_EXCEPTION' ||
       code === 'EN_AR_WEIGHT_VOLUME_CONFLICT' ||
-      code === 'EN_AR_PACK_COUNT_CONFLICT' ||
+      code === 'EN_AR_PACK_COUNT_CONFLICT'
+    ) {
+      if (isUntouchedOperatorItem) {
+        if (!nextConflicts.includes(code)) nextConflicts.push(code)
+        if (!quarantineReasons.includes('FACT_OR_PROMO_CONFLICT')) quarantineReasons.push('FACT_OR_PROMO_CONFLICT')
+        if (!quarantineReasons.includes(code)) quarantineReasons.push(code)
+        blockingErrors.push(`Extraction conflict ${code} requires operator inspection and confirmation after verifying package sizes.`)
+      }
+      continue
+    }
+    if (
+      code === 'SINGLE_DAY_OFFER_EXCEPTION' ||
       code === 'CURRENCY_UNVERIFIED_OR_CONFLICT' ||
       code === 'PROMO_QTY_VS_MFG_PACK_CONFLICT' ||
       (isExplicitAssorted &&
@@ -389,8 +609,14 @@ export function revalidateOfferItem(params: {
     'WEIGHT_RANGE_UNPAIRED'
   ])
 
-  // Suppress per-unit pricing on mixed-size assortment
-  if (isExplicitAssorted) {
+  // Grocery-only commercial unit pricing policy + mixed-size assortment suppression
+  if (domainStr !== 'grocery') {
+    item.unit_price = null
+    item.unit_price_unit = null
+    item.informational_inner_unit_price = null
+    item.display_unit_price_label_ar = null
+    item.display_unit_price_label_en = null
+  } else if (isExplicitAssorted) {
     const combinedSizes = `${titleEn} ${titleAr} ${item.sizeOrWeight || ''}`
     const hasMultipleSizes = /\d+(?:\.\d+)?\s*(?:ml|l|ltr|g|gm|gms|kg)\s*[\/\\,]\s*\d+(?:\.\d+)?\s*(?:ml|l|ltr|g|gm|gms|kg)/i.test(combinedSizes)
     if (hasMultipleSizes) {

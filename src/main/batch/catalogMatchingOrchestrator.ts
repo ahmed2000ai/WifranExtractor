@@ -22,6 +22,7 @@ import {
   MatchingPreflightEstimate,
   BrandGroupSummary,
   CompactCatalogCandidate,
+  TemporaryProductGroup,
   ConsumerProductImageApproval,
   NormalizedIdentityAttributes,
   OperatorDecisionStatus,
@@ -34,12 +35,17 @@ import {
   RequestExecutionStatus,
   RetryFailedPreflightSummary
 } from '../../shared/types/catalogMatching'
+import { DEFAULT_MATCHING_AI_CAP_USD } from '../../shared/types/costAccounting'
 import { UnifiedBatchOffer } from '../../shared/types/batchExtraction'
 import { BrandGroupingService, BrandGroup, DeduplicatedIdentityItem } from '../db/brandGroupingService'
 import { VerifiedMatchCacheService } from '../db/verifiedMatchCacheService'
 import { GeminiMatchingService, classifyMatchingError } from '../ocr/geminiMatchingService'
 import { getModelPricing, calculateGeminiCost } from '../ocr/geminiPricingTable'
-import { GeminiCostLedgerService, buildLedgerEntryFromProviderCall } from '../ocr/geminiCostLedgerService'
+import {
+  GeminiCostLedgerService,
+  buildLedgerEntryFromProviderCall,
+  estimateConservativeGeminiRequestCostUsd
+} from '../ocr/geminiCostLedgerService'
 import { arePackConfigsStrictlyCompatible } from '../../shared/utils/sizeCompatibility'
 import { TemporaryProductRegistry } from '../db/temporaryProductRegistry'
 import { evaluateIdentitySufficiency } from '../db/productIdentityPolicy'
@@ -112,7 +118,12 @@ export class CatalogMatchingOrchestrator {
   public getMatchingDir(batchId: string): string {
     const base =
       this.customBatchesBaseDir ||
-      join(process.cwd(), process.env.WIFRAN_OFFLINE_UAT === '1' ? 'workspaces_uat/batches' : 'Extracts/batches')
+      join(
+        process.cwd(),
+        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'workspaces_uat/batches'
+          : 'Extracts/batches'
+      )
     return join(base, batchId, 'catalog-matching')
   }
 
@@ -432,7 +443,8 @@ export class CatalogMatchingOrchestrator {
 
   public estimateSingleRequestCostUsd(
     itemCount: number,
-    _candidateCount: number = 0
+    candidateCount: number = 0,
+    model: string = 'gemini-4-hydrogen'
   ): {
     inputTokens: number
     outputTokens: number
@@ -440,32 +452,33 @@ export class CatalogMatchingOrchestrator {
     minCostUsd: number
     maxCostUsd: number
   } {
-    const rates = getModelPricing('gemini-3.8-flash', 'flex')
-    const inputTokens = 1300 + itemCount * 40
-    const outputTokens = itemCount * 15
-    const thinkingTokens = 300
+    const items = Math.max(1, itemCount)
+    const cands = Math.max(0, candidateCount)
+    const inputTokens = Math.max(1200, 900 + cands * 90 + items * 75)
+    const outputTokens = Math.min(8192, 512 + items * 220)
+    const thinkingTokens = Math.min(3072, 600 + items * 200 + cands * 20)
     const minCalc = calculateGeminiCost(
       { promptTokenCount: inputTokens, candidatesTokenCount: outputTokens, thoughtsTokenCount: 0 },
-      'gemini-3.8-flash',
+      model,
       'flex'
     )
-    const maxCalc = calculateGeminiCost(
-      {
-        promptTokenCount: inputTokens,
-        candidatesTokenCount: outputTokens,
-        thoughtsTokenCount: thinkingTokens
-      },
-      'gemini-3.8-flash',
-      'flex'
-    )
+    const conservativeMaxCostUsd = estimateConservativeGeminiRequestCostUsd({
+      modelId: model,
+      stageCategory: 'catalog_matching',
+      requestPurpose: 'catalog_matching_chunk',
+      thinkingLevel: 'MEDIUM',
+      maxOutputTokens: outputTokens,
+      estimatedInputTokens: inputTokens,
+      candidateCount: cands,
+      itemCount: items,
+      tierConfirmedAsFlex: false
+    })
     return {
       inputTokens,
       outputTokens,
       thinkingTokens,
-      minCostUsd: Number(minCalc.totalCostUsd.toFixed(6)) || Number(
-        ((inputTokens * rates.inputPerMillion + outputTokens * rates.outputPerMillion) / 1_000_000).toFixed(6)
-      ),
-      maxCostUsd: Number(maxCalc.totalCostUsd.toFixed(6))
+      minCostUsd: Number(minCalc.totalCostUsd.toFixed(6)),
+      maxCostUsd: Number(conservativeMaxCostUsd.toFixed(6))
     }
   }
 
@@ -490,7 +503,7 @@ export class CatalogMatchingOrchestrator {
       estimatedThinkingTokens += requestsForGroup * 300
     }
 
-    const rates = getModelPricing('gemini-3.8-flash', 'flex')
+    const rates = getModelPricing('gemini-4-hydrogen', 'flex')
     const minCost = (estimatedInputTokens * rates.inputPerMillion + estimatedOutputTokens * rates.outputPerMillion) / 1000000
     const maxCost = minCost + (estimatedThinkingTokens * rates.thinkingPerMillion) / 1000000
 
@@ -507,7 +520,7 @@ export class CatalogMatchingOrchestrator {
         max: Number(maxCost.toFixed(4))
       },
       executionTier: 'flex',
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-hydrogen',
       thinkingLevel: 'MEDIUM',
       modelLocation: 'global',
       budgetCapDisclaimer:
@@ -670,6 +683,11 @@ export class CatalogMatchingOrchestrator {
     totals.proposedExistingCount = propList.filter((p) => p.decision === 'existing').length
     totals.proposedTemporaryCount = propList.filter((p) => p.decision === 'temporary').length
     totals.unresolvedCount = propList.filter((p) => p.decision === 'unresolved').length
+    totals.validationWarningsCount = propList.reduce(
+      (acc, p) =>
+        acc + (p.validationIssues || []).filter((i) => i.severity === 'warning' || i.severity === 'error').length,
+      0
+    )
     this.syncRequestCounters(totals, requests)
   }
 
@@ -764,7 +782,66 @@ export class CatalogMatchingOrchestrator {
 
       for (const item of items) {
         if (item.memberOffers.every((o) => Boolean(proposals[o.batchOfferKey]))) {
-          continue
+          const itemSuff = evaluateIdentitySufficiency(
+            item.normalizedAttrs,
+            item.memberOffers[0],
+            item.normalizedAttrs.evidenceAnnotation
+          )
+          const activeCacheSvc =
+            databaseContext === 'DEVELOPMENT_TEST' ? this.devCacheService : this.cacheService
+          let needsDeterministicRefresh = false
+
+          for (const o of item.memberOffers) {
+            const existingProp = proposals[o.batchOfferKey]
+            if (!existingProp) continue
+            if (existingProp.decision === 'existing') {
+              const cand =
+                (existingProp.matchedProductId
+                  ? candidateMap.get(String(existingProp.matchedProductId))
+                  : undefined) || existingProp.matchedProduct
+              const candIncompatible = cand
+                ? !arePackConfigsStrictlyCompatible({
+                    sizeValue1: item.normalizedAttrs.eachSizeValue,
+                    sizeUnit1: item.normalizedAttrs.eachSizeUnit,
+                    packCount1: item.normalizedAttrs.manufacturerPackCount ?? item.normalizedAttrs.innerPackCount ?? 1,
+                    sizeValue2: cand.sizeValue,
+                    sizeUnit2: cand.sizeUnit,
+                    packCount2: cand.packCount
+                  }).isCompatible
+                : false
+              if (!itemSuff.isSufficient || candIncompatible) {
+                delete proposals[o.batchOfferKey]
+                needsDeterministicRefresh = true
+              }
+            } else if (
+              existingProp.operatorDecision === 'proposed' &&
+              itemSuff.isSufficient &&
+              (candidates.length > 0 ||
+                (existingProp.decision === 'unresolved' && existingProp.matchMethod !== 'gemini_medium'))
+            ) {
+              const exactNow =
+                candidates.length > 0
+                  ? this.findDeterministicCatalogCandidate(item.normalizedAttrs, candidates)
+                  : null
+              const cachedNow = activeCacheSvc.lookupVerifiedMatch(item.normalizedAttrs)
+              const cachedCandidateAvailable = Boolean(cachedNow && candidateMap.has(cachedNow.approvedProductId))
+              const staleUnresolvedDeterministic =
+                existingProp.decision === 'unresolved' &&
+                existingProp.matchMethod !== 'gemini_medium' &&
+                candidates.length === 0
+              if (exactNow || cachedCandidateAvailable || staleUnresolvedDeterministic) {
+                if (existingProp.temporaryId) {
+                  tempRegistry.detachOffer(existingProp.temporaryId, o.batchOfferKey)
+                }
+                delete proposals[o.batchOfferKey]
+                needsDeterministicRefresh = true
+              }
+            }
+          }
+
+          if (!needsDeterministicRefresh) {
+            continue
+          }
         }
 
         const sufficiency = evaluateIdentitySufficiency(
@@ -787,11 +864,18 @@ export class CatalogMatchingOrchestrator {
               temporaryId: null,
               confidence: 'low',
               matchMethod: 'deterministic',
-              validationIssues: sufficiency.reasons.map((msg, idx) => ({
-                severity: 'warning' as const,
-                code: sufficiency.codes[idx] || 'INSUFFICIENT_IDENTITY',
-                message: msg
-              })),
+              validationIssues: sufficiency.reasons.map((msg, idx) => {
+                const code = sufficiency.codes[idx] || 'INSUFFICIENT_IDENTITY'
+                const isInfoBrandNotice =
+                  (code === 'UNKNOWN_BRAND' || code === 'UNBRANDED_COMMODITY') &&
+                  !item.normalizedAttrs.hasBrandConflict &&
+                  !sufficiency.codes.includes('CONFLICTING_BRAND_EVIDENCE')
+                return {
+                  severity: (isInfoBrandNotice ? 'info' : 'warning') as 'info' | 'warning',
+                  code,
+                  message: msg
+                }
+              }),
               evidenceAnnotation: item.normalizedAttrs.evidenceAnnotation || null,
               operatorDecision: 'proposed',
               updatedAt: new Date().toISOString()
@@ -999,6 +1083,31 @@ export class CatalogMatchingOrchestrator {
     const existingManifest = this.loadManifest(batchId)
     const proposals: Record<string, MatchingProposal> = { ...(existingManifest?.proposals || {}) }
     const tempRegistry = new TemporaryProductRegistry(batchId, existingManifest?.temporaryProducts)
+    if (mode === 'full') {
+      const currentOfferKeys = new Set(offers.map((o) => o.batchOfferKey))
+      for (const staleKey of Object.keys(proposals)) {
+        if (!currentOfferKeys.has(staleKey)) {
+          const staleProp = proposals[staleKey]
+          if (staleProp?.temporaryId) {
+            tempRegistry.detachOffer(staleProp.temporaryId, staleKey)
+          }
+          delete proposals[staleKey]
+        }
+      }
+    }
+    const consumerImageApprovals: Record<string, any> = {
+      ...(existingManifest?.consumerImageApprovals || {})
+    }
+    const nonCatalogApprovals: Record<string, any> = {
+      ...(existingManifest?.nonCatalogApprovals || {})
+    }
+    const refreshedInvalidatedKeys = this.refreshSavedMatchingState({
+      offers,
+      proposals,
+      tempRegistry,
+      consumerImageApprovals,
+      nonCatalogApprovals
+    })
     const requestRecords: Record<string, MatchingRequestRecord> = {}
     if (existingManifest?.requests) {
       for (const [key, rec] of Object.entries(existingManifest.requests)) {
@@ -1061,7 +1170,7 @@ export class CatalogMatchingOrchestrator {
         updatedAt: new Date().toISOString(),
         status,
         matchingDatabaseContext: databaseContext,
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-hydrogen',
         thinkingLevel: 'MEDIUM',
         executionMode: 'flex',
         totals: { ...totals },
@@ -1072,6 +1181,8 @@ export class CatalogMatchingOrchestrator {
         requests: requestRecords,
         requestOrder,
         runHistory,
+        ...(Object.keys(nonCatalogApprovals).length > 0 ? { nonCatalogApprovals } : {}),
+        ...(Object.keys(consumerImageApprovals).length > 0 ? { consumerImageApprovals } : {}),
         approvedMaxBudgetUsd,
         totalElapsedMs: Date.now() - startedAtMs,
         stoppedReason: stopReason,
@@ -1128,13 +1239,18 @@ export class CatalogMatchingOrchestrator {
         const candidates = retrievalResult.candidates
         group.candidates = candidates
         ;(group as any).totalBrandProducts = retrievalResult.totalBrandProducts
+        ;(group as any).retrievalCompleteness = retrievalResult.retrievalCompleteness
 
         const candidateMap = new Map<string, CompactCatalogCandidate>()
         candidates.forEach((c) => candidateMap.set(String(c.id), c))
 
         const identityByKey = new Map<string, DeduplicatedIdentityItem>()
+        const identityByOfferKey = new Map<string, DeduplicatedIdentityItem>()
         for (const item of group.uniqueIdentities) {
           identityByKey.set(item.identityKey, item)
+          for (const mo of item.memberOffers) {
+            identityByOfferKey.set(mo.batchOfferKey, item)
+          }
         }
 
         // Check existing persisted request records for this brand so completed chunks never shift or repeat
@@ -1144,8 +1260,21 @@ export class CatalogMatchingOrchestrator {
 
         const coveredIdentityKeys = new Set<string>()
         for (const reqRec of existingBrandRequests) {
-          reqRec.identityKeys.forEach((ik) => coveredIdentityKeys.add(ik))
           const isCompletedAndValid = reqRec.executionStatus === 'completed' && reqRec.validated
+          for (const ik of reqRec.identityKeys) {
+            const matchedItem = identityByKey.get(ik)
+            if (!matchedItem) continue
+            const hasInvalidatedMember = matchedItem.memberOffers.some(
+              (o) => refreshedInvalidatedKeys.has(o.batchOfferKey) || !proposals[o.batchOfferKey]
+            )
+            // If candidates are now available for a previously zero-candidate/temporary item, re-evaluate locally first
+            const hasStaleZeroCandTemporary =
+              candidates.length > 0 &&
+              matchedItem.memberOffers.some((o) => proposals[o.batchOfferKey]?.decision === 'temporary')
+            if (!hasInvalidatedMember && !hasStaleZeroCandTemporary) {
+              coveredIdentityKeys.add(ik)
+            }
+          }
 
           const isRetryCandidate =
             reqRec.executionStatus === 'failed' ||
@@ -1179,6 +1308,35 @@ export class CatalogMatchingOrchestrator {
                 chunkIndex: reqRec.chunkIndex,
                 totalChunksInBrand: reqRec.totalChunksInBrand
               })
+            }
+          }
+        }
+
+        // Also detach any stale 'temporary' / 'unresolved' proposal from before bilingual brand retrieval found new candidates
+        if (candidates.length > 0) {
+          for (const offer of offers.filter((o) => {
+            const a = this.brandGroupingService.extractNormalizedAttributes(o)
+            return a.brandKey === group.brandKey
+          })) {
+            const prop = proposals[offer.batchOfferKey]
+            if (
+              prop &&
+              (prop.decision === 'temporary' || prop.decision === 'unresolved') &&
+              prop.operatorDecision === 'proposed' &&
+              prop.validationIssues?.some((v) =>
+                /0 existing product|zero candidates|exhaustively absent|COVERAGE_EXHAUSTIVELY_ABSENT/i.test(
+                  `${v.code} ${v.message}`
+                )
+              )
+            ) {
+              if (prop.temporaryId) {
+                tempRegistry.detachOffer(prop.temporaryId, offer.batchOfferKey)
+              }
+              delete proposals[offer.batchOfferKey]
+              const itemForOffer = identityByOfferKey.get(offer.batchOfferKey)
+              if (itemForOffer) {
+                coveredIdentityKeys.delete(itemForOffer.identityKey)
+              }
             }
           }
         }
@@ -1237,7 +1395,7 @@ export class CatalogMatchingOrchestrator {
               sourceOfferKeys,
               sourceIds,
               requestConfig: {
-                model: 'gemini-3.8-flash',
+                model: 'gemini-4-hydrogen',
                 thinkingLevel: 'MEDIUM',
                 executionTier: 'flex',
                 location: 'global',
@@ -1329,31 +1487,43 @@ export class CatalogMatchingOrchestrator {
         const reqRecord = requestRecords[entry.requestKey]
         const nextEst = this.estimateSingleRequestCostUsd(entry.chunkItems.length, entry.candidates.length)
 
-        // Pre-request conservative estimated spend-cap check (refuses dispatch if cap would be exceeded)
-        if (typeof approvedMaxBudgetUsd === 'number') {
-          if (runObservedCostUsd + nextEst.maxCostUsd > approvedMaxBudgetUsd) {
-            runStopState = 'stopped_budget_cap'
-            stopReason = `ESTIMATED_SPEND_CAP_REACHED: Remaining approved budget ($${Math.max(0, approvedMaxBudgetUsd - runObservedCostUsd).toFixed(4)}) is below conservative next-request estimate ($${nextEst.maxCostUsd.toFixed(4)}).`
-            this.emitRichProgress(progressCallback, {
-              batchId,
-              runId,
-              phase: 'Saving checkpoint',
-              statusText: stopReason,
-              requests: requestRecords,
-              currentBrand: entry.brandName,
-              currentRequestKey: entry.requestKey,
-              currentChunkIndex: entry.chunkIndex,
-              totalChunksInBrand: entry.totalChunksInBrand,
-              currentRequestElapsedMs: 0,
-              totalElapsedMs: Date.now() - startedAtMs,
-              cumulativeObservedCostUsd: totals.actualCostUsd,
-              approvedMaxBudgetUsd,
-              runObservedCostUsd,
-              estimatedNextRequestCostUsd: nextEst.maxCostUsd,
-              control
-            })
-            break
-          }
+        // Pre-request conservative estimated spend-cap check (overall batch cap AND $0.50 product matching cap)
+        const ledgerSvcForBudget = new GeminiCostLedgerService(this.customBatchesBaseDir)
+        const auxReserve = ledgerSvcForBudget.reserveAuxiliaryBudget({
+          batchId,
+          estimatedCostUsd: nextEst.maxCostUsd,
+          operationName: `catalog_matching:${entry.brandKey}:${entry.requestKey}`,
+          budgetCategory: 'matching',
+          matchingCapUsd: DEFAULT_MATCHING_AI_CAP_USD,
+          overallCapUsd: typeof approvedMaxBudgetUsd === 'number' ? approvedMaxBudgetUsd : null
+        })
+        if (!auxReserve.allowed) {
+          runStopState = 'stopped_budget_cap'
+          const reasonDetail =
+            auxReserve.reason ||
+            `Remaining budget is below conservative next-request estimate ($${nextEst.maxCostUsd.toFixed(4)}).`
+          stopReason = reasonDetail.includes('ESTIMATED_SPEND_CAP_REACHED')
+            ? reasonDetail
+            : `ESTIMATED_SPEND_CAP_REACHED: ${reasonDetail}`
+          this.emitRichProgress(progressCallback, {
+            batchId,
+            runId,
+            phase: 'Saving checkpoint',
+            statusText: stopReason,
+            requests: requestRecords,
+            currentBrand: entry.brandName,
+            currentRequestKey: entry.requestKey,
+            currentChunkIndex: entry.chunkIndex,
+            totalChunksInBrand: entry.totalChunksInBrand,
+            currentRequestElapsedMs: 0,
+            totalElapsedMs: Date.now() - startedAtMs,
+            cumulativeObservedCostUsd: totals.actualCostUsd,
+            approvedMaxBudgetUsd,
+            runObservedCostUsd,
+            estimatedNextRequestCostUsd: nextEst.maxCostUsd,
+            control
+          })
+          break
         }
 
         // Durable pre-dispatch checkpoint: mark request in_progress BEFORE wire call
@@ -1388,13 +1558,25 @@ export class CatalogMatchingOrchestrator {
         })
 
         try {
+          const firstMemberReq = entry.chunkItems[0]?.memberOffers[0]
           const evalResult = await this.geminiMatchingService.evaluateBatch({
             brandKey: entry.brandKey,
             brandName: entry.brandName,
             candidates: entry.candidates,
             items: entry.chunkItems,
             flexTimeoutMs,
-            abortSignal: control.abortController.signal
+            abortSignal: control.abortController.signal,
+            batchId,
+            overallCapUsd: typeof approvedMaxBudgetUsd === 'number' ? approvedMaxBudgetUsd : null,
+            explicitLedgerPath: ledgerSvcForBudget.resolveLedgerPath(batchId),
+            preReservedAttempt1Id: auxReserve.reservationId ?? null,
+            requestKey: entry.requestKey,
+            runId,
+            leafletId: firstMemberReq?.leafletId || 'batch',
+            pageNumber: firstMemberReq?.sourcePage ?? null,
+            sourceOfferId: firstMemberReq?.sourceOfferId ?? null,
+            sourceAnchor: `matching:${entry.brandKey}:${entry.requestKey}`,
+            overallEstCostUsd: nextEst.maxCostUsd
           })
 
           this.emitRichProgress(progressCallback, {
@@ -1657,54 +1839,64 @@ export class CatalogMatchingOrchestrator {
             uncertainBillingWarning: null
           })
 
-          try {
-            const firstMember = entry.chunkItems[0]?.memberOffers[0]
-            const ledgerSvc = new GeminiCostLedgerService(this.customBatchesBaseDir)
-            const hasTokens =
-              !evalResult.usage.metadataMissing &&
-              (evalResult.usage.inputTokens > 0 ||
-                evalResult.usage.outputTokens > 0 ||
-                evalResult.usage.thinkingTokens > 0 ||
-                typeof evalResult.usage.totalTokens === 'number')
-            ledgerSvc.recordEntry(
-              buildLedgerEntryFromProviderCall({
-                requestId: `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount}:${runId}`,
-                batchId,
-                runId,
-                leafletId: firstMember?.leafletId || 'batch',
-                pageNumber: firstMember?.sourcePage ?? null,
-                sourceOfferId: firstMember?.sourceOfferId ?? null,
-                sourceAnchor: `matching:${entry.brandKey}:${entry.requestKey}`,
-                stageCategory: 'catalog_matching',
-                requestPurpose: 'catalog_matching_chunk',
-                modelId: evalResult.usage.modelId || 'gemini-3.8-flash',
-                apiProvider: process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'vertex_ai',
-                requestedTier: evalResult.usage.executionTier || 'flex',
-                startedAt: reqStartedAtIso,
-                completedAt: finishedIso,
-                durationMs: evalResult.latencyMs ?? Date.now() - reqStartedMs,
-                outcome: 'success',
-                finishReason: evalResult.usage.finishReason ?? 'STOP',
-                cacheHit: false,
-                usageReported: hasTokens,
-                usage: hasTokens
-                  ? {
-                      promptTokenCount: evalResult.usage.inputTokens,
-                      candidatesTokenCount: evalResult.usage.outputTokens,
-                      thoughtsTokenCount: evalResult.usage.thinkingTokens,
-                      cachedContentTokenCount: evalResult.usage.cachedTokens || 0,
-                      totalTokenCount: evalResult.usage.totalTokens
-                    }
-                  : undefined,
-                rawUsageMetadata: evalResult.usage.rawUsageMetadata ?? null,
-                retryOfRequestId:
-                  reqRecord.attemptCount > 1
-                    ? `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount - 1}`
-                    : null
-              })
-            )
-          } catch {
-            // Non-fatal ledger persistence safeguard
+          const alreadySettledByMatchingService = Boolean(
+            evalResult.recordedAttemptRequestIds && evalResult.recordedAttemptRequestIds.length > 0
+          )
+          if (!alreadySettledByMatchingService) {
+            try {
+              const firstMember = entry.chunkItems[0]?.memberOffers[0]
+              const ledgerSvc = new GeminiCostLedgerService(this.customBatchesBaseDir)
+              const hasTokens =
+                !evalResult.usage.metadataMissing &&
+                (evalResult.usage.inputTokens > 0 ||
+                  evalResult.usage.outputTokens > 0 ||
+                  evalResult.usage.thinkingTokens > 0 ||
+                  typeof evalResult.usage.totalTokens === 'number')
+              ledgerSvc.recordEntry(
+                buildLedgerEntryFromProviderCall({
+                  requestId: `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount}:${runId}`,
+                  batchId,
+                  runId,
+                  leafletId: firstMember?.leafletId || 'batch',
+                  pageNumber: firstMember?.sourcePage ?? null,
+                  sourceOfferId: firstMember?.sourceOfferId ?? null,
+                  sourceAnchor: `matching:${entry.brandKey}:${entry.requestKey}`,
+                  stageCategory: 'catalog_matching',
+                  requestPurpose: 'catalog_matching_chunk',
+                  modelId: evalResult.usage.modelId || 'gemini-4-hydrogen',
+                  apiProvider: evalResult.usage.apiProvider || (process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'gemini_developer'),
+                  requestedTier: evalResult.usage.executionTier || 'flex',
+                  startedAt: reqStartedAtIso,
+                  completedAt: finishedIso,
+                  durationMs: evalResult.latencyMs ?? Date.now() - reqStartedMs,
+                  outcome: 'success',
+                  finishReason: evalResult.usage.finishReason ?? 'STOP',
+                  cacheHit: false,
+                  usageReported: hasTokens,
+                  usage: hasTokens
+                    ? {
+                        promptTokenCount: evalResult.usage.inputTokens,
+                        candidatesTokenCount: evalResult.usage.outputTokens,
+                        thoughtsTokenCount: evalResult.usage.thinkingTokens,
+                        cachedContentTokenCount: evalResult.usage.cachedTokens || 0,
+                        totalTokenCount: evalResult.usage.totalTokens
+                      }
+                    : undefined,
+                  rawUsageMetadata: evalResult.usage.rawUsageMetadata ?? null,
+                  retryOfRequestId:
+                    reqRecord.attemptCount > 1
+                      ? `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount - 1}`
+                      : null
+                }),
+                undefined,
+                {
+                  resolveReservationId: auxReserve.reservationId ?? null,
+                  reservedEstimatedCostUsd: nextEst.maxCostUsd
+                }
+              )
+            } catch {
+              // Preserve pinned reservation if settlement persistence fails
+            }
           }
 
           // Refresh brand summary & save checkpoint cleanly before advancing to next request
@@ -1827,54 +2019,65 @@ export class CatalogMatchingOrchestrator {
           }
           reqRecord.attempts.push(attemptEntry)
 
-          try {
-            const firstMember = entry.chunkItems[0]?.memberOffers[0]
-            const ledgerSvc = new GeminiCostLedgerService(this.customBatchesBaseDir)
-            ledgerSvc.recordEntry(
-              buildLedgerEntryFromProviderCall({
-                requestId: `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount}:${runId}`,
-                batchId,
-                runId,
-                leafletId: firstMember?.leafletId || 'batch',
-                pageNumber: firstMember?.sourcePage ?? null,
-                sourceOfferId: firstMember?.sourceOfferId ?? null,
-                sourceAnchor: `matching:${entry.brandKey}:${entry.requestKey}`,
-                stageCategory: 'catalog_matching',
-                requestPurpose: 'catalog_matching_chunk',
-                modelId: errUsage?.modelId || 'gemini-3.8-flash',
-                apiProvider: process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'vertex_ai',
-                requestedTier: errUsage?.executionTier || 'flex',
-                startedAt: reqStartedAtIso,
-                completedAt: finishedIso,
-                durationMs: latencyMs,
-                outcome:
-                  attemptStatus === 'outcome_unknown'
-                    ? 'outcome_unknown'
-                    : attemptStatus === 'cancelled'
-                      ? 'cancelled'
-                      : 'failed',
-                finishReason: errUsage?.finishReason ?? null,
-                cacheHit: false,
-                usageReported: errHasTokens,
-                usage: errHasTokens
-                  ? {
-                      promptTokenCount: errUsageSnapshot!.inputTokens,
-                      candidatesTokenCount: errUsageSnapshot!.outputTokens,
-                      thoughtsTokenCount: errUsageSnapshot!.thinkingTokens,
-                      cachedContentTokenCount: errUsageSnapshot!.cachedTokens,
-                      totalTokenCount: errUsageSnapshot!.totalTokens
-                    }
-                  : undefined,
-                rawUsageMetadata: errUsage?.rawUsageMetadata ?? null,
-                retryOfRequestId:
-                  reqRecord.attemptCount > 1
-                    ? `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount - 1}`
-                    : null,
-                errorMessage: classified.message
-              })
-            )
-          } catch {
-            // Non-fatal ledger persistence safeguard
+          const errObj = err as any
+          const alreadySettledErrByMatchingService = Boolean(
+            errObj?.recordedAttemptRequestIds && errObj.recordedAttemptRequestIds.length > 0
+          )
+          if (!alreadySettledErrByMatchingService && !errObj?.settlementFailed && !errObj?.physicalAttemptDispatched) {
+            try {
+              const firstMember = entry.chunkItems[0]?.memberOffers[0]
+              const ledgerSvc = new GeminiCostLedgerService(this.customBatchesBaseDir)
+              ledgerSvc.recordEntry(
+                buildLedgerEntryFromProviderCall({
+                  requestId: `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount}:${runId}`,
+                  batchId,
+                  runId,
+                  leafletId: firstMember?.leafletId || 'batch',
+                  pageNumber: firstMember?.sourcePage ?? null,
+                  sourceOfferId: firstMember?.sourceOfferId ?? null,
+                  sourceAnchor: `matching:${entry.brandKey}:${entry.requestKey}`,
+                  stageCategory: 'catalog_matching',
+                  requestPurpose: 'catalog_matching_chunk',
+                  modelId: errUsage?.modelId || 'gemini-4-hydrogen',
+                  apiProvider: errUsage?.apiProvider || (process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'gemini_developer'),
+                  requestedTier: errUsage?.executionTier || 'flex',
+                  startedAt: reqStartedAtIso,
+                  completedAt: finishedIso,
+                  durationMs: latencyMs,
+                  outcome:
+                    attemptStatus === 'outcome_unknown'
+                      ? 'outcome_unknown'
+                      : attemptStatus === 'cancelled'
+                        ? 'cancelled'
+                        : 'failed',
+                  finishReason: errUsage?.finishReason ?? null,
+                  cacheHit: false,
+                  usageReported: errHasTokens,
+                  usage: errHasTokens
+                    ? {
+                        promptTokenCount: errUsageSnapshot!.inputTokens,
+                        candidatesTokenCount: errUsageSnapshot!.outputTokens,
+                        thoughtsTokenCount: errUsageSnapshot!.thinkingTokens,
+                        cachedContentTokenCount: errUsageSnapshot!.cachedTokens,
+                        totalTokenCount: errUsageSnapshot!.totalTokens
+                      }
+                    : undefined,
+                  rawUsageMetadata: errUsage?.rawUsageMetadata ?? null,
+                  retryOfRequestId:
+                    reqRecord.attemptCount > 1
+                      ? `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount - 1}`
+                      : null,
+                  errorMessage: classified.message
+                }),
+                undefined,
+                {
+                  resolveReservationId: auxReserve.reservationId ?? null,
+                  reservedEstimatedCostUsd: nextEst.maxCostUsd
+                }
+              )
+            } catch {
+              // Preserve pinned reservation if settlement persistence fails
+            }
           }
 
           saveCurrentManifest('running')
@@ -1921,6 +2124,24 @@ export class CatalogMatchingOrchestrator {
       } else {
         finalStatus = 'completed'
         finalPhase = 'Completed'
+      }
+
+      // Synchronize confirmed retailer metadata, temporary group retailers, and deterministic
+      // revalidation of unresolved proposals before finalizing the saved manifest.
+      const reconciledTempGroups = tempRegistry.getGroups()
+      this.applyDeterministicProposalReconciliation({
+        proposals,
+        temporaryProducts: reconciledTempGroups,
+        offers,
+        nowIso: new Date().toISOString(),
+        refreshUnreviewedRunTimestamp: mode === 'full'
+      })
+      for (const [tid, grp] of Object.entries(reconciledTempGroups)) {
+        const liveGrp = tempRegistry.getGroup(tid)
+        if (liveGrp) {
+          liveGrp.retailers = [...(grp.retailers || [])]
+          liveGrp.updatedAt = grp.updatedAt
+        }
       }
 
       const finalManifest = saveCurrentManifest(finalStatus)
@@ -2148,57 +2369,436 @@ export class CatalogMatchingOrchestrator {
   /**
    * Shared deterministic catalog lookup with strict pack/size, fat-content, and variant safeguards.
    */
+  private applyDeterministicProposalReconciliation(params: {
+    proposals: Record<string, MatchingProposal>
+    temporaryProducts: Record<string, TemporaryProductGroup>
+    offers: UnifiedBatchOffer[]
+    nowIso: string
+    refreshUnreviewedRunTimestamp?: boolean
+  }): boolean {
+    const { proposals, temporaryProducts, offers, nowIso, refreshUnreviewedRunTimestamp = false } = params
+    const offersByKey = new Map(offers.map((o) => [o.batchOfferKey, o]))
+    const SUFFICIENCY_MANAGED_CODES = new Set([
+      'UNKNOWN_BRAND',
+      'UNBRANDED_COMMODITY',
+      'CONFLICTING_BRAND_EVIDENCE',
+      'MULTI_BRAND_ASSORTMENT',
+      'EVIDENCE_OVERLAY_ASSORTMENT',
+      'STRUCTURED_ASSORTMENT_STATUS',
+      'TEXT_ASSORTMENT_KEYWORD',
+      'MULTI_OPTION_SLASH_TITLE',
+      'PACKAGING_SEMANTICS_AMBIGUOUS',
+      'MISSING_PRODUCT_IDENTITY',
+      'MISSING_UNIT_SIZE',
+      'AMBIGUOUS_UNSPECIFIED_MARINADE_OR_FLAVOR'
+    ])
+
+    let changed = false
+
+    for (const [key, prop] of Object.entries(proposals)) {
+      if (!prop) continue
+      const offer = offersByKey.get(key)
+      if (!offer) continue
+
+      let proposalChanged = false
+      let nextProp = prop
+
+      const offerRetailer = typeof offer.supermarketName === 'string' ? offer.supermarketName.trim() : ''
+      if (offerRetailer && offerRetailer !== (nextProp.supermarketName || '').trim()) {
+        nextProp = {
+          ...nextProp,
+          supermarketName: offerRetailer
+        }
+        proposalChanged = true
+      }
+
+      if (nextProp.decision === 'existing') {
+        const attrs = this.brandGroupingService.extractNormalizedAttributes(offer)
+        const sufficiency = evaluateIdentitySufficiency(attrs, offer, attrs.evidenceAnnotation)
+        const mp = nextProp.matchedProduct
+        const packCompat = mp
+          ? arePackConfigsStrictlyCompatible({
+              sizeValue1: attrs.eachSizeValue,
+              sizeUnit1: attrs.eachSizeUnit,
+              packCount1: attrs.manufacturerPackCount ?? attrs.innerPackCount ?? 1,
+              sizeValue2: mp.sizeValue,
+              sizeUnit2: mp.sizeUnit,
+              packCount2: mp.packCount
+            })
+          : { isCompatible: true, reason: '' }
+        if (!sufficiency.isSufficient || !packCompat.isCompatible) {
+          const invalidReason = !sufficiency.isSufficient
+            ? `Prior catalog match invalidated: identity is insufficient (${sufficiency.codes.join(', ')}).`
+            : `Prior catalog match #${nextProp.matchedProductId} invalidated: ${packCompat.reason || 'pack/size mismatch'}.`
+          nextProp = {
+            ...nextProp,
+            decision: 'unresolved',
+            matchedProductId: null,
+            matchedProduct: null,
+            operatorDecision: 'proposed',
+            validationIssues: [
+              {
+                severity: 'warning',
+                code: 'PRIOR_MATCH_INVALIDATED_ON_REVALIDATION',
+                message: invalidReason
+              }
+            ]
+          }
+          proposalChanged = true
+        }
+      }
+
+      if (nextProp.decision === 'unresolved') {
+        const attrs = this.brandGroupingService.extractNormalizedAttributes(offer)
+        const sufficiency = evaluateIdentitySufficiency(attrs, offer, attrs.evidenceAnnotation)
+
+        const preservedNonSufficiencyIssues = (nextProp.validationIssues || []).filter(
+          (iss) => !SUFFICIENCY_MANAGED_CODES.has(iss.code)
+        )
+        const nextSufficiencyIssues = sufficiency.reasons.map((msg, idx) => {
+          const code = sufficiency.codes[idx] || 'INSUFFICIENT_IDENTITY'
+          const isInfoBrandNotice =
+            (code === 'UNKNOWN_BRAND' || code === 'UNBRANDED_COMMODITY') &&
+            !attrs.hasBrandConflict &&
+            !sufficiency.codes.includes('CONFLICTING_BRAND_EVIDENCE')
+          return {
+            severity: (isInfoBrandNotice ? 'info' : 'warning') as 'info' | 'warning',
+            code,
+            message: msg
+          }
+        })
+
+        const mergedIssues = [...nextSufficiencyIssues, ...preservedNonSufficiencyIssues]
+        const prevSig = JSON.stringify(nextProp.validationIssues || [])
+        const nextSig = JSON.stringify(mergedIssues)
+        if (prevSig !== nextSig) {
+          nextProp = {
+            ...nextProp,
+            validationIssues: mergedIssues
+          }
+          proposalChanged = true
+        }
+      }
+
+      if (proposalChanged || (refreshUnreviewedRunTimestamp && nextProp.operatorDecision === 'proposed')) {
+        proposals[key] = {
+          ...nextProp,
+          updatedAt: nowIso
+        }
+        changed = true
+      }
+    }
+
+    for (const tempGroup of Object.values(temporaryProducts)) {
+      if (!tempGroup) continue
+      const currentRetailers = Array.isArray(tempGroup.retailers) ? tempGroup.retailers.filter(Boolean) : []
+      const mergedRetailers = new Set(currentRetailers)
+      for (const offerKey of tempGroup.sourceOfferKeys || []) {
+        const offer = offersByKey.get(offerKey)
+        const offerRetailer = typeof offer?.supermarketName === 'string' ? offer.supermarketName.trim() : ''
+        if (offerRetailer) {
+          mergedRetailers.add(offerRetailer)
+        }
+      }
+      const nextRetailers = Array.from(mergedRetailers)
+      if (nextRetailers.length !== currentRetailers.length || nextRetailers.some((r, idx) => r !== currentRetailers[idx])) {
+        tempGroup.retailers = nextRetailers
+        tempGroup.updatedAt = nowIso
+        changed = true
+      }
+    }
+
+    return changed
+  }
+
+  /**
+   * Revalidates saved matching proposals deterministically against the current policy,
+   * retailer metadata, and normalized offers (zero Gemini calls), clearing stale false-positive
+   * issues, syncing retailer metadata and warning counts while preserving operator decisions
+   * and historical cost/identity records.
+   */
+  public revalidateSavedManifestProposals(
+    manifest: MatchingRunManifest | null,
+    offers: UnifiedBatchOffer[]
+  ): MatchingRunManifest | null {
+    if (!manifest || !manifest.proposals || !Array.isArray(offers) || offers.length === 0) {
+      return manifest
+    }
+    const nextProposals: Record<string, MatchingProposal> = { ...manifest.proposals }
+    const nextTemporaryProducts: Record<string, TemporaryProductGroup> = {}
+    for (const [tid, grp] of Object.entries(manifest.temporaryProducts || {})) {
+      nextTemporaryProducts[tid] = { ...grp, retailers: [...(grp.retailers || [])] }
+    }
+
+    const changed = this.applyDeterministicProposalReconciliation({
+      proposals: nextProposals,
+      temporaryProducts: nextTemporaryProducts,
+      offers,
+      nowIso: new Date().toISOString()
+    })
+
+    const nextTotals: MatchingTotals = { ...manifest.totals }
+    this.recomputeProposalDecisionTotals(nextTotals, nextProposals, manifest.requests || {})
+    const warningsChanged = nextTotals.validationWarningsCount !== (manifest.totals?.validationWarningsCount ?? 0)
+
+    if (!changed && !warningsChanged) return manifest
+    return {
+      ...manifest,
+      totals: nextTotals,
+      proposals: nextProposals,
+      temporaryProducts: nextTemporaryProducts
+    }
+  }
+
   private findDeterministicCatalogCandidate(
     attrs: NormalizedIdentityAttributes,
     candidates: CompactCatalogCandidate[]
   ): CompactCatalogCandidate | null {
-    const mfgPack = attrs.manufacturerPackCount ?? attrs.innerPackCount ?? 1
-    const normExtEn = (attrs.productNameEn || '').toLowerCase().trim()
-    const normExtAr = (attrs.productNameAr || '').trim()
-    const extVar = (attrs.variantOrFlavor || '').toLowerCase().trim()
-
+    // Prevent unsafe exact-SKU auto-linking when brand identity is unknown, unbranded, or multi-brand
+    if (
+      attrs.brandStatus === 'unknown' ||
+      attrs.brandStatus === 'unbranded' ||
+      attrs.brandStatus === 'multi_brand' ||
+      attrs.brandKey === 'unknown_brand' ||
+      attrs.brandKey === 'unbranded_commodity'
+    ) {
+      return null
+    }
+    const tempChecker = new TemporaryProductRegistry('det_check')
     for (const cand of candidates) {
-      const packCompat = arePackConfigsStrictlyCompatible({
-        sizeValue1: attrs.eachSizeValue,
-        sizeUnit1: attrs.eachSizeUnit,
-        packCount1: mfgPack,
-        sizeValue2: cand.sizeValue,
-        sizeUnit2: cand.sizeUnit,
-        packCount2: cand.packCount
+      const rawCandBrand = cand.brand || (cand as any).brandName || null
+      const candBrand = this.brandGroupingService.normalizeBrand({
+        brandRaw: rawCandBrand,
+        brandEn: rawCandBrand,
+        titleEn: cand.nameEn || null,
+        titleAr: cand.nameAr || null
       })
-      if (!packCompat.isCompatible) continue
-
-      if (attrs.fatContent && cand.variant) {
-        const extFat = attrs.fatContent.toLowerCase()
-        const candVar = cand.variant.toLowerCase()
-        if (
-          (extFat.includes('full') && (candVar.includes('low') || candVar.includes('skim') || candVar.includes('zero'))) ||
-          (extFat.includes('low') && (candVar.includes('full') || candVar.includes('whole')))
-        ) {
-          continue
-        }
+      const candFat = (() => {
+        const text = `${cand.nameEn || ''} ${cand.nameAr || ''} ${cand.variant || ''}`.toLowerCase()
+        if (text.includes('full cream') || text.includes('full fat') || text.includes('كامل الدسم')) return 'Full Fat'
+        if (text.includes('low fat') || text.includes('قليل الدسم')) return 'Low Fat'
+        if (text.includes('skimmed') || text.includes('zero fat') || text.includes('خالي الدسم')) return 'Zero Fat'
+        return null
+      })()
+      const candAsTemp: TemporaryProductGroup = {
+        temporaryId: String(cand.id),
+        brandKey: candBrand.brandKey,
+        brandNameAr: candBrand.brandNameAr,
+        brandNameEn: candBrand.brandNameEn || rawCandBrand || null,
+        productNameAr: cand.nameAr || '',
+        productNameEn: cand.nameEn || '',
+        variantOrFlavor: cand.variant || null,
+        fatContent: candFat,
+        productForm: null,
+        eachSizeValue: cand.sizeValue,
+        eachSizeUnit: cand.sizeUnit,
+        innerPackCount: cand.packCount ?? 1,
+        saleUnitType: null,
+        sampleThumbCropPath: null,
+        validationWarnings: [],
+        sourceOfferKeys: [],
+        retailers: [],
+        operatorDecision: 'proposed',
+        createdAt: '',
+        updatedAt: ''
       }
-
-      if (extVar && cand.variant) {
-        const candVar = cand.variant.toLowerCase().trim()
-        if (extVar !== candVar && !candVar.includes(extVar) && !extVar.includes(candVar)) {
-          continue
-        }
-      } else if ((extVar && !cand.variant) || (!extVar && cand.variant)) {
-        // Explicit variant present on one side and absent on the other -> do not auto-link
-        continue
-      }
-
-      const candEn = (cand.nameEn || '').toLowerCase().trim()
-      const candAr = (cand.nameAr || '').trim()
-      const enMatches = Boolean(normExtEn && candEn && (normExtEn.includes(candEn) || candEn.includes(normExtEn)))
-      const arMatches = Boolean(normExtAr && candAr && (normExtAr.includes(candAr) || candAr.includes(normExtAr)))
-
-      if (enMatches || arMatches) {
+      if (tempChecker.areIdentitiesEquivalent(attrs, candAsTemp)) {
         return cand
       }
     }
     return null
+  }
+
+  /**
+   * Audits and refreshes saved proposals, temporary groups, and consumer image approvals
+   * against the current identity differentiation policy without erasing historical request
+   * records or API cost ledgers (§2.2).
+   */
+  public refreshSavedMatchingState(params: {
+    offers: UnifiedBatchOffer[]
+    proposals: Record<string, MatchingProposal>
+    tempRegistry: TemporaryProductRegistry
+    consumerImageApprovals?: Record<string, any>
+    nonCatalogApprovals?: Record<string, any>
+  }): Set<string> {
+    const { offers, proposals, tempRegistry, consumerImageApprovals, nonCatalogApprovals } = params
+    const invalidatedOfferKeys = new Set<string>()
+    const offerByKey = new Map(offers.map((o) => [o.batchOfferKey, o]))
+    const attrsByKey = new Map<string, NormalizedIdentityAttributes>()
+    for (const o of offers) {
+      attrsByKey.set(o.batchOfferKey, this.brandGroupingService.extractNormalizedAttributes(o))
+    }
+
+    const invalidateOfferKey = (offerKey: string) => {
+      invalidatedOfferKeys.add(offerKey)
+      if (nonCatalogApprovals?.[offerKey]) {
+        delete nonCatalogApprovals[offerKey]
+      }
+      if (consumerImageApprovals?.[offerKey] && consumerImageApprovals[offerKey].status !== 'unreviewed') {
+        const prev = consumerImageApprovals[offerKey]
+        consumerImageApprovals[offerKey] = {
+          ...prev,
+          status: 'invalidated_identity_changed',
+          sourceType: null,
+          updatedAt: new Date().toISOString()
+        }
+      }
+    }
+
+    // 1. Audit loaded TemporaryProductGroups for incompatible member collapses (e.g. Regular vs Organic Rahma oil)
+    const loadedGroups = tempRegistry.getGroups()
+    for (const [tid, grp] of Object.entries(loadedGroups)) {
+      const validMembers = (grp.sourceOfferKeys || []).filter((k) => offerByKey.has(k))
+      if (validMembers.length === 0) continue
+
+      const anchorKey = validMembers[0]
+      const anchorOffer = offerByKey.get(anchorKey)!
+      const anchorAttrs = attrsByKey.get(anchorKey)!
+      const anchorFreshFp = tempRegistry.buildCanonicalIdentityFingerprint(anchorAttrs)
+
+      // Rebuild clean anchor group from actual anchor offer evidence for pairwise identity checks
+      const cleanAnchorGroup: TemporaryProductGroup = {
+        ...grp,
+        brandKey: anchorAttrs.brandKey,
+        brandNameAr: anchorAttrs.brandNameAr,
+        brandNameEn: anchorAttrs.brandNameEn,
+        productNameAr: anchorAttrs.productNameAr,
+        productNameEn: anchorAttrs.productNameEn,
+        variantOrFlavor: anchorAttrs.variantOrFlavor,
+        fatContent: anchorAttrs.fatContent,
+        productForm: anchorAttrs.productForm,
+        eachSizeValue: anchorAttrs.eachSizeValue,
+        eachSizeUnit: anchorAttrs.eachSizeUnit,
+        innerPackCount: anchorAttrs.manufacturerPackCount ?? anchorAttrs.innerPackCount ?? 1,
+        canonicalFingerprint: anchorFreshFp
+      }
+
+      const incompatibleMembers: string[] = []
+      for (let i = 1; i < validMembers.length; i++) {
+        const memberKey = validMembers[i]
+        const memberOffer = offerByKey.get(memberKey)!
+        const memberAttrs = attrsByKey.get(memberKey)!
+        const suff = evaluateIdentitySufficiency(memberAttrs, memberOffer, memberAttrs.evidenceAnnotation)
+        if (!suff.isSufficient || !tempRegistry.areIdentitiesEquivalent(memberAttrs, cleanAnchorGroup)) {
+          incompatibleMembers.push(memberKey)
+        }
+      }
+
+      const anchorSuff = evaluateIdentitySufficiency(anchorAttrs, anchorOffer, anchorAttrs.evidenceAnnotation)
+      if (!anchorSuff.isSufficient || incompatibleMembers.length > 0) {
+        // Mixed or insufficient group detected: detach incompatible members and sync anchor group
+        const mixedHadApproval = grp.operatorDecision === 'approved'
+        for (const badKey of incompatibleMembers) {
+          tempRegistry.detachOffer(tid, badKey)
+          delete proposals[badKey]
+          invalidateOfferKey(badKey)
+        }
+        if (!anchorSuff.isSufficient || mixedHadApproval) {
+          // If an operator previously approved a collapsed multi-SKU group, reset approval cleanly
+          tempRegistry.detachOffer(tid, anchorKey)
+          delete proposals[anchorKey]
+          invalidateOfferKey(anchorKey)
+        } else {
+          // Update remaining single/homogeneous group in registry with corrected canonical fingerprint
+          const survivingGroup = tempRegistry.getGroup(tid)
+          if (survivingGroup) {
+            survivingGroup.productNameEn = anchorAttrs.productNameEn
+            survivingGroup.productNameAr = anchorAttrs.productNameAr
+            survivingGroup.variantOrFlavor = anchorAttrs.variantOrFlavor
+            survivingGroup.fatContent = anchorAttrs.fatContent
+            survivingGroup.canonicalFingerprint = anchorFreshFp
+            survivingGroup.updatedAt = new Date().toISOString()
+          }
+        }
+      } else if (grp.canonicalFingerprint !== anchorFreshFp) {
+        const liveGrp = tempRegistry.getGroup(tid)
+        if (liveGrp) {
+          liveGrp.canonicalFingerprint = anchorFreshFp
+          liveGrp.updatedAt = new Date().toISOString()
+        }
+      }
+    }
+
+    // 2. Audit existing catalog matches and image approvals against corrected identity & assortment safeguards
+    for (const [offerKey, prop] of Object.entries(proposals)) {
+      const offer = offerByKey.get(offerKey)
+      const attrs = attrsByKey.get(offerKey)
+      if (!offer || !attrs) continue
+
+      // Representative assortment visuals must never retain approved product_primary status
+      if (
+        offer.imageSubjectScope === 'representative_assortment' &&
+        consumerImageApprovals?.[offerKey] &&
+        (consumerImageApprovals[offerKey].sourceType === 'product_primary' ||
+          consumerImageApprovals[offerKey].targetBucket === 'product-images')
+      ) {
+        consumerImageApprovals[offerKey] = {
+          ...consumerImageApprovals[offerKey],
+          status: 'invalidated_identity_changed',
+          sourceType: 'offer_display',
+          updatedAt: new Date().toISOString()
+        }
+      }
+
+      if (prop.decision === 'existing' && prop.matchedProduct) {
+        const cand = prop.matchedProduct
+        const suff = evaluateIdentitySufficiency(attrs, offer, attrs.evidenceAnnotation)
+        const packCompat = arePackConfigsStrictlyCompatible({
+          sizeValue1: attrs.eachSizeValue,
+          sizeUnit1: attrs.eachSizeUnit,
+          packCount1: attrs.manufacturerPackCount ?? attrs.innerPackCount ?? 1,
+          sizeValue2: cand.sizeValue,
+          sizeUnit2: cand.sizeUnit,
+          packCount2: cand.packCount
+        })
+        const rawCandBrand = cand.brand || (cand as any).brandName || null
+        const candBrand = this.brandGroupingService.normalizeBrand({
+          brandRaw: rawCandBrand,
+          brandEn: rawCandBrand,
+          titleEn: cand.nameEn || null,
+          titleAr: cand.nameAr || null
+        })
+        const candFat = (() => {
+          const text = `${cand.nameEn || ''} ${cand.nameAr || ''} ${cand.variant || ''}`.toLowerCase()
+          if (text.includes('full cream') || text.includes('full fat') || text.includes('كامل الدسم')) return 'Full Fat'
+          if (text.includes('low fat') || text.includes('قليل الدسم')) return 'Low Fat'
+          if (text.includes('skimmed') || text.includes('zero fat') || text.includes('خالي الدسم')) return 'Zero Fat'
+          return null
+        })()
+        const candAsTemp: TemporaryProductGroup = {
+          temporaryId: String(cand.id),
+          brandKey: candBrand.brandKey,
+          brandNameAr: candBrand.brandNameAr,
+          brandNameEn: candBrand.brandNameEn || rawCandBrand || null,
+          productNameAr: cand.nameAr || '',
+          productNameEn: cand.nameEn || '',
+          variantOrFlavor: cand.variant || null,
+          fatContent: candFat,
+          productForm: null,
+          eachSizeValue: cand.sizeValue,
+          eachSizeUnit: cand.sizeUnit,
+          innerPackCount: cand.packCount ?? 1,
+          saleUnitType: null,
+          sampleThumbCropPath: null,
+          validationWarnings: [],
+          sourceOfferKeys: [],
+          retailers: [],
+          operatorDecision: 'proposed',
+          createdAt: '',
+          updatedAt: ''
+        }
+        const identityCompatible = tempRegistry.areIdentitiesEquivalent(attrs, candAsTemp)
+
+        // Material identity contradictions (brand mismatch, incompatible pack/size, conflicting variant/fat/type/organic/sub-brand tokens)
+        // must NEVER remain linked even if a stale operatorDecision === 'approved' was previously recorded.
+        if (!suff.isSufficient || !packCompat.isCompatible || !identityCompatible) {
+          delete proposals[offerKey]
+          invalidateOfferKey(offerKey)
+        }
+      }
+    }
+
+    return invalidatedOfferKeys
   }
 
   /**
@@ -2338,11 +2938,18 @@ export class CatalogMatchingOrchestrator {
         temporaryId: null,
         confidence: 'low',
         matchMethod: 'deterministic',
-        validationIssues: sufficiency.reasons.map((msg, idx) => ({
-          severity: 'warning' as const,
-          code: sufficiency.codes[idx] || 'INSUFFICIENT_IDENTITY',
-          message: msg
-        })),
+        validationIssues: sufficiency.reasons.map((msg, idx) => {
+          const code = sufficiency.codes[idx] || 'INSUFFICIENT_IDENTITY'
+          const isInfoBrandNotice =
+            (code === 'UNKNOWN_BRAND' || code === 'UNBRANDED_COMMODITY') &&
+            !item.normalizedAttrs.hasBrandConflict &&
+            !sufficiency.codes.includes('CONFLICTING_BRAND_EVIDENCE')
+          return {
+            severity: (isInfoBrandNotice ? 'info' : 'warning') as 'info' | 'warning',
+            code,
+            message: msg
+          }
+        }),
         evidenceAnnotation: item.normalizedAttrs.evidenceAnnotation || null,
         operatorDecision: 'proposed',
         updatedAt: nowIso
@@ -2584,5 +3191,150 @@ export class CatalogMatchingOrchestrator {
       outcome: 'needs_review',
       message: 'Prior match invalidated after identity edit; marked Needs Review (no unauthorized paid API calls made).'
     }
+  }
+
+  /**
+   * Explicit zero-cost deterministic-only matching refresh for Step 3.
+   * Re-runs local cache, deterministic identity matching, bilingual brand candidate retrieval,
+   * and temporary grouping without dispatching any Gemini API requests ($0.0000 API spend).
+   */
+  public async refreshDeterministicOnly(params: {
+    batchId: string
+    offers: UnifiedBatchOffer[]
+    supabase?: SupabaseClient | null
+    databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+  }): Promise<MatchingRunManifest> {
+    const { batchId, offers, supabase, databaseContext } = params
+    const existing = this.loadManifest(batchId)
+    const nowIso = new Date().toISOString()
+
+    if (!supabase) {
+      if (existing) {
+        return this.revalidateSavedManifestProposals(existing, offers) || existing
+      }
+      throw new Error('CATALOG_MATCHING_CLIENT_UNAVAILABLE: Reference DB client unavailable for deterministic refresh.')
+    }
+
+    const tempRegistry = new TemporaryProductRegistry(
+      batchId,
+      existing?.temporaryProducts
+    )
+    const proposals: Record<string, MatchingProposal> = existing ? { ...(existing.proposals || {}) } : {}
+    const totals: MatchingTotals = existing?.totals
+      ? { ...existing.totals }
+      : {
+          totalExtractedOffers: offers.length,
+          uniqueIdentitiesCount: offers.length,
+          cacheMatchesCount: 0,
+          deterministicMatchesCount: 0,
+          geminiEvaluatedCount: 0,
+          proposedExistingCount: 0,
+          proposedTemporaryCount: 0,
+          unresolvedCount: 0,
+          validationWarningsCount: 0,
+          actualCostUsd: 0,
+          estimatedCostUsd: 0,
+          geminiRequestsCount: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0
+        }
+
+    if (existing) {
+      this.refreshSavedMatchingState({
+        offers,
+        proposals,
+        tempRegistry,
+        consumerImageApprovals: existing.consumerImageApprovals,
+        nonCatalogApprovals: existing.nonCatalogApprovals
+      })
+    }
+
+    const groups = this.brandGroupingService.groupOffersByBrand(offers)
+    for (const group of groups) {
+      const retrieval = await this.brandGroupingService.retrieveBrandCandidates(supabase, group)
+      const candidateMap = new Map(retrieval.candidates.map((c) => [String(c.id), c]))
+      const unresolvedOrUnapproved = group.uniqueIdentities.filter((item) =>
+        item.memberOffers.some((o) => !proposals[o.batchOfferKey] || proposals[o.batchOfferKey].decision === 'unresolved')
+      )
+      if (unresolvedOrUnapproved.length > 0) {
+        const remaining = await this.resolveLocalZeroCostItems({
+          group,
+          candidates: retrieval.candidates,
+          candidateMap,
+          items: unresolvedOrUnapproved,
+          proposals,
+          totals,
+          tempRegistry,
+          supabase,
+          databaseContext
+        })
+        for (const unresItem of remaining) {
+          for (const off of unresItem.memberOffers) {
+            if (!proposals[off.batchOfferKey]) {
+              proposals[off.batchOfferKey] = {
+                batchOfferKey: off.batchOfferKey,
+                sourceOfferId: off.sourceOfferId,
+                sourcePage: off.sourcePage,
+                leafletId: off.leafletId,
+                supermarketName: off.supermarketName,
+                decision: 'unresolved',
+                matchedProductId: null,
+                matchedProduct: null,
+                temporaryId: null,
+                confidence: 'low',
+                matchMethod: 'deterministic',
+                validationIssues: [
+                  {
+                    severity: 'info',
+                    code: 'DETERMINISTIC_UNRESOLVED_CANDIDATES_EXIST',
+                    message: 'Brand has existing catalog candidates requiring manual review or AI matching.'
+                  }
+                ],
+                operatorDecision: 'proposed',
+                updatedAt: nowIso
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const tempGroups = tempRegistry.getGroups()
+    this.applyDeterministicProposalReconciliation({
+      proposals,
+      temporaryProducts: tempGroups,
+      offers,
+      nowIso
+    })
+    this.recomputeProposalDecisionTotals(totals, proposals, existing?.requests || {})
+
+    const nextManifest: MatchingRunManifest = {
+      schemaVersion: '1.0',
+      batchId,
+      runId: existing?.runId || `det_${Date.now()}`,
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso,
+      status: existing?.status || 'completed',
+      matchingDatabaseContext: databaseContext || existing?.matchingDatabaseContext || 'PRODUCTION_UI',
+      model: existing?.model || 'gemini-4-hydrogen',
+      thinkingLevel: existing?.thinkingLevel || 'MEDIUM',
+      executionMode: existing?.executionMode || 'flex',
+      brandSummaries: existing?.brandSummaries || {},
+      totals,
+      proposals,
+      temporaryProducts: tempGroups,
+      requests: existing?.requests || {},
+      requestOrder: existing?.requestOrder || [],
+      runHistory: existing?.runHistory || [],
+      approvedMaxBudgetUsd: existing?.approvedMaxBudgetUsd ?? null,
+      stoppedReason: existing?.stoppedReason ?? null,
+      error: existing?.error ?? null,
+      consumerImageApprovals: existing?.consumerImageApprovals || {},
+      nonCatalogApprovals: existing?.nonCatalogApprovals || {}
+    }
+
+    this.saveManifestAtomic(nextManifest)
+    return nextManifest
   }
 }

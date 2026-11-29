@@ -2587,7 +2587,7 @@ export async function publishStagedLeafletDraftToDb(
           id: effectiveSupermarketId,
           slug: confirmedRetailer.resolvedSlug || null,
           name_en: confirmedRetailer.resolvedNameEn || confirmedRetailer.detectedName || null,
-          name_ar: confirmedRetailer.resolvedNameAr || confirmedRetailer.detectedName || null
+          name_ar: confirmedRetailer.resolvedNameAr || null
         },
         { supabaseClient: options?.supabaseClient }
       )
@@ -3201,12 +3201,11 @@ export async function publishStagedLeafletDraftToDb(
                 primaryImageId = insertedImg.id
               }
 
-              // Update products table
+              // Update products table authoritative primary image pointer
               await supabase
                 .from('products')
                 .update({
-                  approved_primary_image_id: primaryImageId,
-                  default_image_url: publicUrl
+                  approved_primary_image_id: primaryImageId
                 })
                 .eq('id', productId)
             } else {

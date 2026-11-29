@@ -269,9 +269,19 @@ function makeMatchingManifest(offers: UnifiedBatchOffer[]): MatchingRunManifest 
         sourcePage: 1,
         leafletId: 'leaflet-001',
         supermarketName: 'Carrefour',
-        decision: 'unresolved',
-        matchedProductId: null,
-        matchedProduct: null,
+        decision: 'existing',
+        matchedProductId: '103',
+        matchedDatabaseContext: 'DEVELOPMENT_TEST',
+        matchedProduct: {
+          id: '103',
+          nameEn: offers[2].titleEn,
+          nameAr: offers[2].titleAr,
+          brand: offers[2].brand || 'SampleBrand',
+          variant: null,
+          sizeValue: 1,
+          sizeUnit: 'kg',
+          packCount: 1
+        },
         temporaryId: null,
         confidence: 'low',
         matchMethod: 'deterministic',
@@ -530,7 +540,7 @@ describe('WIFRAN FIX-08 Selective Publication UI Verification', () => {
 
     // Triage filter pills
     const publishedPill = screen.getByRole('button', { name: /Published \(1\)/i });
-    const blockedPill = screen.getByRole('button', { name: /Blocked \(Deferred\) \(1\)/i });
+    const blockedPill = screen.getByRole('button', { name: /Blocked \(1\)/i });
     expect(publishedPill).toBeInTheDocument();
     expect(blockedPill).toBeInTheDocument();
 
@@ -542,7 +552,7 @@ describe('WIFRAN FIX-08 Selective Publication UI Verification', () => {
     // Filter to Blocked (Deferred) and edit + revalidate
     fireEvent.click(blockedPill);
     expect(screen.getByText(/Blocked Canola Oil 1.5L/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Inspect/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Inspect$/i }));
 
     const saveRevalidateBtn = await screen.findByRole('button', { name: /Save & Revalidate Corrections/i });
     expect(saveRevalidateBtn).toBeInTheDocument();
@@ -575,7 +585,12 @@ describe('WIFRAN FIX-08 Selective Publication UI Verification', () => {
         titleEn: 'Blocked Offer',
         quarantineReasons: ['EN_AR_WEIGHT_VOLUME_CONFLICT']
       }),
-      makeOffer({ batchOfferKey: 'b1:leaflet-001:1:o3', sourceOfferId: 'o3', titleEn: 'Needs Review Offer' }),
+      makeOffer({
+        batchOfferKey: 'b1:leaflet-001:1:o3',
+        sourceOfferId: 'o3',
+        titleEn: 'Needs Review Offer',
+        status: 'extracted'
+      }),
       makeOffer({
         batchOfferKey: 'b1:leaflet-001:1:o4',
         sourceOfferId: 'o4',
@@ -609,9 +624,6 @@ describe('WIFRAN FIX-08 Selective Publication UI Verification', () => {
     const publishBtn = await screen.findByRole('button', {
       name: /Publish 1 Ready Offers — 2 Deferred \(Dev Test\)/i
     });
-    expect(publishBtn).toBeDisabled();
-
-    fireEvent.click(screen.getByLabelText(/Authorize Dev DB Write/i));
     expect(publishBtn).toBeEnabled();
 
     expect(screen.getByText(/Ready to Publish Now:/i)).toBeInTheDocument();

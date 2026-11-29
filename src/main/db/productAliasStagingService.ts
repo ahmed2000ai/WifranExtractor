@@ -1,5 +1,7 @@
 import crypto from 'crypto'
 import { validateProductIdentityCompatibility } from './productIdentityCompatibilityValidator'
+import { detectExplicitPhysicalMultipack } from '../../shared/utils/packageQuantitySafeguards'
+import { parseAndNormalizeQuantity } from '../../shared/utils/priceAndUnitNormalizer'
 import type {
   ProductAliasProposal,
   ProductAliasAuditEntry,
@@ -61,6 +63,85 @@ export function computeCanonicalAliasKey(alias: string | null | undefined): stri
 }
 
 /**
+ * Constructs identity compatibility input strictly from reliable source evidence
+ * and the alias text itself (never blindly copying target catalog product attributes).
+ * Unknown packaging attributes are preserved as unknown / undefined.
+ */
+export function buildAliasOfferEvidenceForCompatibility(
+  aliasText: string,
+  sourceEvidence?: ProductEvidenceSnapshot
+): Record<string, any> {
+  const titleEn = (sourceEvidence?.titleEn || aliasText || '').trim()
+  const titleAr = (sourceEvidence?.titleAr || (hasArabic(aliasText) ? aliasText : '')).trim() || undefined
+  const combinedText = `${titleEn} ${titleAr || ''}`.trim()
+
+  const explicitMultipack = detectExplicitPhysicalMultipack(combinedText)
+  const rawSaleUnit = sourceEvidence?.saleUnitType ? String(sourceEvidence.saleUnitType).trim().toLowerCase() : ''
+
+  const hasReliableSize =
+    (sourceEvidence?.sizeValue != null && Boolean(sourceEvidence?.sizeUnit)) ||
+    (explicitMultipack.unitSizeValue != null && Boolean(explicitMultipack.unitSizeUnit))
+
+  const parsedQty = parseAndNormalizeQuantity({
+    title_en: titleEn,
+    title_ar: titleAr || '',
+    size_text: '',
+    item_domain: 'grocery',
+    unit_type: rawSaleUnit || null,
+    ai_pack_quantity: sourceEvidence?.packCount ?? (explicitMultipack.isMultipack ? explicitMultipack.packCount : null),
+    ai_each_size_value: sourceEvidence?.sizeValue ?? explicitMultipack.unitSizeValue ?? null,
+    ai_each_size_unit: (sourceEvidence?.sizeUnit ?? explicitMultipack.unitSizeUnit ?? null) as any,
+    is_uniform_size_across_variants: true
+  })
+
+  const derivedSizeValue =
+    sourceEvidence?.sizeValue ??
+    explicitMultipack.unitSizeValue ??
+    (parsedQty.each_size_value != null ? Number(parsedQty.each_size_value) : undefined)
+
+  const derivedSizeUnit =
+    sourceEvidence?.sizeUnit ??
+    explicitMultipack.unitSizeUnit ??
+    (parsedQty.each_size_unit || undefined)
+
+  const explicitPackCount =
+    sourceEvidence?.packCount != null
+      ? Number(sourceEvidence.packCount)
+      : explicitMultipack.isMultipack && explicitMultipack.packCount != null
+        ? explicitMultipack.packCount
+        : parsedQty.pack_quantity > 1
+          ? parsedQty.pack_quantity
+          : undefined
+
+  let derivedSaleUnitType = 'unknown'
+  if (rawSaleUnit && rawSaleUnit !== 'unknown') {
+    derivedSaleUnitType = rawSaleUnit
+  } else if (explicitPackCount != null && explicitPackCount > 1) {
+    derivedSaleUnitType = 'pack'
+  } else if (/\b(?:per\s*kg|\/\s*kg)\b|بالكيلو|للكيلو/i.test(combinedText)) {
+    derivedSaleUnitType = 'kg'
+  } else if (
+    explicitPackCount === 1 ||
+    hasReliableSize ||
+    derivedSizeValue != null ||
+    /\b(?:bag|bottle|can|jar|box|tin|pouch|sachet|pc|pcs|piece)\b|حبة|كيس|عبوة|علبة|زجاجة/i.test(combinedText)
+  ) {
+    derivedSaleUnitType = 'each'
+  }
+
+  return {
+    title_en: titleEn,
+    title_ar: titleAr,
+    brand_name: sourceEvidence?.brandEn || sourceEvidence?.brandAr || undefined,
+    each_size_value: derivedSizeValue,
+    each_size_unit: derivedSizeUnit,
+    inner_pack_count: explicitPackCount,
+    sale_unit_type: derivedSaleUnitType,
+    variant_or_flavor: sourceEvidence?.variantEn || sourceEvidence?.variantAr || undefined
+  }
+}
+
+/**
  * Computes a deterministic SHA-256 hash of a product's verified identity facts and proposal evidence.
  * Used to detect stale proposals if the catalog product changes prior to review.
  */
@@ -72,9 +153,9 @@ export function computeEvidenceSnapshotHash(product: any, evidence?: ProductEvid
     name_ar: String(product?.name_ar || product?.title_ar || ''),
     brand_en: String(product?.brand_en || product?.brand_name_en || product?.brand_name || ''),
     brand_ar: String(product?.brand_ar || product?.brand_name_ar || ''),
-    size_value: product?.size_value != null ? Number(product.size_value) : (product?.each_size_value != null ? Number(product.each_size_value) : (product?.default_pack_size_value != null ? Number(product.default_pack_size_value) : null)),
-    size_unit: String(product?.size_unit || product?.each_size_unit || product?.default_pack_size_unit || ''),
-    pack_count: product?.pack_count != null ? Number(product.pack_count) : (product?.inner_pack_count != null ? Number(product.inner_pack_count) : 1),
+    size_value: product?.size_value != null ? Number(product.size_value) : (product?.each_size_value != null ? Number(product.each_size_value) : null),
+    size_unit: String(product?.size_unit || product?.each_size_unit || ''),
+    pack_count: product?.pack_count != null ? Number(product.pack_count) : (product?.inner_pack_count != null ? Number(product.inner_pack_count) : null),
     variant_name_en: String(product?.variant_name_en || product?.variant_en || ''),
     verified: isVerified
   }
@@ -223,17 +304,8 @@ export async function proposeProductAlias(
     }
   }
 
-  // 2. Validate Identity Compatibility
-  const offerForCompat = {
-    title_en: input.sourceEvidence?.titleEn || input.aliasText,
-    title_ar: input.sourceEvidence?.titleAr || (hasArabic(input.aliasText) ? input.aliasText : undefined),
-    brand_name: input.sourceEvidence?.brandEn || input.sourceEvidence?.brandAr || product.brand_name_en || product.brand_name || '',
-    each_size_value: input.sourceEvidence?.sizeValue ?? (product.each_size_value != null ? product.each_size_value : product.size_value),
-    each_size_unit: input.sourceEvidence?.sizeUnit ?? (product.each_size_unit || product.size_unit),
-    inner_pack_count: input.sourceEvidence?.packCount ?? (product.inner_pack_count != null ? product.inner_pack_count : product.pack_count),
-    sale_unit_type: 'each',
-    variant_or_flavor: input.sourceEvidence?.variantEn || input.sourceEvidence?.variantAr || product.variant_name_en || product.variant_or_flavor
-  }
+  // 2. Validate Identity Compatibility strictly from source packaging evidence
+  const offerForCompat = buildAliasOfferEvidenceForCompatibility(input.aliasText, input.sourceEvidence)
   const compat = validateProductIdentityCompatibility(offerForCompat, product)
 
   // 3. Conflict Detection against Existing Database Aliases
@@ -608,17 +680,11 @@ export async function reviewProductAlias(
     }
   }
 
-  // 8. Handle Approval — Revalidate Identity Compatibility
-  const offerForCompat = {
-    title_en: proposal.sourceCatalogEvidence?.titleEn || proposal.aliasText,
-    title_ar: proposal.sourceCatalogEvidence?.titleAr || (hasArabic(proposal.aliasText) ? proposal.aliasText : undefined),
-    brand_name: proposal.sourceCatalogEvidence?.brandEn || proposal.sourceCatalogEvidence?.brandAr || product.brand_name_en || product.brand_name || '',
-    each_size_value: proposal.sourceCatalogEvidence?.sizeValue ?? (product.each_size_value != null ? product.each_size_value : product.size_value),
-    each_size_unit: proposal.sourceCatalogEvidence?.sizeUnit ?? (product.each_size_unit || product.size_unit),
-    inner_pack_count: proposal.sourceCatalogEvidence?.packCount ?? (product.inner_pack_count != null ? product.inner_pack_count : product.pack_count),
-    sale_unit_type: 'each',
-    variant_or_flavor: proposal.sourceCatalogEvidence?.variantEn || proposal.sourceCatalogEvidence?.variantAr || product.variant_name_en || product.variant_or_flavor
-  }
+  // 8. Handle Approval — Revalidate Identity Compatibility strictly from source packaging evidence
+  const offerForCompat = buildAliasOfferEvidenceForCompatibility(
+    proposal.aliasText,
+    proposal.sourceCatalogEvidence
+  )
   const compat = validateProductIdentityCompatibility(offerForCompat, product)
   if (!compat.isCompatible) {
     return {

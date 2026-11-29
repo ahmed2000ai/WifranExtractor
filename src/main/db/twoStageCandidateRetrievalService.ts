@@ -57,7 +57,7 @@ export const CANDIDATE_FETCH_LIMIT = 25
 export const OVERFLOW_PROBE_LIMIT = CANDIDATE_FETCH_LIMIT + 1 // 26
 
 export const PRODUCT_COLUMNS =
-  'id, name_en, name_ar, slug, item_name_complete, canonical_product_key, brand_id, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, sale_unit_type, verification_status, approved_primary_image_id, default_image_url'
+  'id, name_en, name_ar, slug, item_name_complete, canonical_product_key, brand_id, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, sale_unit_type, verification_status, approved_primary_image_id'
 
 export interface OfferCandidateSearchInput {
   titleEn?: string | null
@@ -501,7 +501,19 @@ export async function retrieveBroadCandidates(
             .ilike('item_name_complete', term)
             .limit(OVERFLOW_PROBE_LIMIT)
 
-          if (!compErr && prodsComp) {
+          if (compErr) {
+            const msg = String(compErr.message || '')
+            if (!/item_name_complete/i.test(msg)) {
+              hasLookupFailure = true
+              branchDiagnostics.push({
+                branchName: 'products_item_name_complete',
+                queryTerm: term,
+                returnedRows: 0,
+                isTruncated: false,
+                error: compErr.message
+              })
+            }
+          } else if (prodsComp) {
             totalDiscovered += prodsComp.length
             const compTruncated =
               (compCount != null && compCount > CANDIDATE_FETCH_LIMIT) ||

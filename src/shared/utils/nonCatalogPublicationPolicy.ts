@@ -7,9 +7,16 @@ import {
 } from '../types/catalogMatching'
 import { UnifiedBatchOffer } from '../types/batchExtraction'
 import { detectItemDomainFromTitle, normalizeArabicNumerals } from './priceAndUnitNormalizer'
+import { validateOfferQuantityConsistency } from './quantityConsistency'
+import {
+  computeAuthoritativeUnitPricing,
+  normalizeMeasurementUnitCode,
+  resolveEffectiveIndivisibleSaleUnit
+} from './offerCommercialCalculator'
 import {
   computeDocumentIdFromFingerprint,
-  computeOfferAnchorSignature
+  isExtractionReferencePlaceholder,
+  generateDurableItemAnchor
 } from './sourceIdentityAndDuplicateUtils'
 
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/
@@ -68,7 +75,9 @@ const CONFLICT_FLAG_PATTERNS = [
   /UNCERTAIN_PRICE_BASIS/i,
   /UNRESOLVABLE_PROMO_QUANTITY/i,
   /PACKAGING_SEMANTICS_AMBIGUOUS/i,
-  /BOGO_MISSING_QUANTITY/i
+  /BOGO_MISSING_QUANTITY/i,
+  /CONFLICTING_BRAND_EVIDENCE/i,
+  /BRAND_CONFLICT/i
 ]
 
 const LOOSE_PRODUCE_REGEX =
@@ -82,9 +91,6 @@ const PACKAGED_CPG_OVERRIDE_REGEX =
 
 const BAKERY_REGEX =
   /\b(bakery|in-house|fresh\s+bread|bread|croissant|brioche|baguette|toast|cake|pastry|pastries|baklava|samoli|fatayer|manakeesh|bun(?:s)?|donut(?:s)?|muffin)\b|(مخبز|خبز|كرواسون|بريوش|توست|كيك|كعك|تورتة|معجنات|فطائر|فطيرة|بقلاوة|صامولي|مناقيش|دونات)/i
-
-const FOOD_OR_GROCERY_TITLE_REGEX =
-  /\b(milk|yogurt|cheese|butter|ghee|oil|olive|rice|pasta|sugar|flour|tea|coffee|water|juice|soda|cola|pepsi|chocolate|candy|biscuit|wafer|chips|snack|honey|jam|tuna|beans|sauce|ketchup|mayonnaise|bread|croissant|tomato(?:es)?|potato(?:es)?|onion(?:s)?|banana(?:s)?|apple(?:s)?|chicken|beef|lamb|mutton|fish|shrimp|dates)\b|(حليب|لبن|زبادي|جبن|زبدة|سمن|زيت|أرز|ارز|مكرونة|سكر|دقيق|شاي|قهوة|ماء|مياه|عصير|شوكولاته|شوكولاتة|بسكويت|بطاطس|طماطم|بصل|موز|تفاح|دجاج|لحم|سمك|خبز|تمر|تونة|عسل|مربى)/i
 
 const ASSORTMENT_TITLE_REGEX =
   /\b(assorted|asstd|variety|mixed|flavors?|flavours?|multi[- ]?choice|choices|selected\s+varieties)\b|(?<![\p{L}\p{N}_])(نكهات|مشكل|متنوع|منوع|أو|عدة\s*أنواع|اختيارات)(?![\p{L}\p{N}_])/iu
@@ -341,23 +347,22 @@ export function computeStableSourceOfferId(
   const pagePadded = String(Math.max(1, Number(pageNum) || 1)).padStart(3, '0')
   const strippedSourceId =
     docScope.startsWith('doc_') ? rawSourceId.replace(/^leaflet-\d+[:_-]+/i, '') : rawSourceId
-  const looksLikeArrayIndexPlaceholder =
-    !strippedSourceId || /^p?\d+[_-]o\d+(?:_sub\d+)?$/i.test(strippedSourceId)
 
-  // ID-02: Prefer semantic+spatial card anchor over volatile OCR array index placeholders when anchor evidence exists
+  const looksLikeArrayIndexPlaceholder = isExtractionReferencePlaceholder(strippedSourceId)
+
+  // ID-02: Prefer durable semantic+spatial card anchor over volatile OCR array index placeholders
   if (looksLikeArrayIndexPlaceholder) {
     const explicitAnchor =
       (offer.sourceOfferAnchor || '').trim() ||
-      (offer.titleEn || offer.titleAr || offer.sourceBboxNorm
-        ? computeOfferAnchorSignature({
-            sourcePage: pageNum,
-            supermarketId: offer.supermarketId,
+      (offer.titleEn || offer.titleAr || offer.sourceBboxNorm || offer.brand
+        ? generateDurableItemAnchor({
+            brand: offer.brand || (offer as any).brandEn || (offer as any).brandAr,
             titleEn: offer.titleEn,
             titleAr: offer.titleAr,
-            brand: offer.brand,
-            promoPrice: offer.promoPrice,
-            originalPrice: offer.originalPrice,
-            sizeOrWeight: offer.sizeOrWeight,
+            innerPackCount: offer.inner_pack_count,
+            eachSizeValue: offer.each_size_value,
+            eachSizeUnit: offer.each_size_unit,
+            variantOrFlavor: offer.variantOrFlavor,
             bboxNorm: offer.sourceBboxNorm,
             fallbackRawId: rawSourceId
           })
@@ -452,6 +457,11 @@ export function assessOfferQuantitySemanticsConflict(
     sale_unit_type?: string | null
   }
 ): QuantitySemanticsConflictResult {
+  const isAssortedTitle = /assorted|متنوع|مشكل/i.test(`${offer.titleEn || ''} ${offer.titleAr || ''}`)
+  if (isAssortedTitle) {
+    return { hasConflict: false, conflictKind: 'none', reason: null }
+  }
+
   const enMeasures = extractDistinctMeasurements(offer.titleEn)
   const arMeasures = extractDistinctMeasurements(offer.titleAr)
   if (enMeasures.length === 0 || arMeasures.length === 0) {
@@ -635,57 +645,41 @@ export function isFragmentedOrInvalidTitle(titleEn?: string | null, titleAr?: st
 function resolvePerUnitPricing(
   offer: Partial<UnifiedBatchOffer>,
   promoPrice: number,
-  isAssortment: boolean
-): { unitPrice: number | null; unitPriceUnit: string | null; basisEstablished: boolean } {
-  if (!Number.isFinite(promoPrice) || promoPrice <= 0 || isAssortment) {
-    return { unitPrice: null, unitPriceUnit: null, basisEstablished: false }
+  isAssortment: boolean,
+  isHeterogeneousBundle?: boolean,
+  resolvedItemDomain?: string | null
+): {
+  unitPrice: number | null
+  unitPriceUnit: string | null
+  basisEstablished: boolean
+  retailerCheckoutMultibuyQty?: number | null
+  factoryBonusPaidQty?: number | null
+  factoryBonusFreeQty?: number | null
+  comparisonUnitPrice?: number | null
+  comparisonDenominatorQty?: number | null
+  comparisonDenominatorUnit?: string | null
+  effectivePricePerRetailUnit?: number | null
+} {
+  const domainAdjustedOffer =
+    resolvedItemDomain != null
+      ? { ...(offer as Record<string, any>), item_domain: resolvedItemDomain }
+      : (offer as Record<string, any>)
+  const res = computeAuthoritativeUnitPricing(domainAdjustedOffer, promoPrice, isAssortment, isHeterogeneousBundle)
+  return {
+    unitPrice: res.unitPrice,
+    unitPriceUnit: res.unitPriceUnit,
+    basisEstablished: res.basisEstablished,
+    retailerCheckoutMultibuyQty: res.retailerCheckoutMultibuyQty,
+    factoryBonusPaidQty: res.factoryBonusPaidQty,
+    factoryBonusFreeQty: res.factoryBonusFreeQty,
+    comparisonUnitPrice: res.comparisonUnitPrice,
+    comparisonDenominatorQty: res.comparisonDenominatorQty,
+    comparisonDenominatorUnit: res.comparisonDenominatorUnit,
+    effectivePricePerRetailUnit: res.effectivePricePerRetailUnit
   }
-
-  const saleUnitType = (offer.sale_unit_type || '').toLowerCase().trim()
-  const eachVal = offer.each_size_value != null ? Number(offer.each_size_value) : null
-  const eachUnit = (offer.each_size_unit || '').toLowerCase().trim()
-  const packCount =
-    offer.inner_pack_count != null && Number(offer.inner_pack_count) > 0
-      ? Number(offer.inner_pack_count)
-      : 1
-
-  const combinedTitle = normalizeArabicNumerals(`${offer.titleEn || ''} ${offer.titleAr || ''}`)
-  const hasPerKgTitleSignal =
-    /\b(?:per\s*kg|\/\s*kg|1\s*kg)\b|للكيلو|بالكيلو|\b1\s*(?:كيلو|كجم)\b/i.test(combinedTitle)
-
-  if (saleUnitType === 'kg' && (eachVal == null || eachVal === 1 || hasPerKgTitleSignal)) {
-    const divisorKg = eachVal && eachUnit === 'kg' ? eachVal : 1
-    return {
-      unitPrice: Number((promoPrice / divisorKg).toFixed(2)),
-      unitPriceUnit: 'kg',
-      basisEstablished: true
-    }
-  }
-
-  if (eachVal && eachVal > 0 && (eachUnit === 'kg' || eachUnit === 'g')) {
-    const totalKg = (eachUnit === 'kg' ? eachVal : eachVal / 1000) * packCount
-    if (totalKg > 0) {
-      return {
-        unitPrice: Number((promoPrice / totalKg).toFixed(2)),
-        unitPriceUnit: 'kg',
-        basisEstablished: true
-      }
-    }
-  }
-
-  if (eachVal && eachVal > 0 && (eachUnit === 'l' || eachUnit === 'ml')) {
-    const totalL = (eachUnit === 'l' ? eachVal : eachVal / 1000) * packCount
-    if (totalL > 0) {
-      return {
-        unitPrice: Number((promoPrice / totalL).toFixed(2)),
-        unitPriceUnit: 'L',
-        basisEstablished: true
-      }
-    }
-  }
-
-  return { unitPrice: null, unitPriceUnit: null, basisEstablished: false }
 }
+
+export { normalizeMeasurementUnitCode, resolveEffectiveIndivisibleSaleUnit }
 
 /**
  * Deterministic 3-way publication gate separating:
@@ -748,32 +742,17 @@ export function assessOfferPublicationOutcome(params: {
     normCategoryHint === 'electronics' ||
     normCategoryHint === 'appliance' ||
     normCategoryHint === 'appliances'
-  const explicitFoodOrGroceryTitle =
-    FOOD_OR_GROCERY_TITLE_REGEX.test(combinedTitle) ||
-    PACKAGED_CPG_OVERRIDE_REGEX.test(combinedTitle) ||
-    LOOSE_PRODUCE_REGEX.test(combinedTitle) ||
-    MEAT_SEAFOOD_REGEX.test(combinedTitle) ||
-    BAKERY_REGEX.test(combinedTitle)
 
-  // Contradictory category evidence must be quarantined for review rather than guessing grocery
+  // Contradictory category evidence (e.g. extractedDomain='grocery' vs explicit non-grocery tag/appliance/electronics)
+  // Explicit non-grocery offers (e.g. "Milk frother" with item_domain='appliance') must NOT be quarantined solely for a food word in the title.
   if (
-    (explicitNonGroceryTag && (normExtractedDomain === 'grocery' || explicitFoodOrGroceryTitle)) ||
+    (explicitNonGroceryTag && normExtractedDomain === 'grocery') ||
     (normExtractedDomain === 'grocery' && (itemDomain === 'electronics' || itemDomain === 'appliance' || itemDomain === 'other_non_grocery'))
   ) {
     quarantineReasons.push('CONFLICTING_CATEGORY_EVIDENCE')
     correctionReasons.push(
       `Contradictory category evidence (extractedDomain=${extractedDomainRaw ?? 'null'}, commodity_tag=${commodityTagRaw ?? 'null'}, category_hint=${categoryHintRaw ?? 'null'}).`
     )
-  } else if (
-    !normCommodity &&
-    !normCategoryHint &&
-    !normExtractedDomain &&
-    !explicitFoodOrGroceryTitle &&
-    itemDomain === 'grocery'
-  ) {
-    // No structured category evidence and no recognizable food/consumable/personal-care/non-grocery title signal
-    quarantineReasons.push('MISSING_OR_UNVERIFIED_CATEGORY_EVIDENCE')
-    correctionReasons.push('Category evidence is missing and title does not clearly establish grocery eligibility.')
   }
 
   // 1. Critical factual integrity checks (applies across all outcomes)
@@ -914,6 +893,49 @@ export function assessOfferPublicationOutcome(params: {
     }
   }
 
+  // Enforce arithmetic and semantic quantity/pack consistency (e.g. inner_pack * each_size = total_content)
+  const internalQtyConsistency = validateOfferQuantityConsistency({
+    inner_pack_count:
+      offer.inner_pack_count ??
+      canonical?.content?.pack_quantity ??
+      canonical?.quantity_semantics?.inner_count ??
+      null,
+    each_size_value:
+      offer.each_size_value ??
+      canonical?.content?.each_size_value ??
+      canonical?.quantity_semantics?.per_inner_content?.value ??
+      null,
+    each_size_unit:
+      offer.each_size_unit ??
+      canonical?.content?.each_size_unit ??
+      canonical?.quantity_semantics?.per_inner_content?.unit ??
+      null,
+    total_content_value:
+      offer.total_content_value ??
+      canonical?.content?.total_content_value ??
+      canonical?.quantity_semantics?.total_content?.value ??
+      null,
+    total_content_unit:
+      offer.total_content_unit ??
+      canonical?.content?.total_content_unit ??
+      canonical?.quantity_semantics?.total_content?.unit ??
+      null,
+    sale_unit_type: offer.sale_unit_type ?? canonical?.quantity_semantics?.sale_unit ?? null,
+    sizeOrWeight: offer.sizeOrWeight ?? canonical?.content?.size_text ?? null,
+    quantity_semantics:
+      (offer as any).quantity_semantics ??
+      canonical?.quantity_semantics?.semantics_type ??
+      null,
+    assortment_status: offer.assortment_status ?? canonical?.assortment?.status ?? null,
+    is_per_weight_pricing: (offer as any).is_per_weight_pricing ?? null
+  })
+  if (!internalQtyConsistency.isValid) {
+    quarantineReasons.push(internalQtyConsistency.code || 'CONTRADICTORY_QUANTITY_FIELDS')
+    correctionReasons.push(
+      internalQtyConsistency.reason || 'Contradictory quantity or pack fields.'
+    )
+  }
+
   // BOGO / buy-N / bundle without clear price or ambiguous promo mechanic
   const promoText = `${offer.promoNotes || ''} ${offer.promotion_mechanic || ''} ${titleEn || ''} ${titleAr || ''}`
   if (/\b(?:buy\s*\?|x\s*\?)\b/i.test(promoText) || /\buncertain\s+price\b/i.test(promoText)) {
@@ -982,13 +1004,22 @@ export function assessOfferPublicationOutcome(params: {
   const v3SubItemsCount = Array.isArray(canonical?.reconciled_v3?.sub_items)
     ? canonical.reconciled_v3.sub_items.length
     : 0
-  const rawAssortmentStatus =
-    canonical?.assortment?.status ??
-    v3CardAssortment ??
-    offer.assortment_status ??
-    rawAttrs.assortment_status ??
-    offer.matchingEvidence?.assortment_status ??
-    null
+  const isDecomposedChild =
+    offer.decomposedChildIndex != null ||
+    v3RetentionMode === 'reconciled_single_sku' ||
+    canonical?.reconciled_v3?.retention_mode === 'reconciled_single_sku'
+  const rawAssortmentStatus = isDecomposedChild
+    ? offer.assortment_status ??
+      canonical?.assortment?.status ??
+      offer.matchingEvidence?.assortment_status ??
+      rawAttrs.assortment_status ??
+      null
+    : canonical?.assortment?.status ??
+      v3CardAssortment ??
+      offer.assortment_status ??
+      rawAttrs.assortment_status ??
+      offer.matchingEvidence?.assortment_status ??
+      null
   const operatorConfirmedSingleSku = offer.matchingEvidence?.assortment_status === 'single_sku'
   const isExplicitAssortment =
     !operatorConfirmedSingleSku &&
@@ -999,8 +1030,8 @@ export function assessOfferPublicationOutcome(params: {
       rawAssortmentStatus === 'unsplit_assortment' ||
       rawAssortmentStatus === 'assorted' ||
       v3RetentionMode === 'unsplit_assortment' ||
-      v3RetentionMode === 'decomposed_shared_promo_parent' ||
-      (v3SubItemsCount > 1 && offer.decomposedChildIndex == null) ||
+      (!isDecomposedChild && v3RetentionMode === 'decomposed_shared_promo_parent') ||
+      (v3SubItemsCount > 1 && !isDecomposedChild) ||
       ASSORTMENT_TITLE_REGEX.test(combinedTitle) ||
       (offer as any).brandStatus === 'multi_brand' ||
       canonical?.product_facts?.brand_assertion?.state === 'multi_brand')
@@ -1014,7 +1045,19 @@ export function assessOfferPublicationOutcome(params: {
       ? 'single_sku'
       : 'unknown_composition'
 
-  const perUnitPricing = resolvePerUnitPricing(offer, promoPrice, isExplicitAssortment)
+  const isHeterogeneousBundle =
+    Boolean((offer as any).is_heterogeneous_bundle) ||
+    Boolean(canonical?.price_terms?.is_heterogeneous_bundle) ||
+    Boolean(canonical?.quantity_semantics?.is_heterogeneous_bundle) ||
+    (Boolean(offer.free_units_text) && (canonical?.reconciled_v3?.sub_items?.length ?? 0) >= 2)
+
+  const perUnitPricing = resolvePerUnitPricing(
+    offer,
+    promoPrice,
+    isExplicitAssortment,
+    isHeterogeneousBundle,
+    itemDomain
+  )
 
   // Check if catalog-linked (only when no critical fact conflicts exist)
   const tempGroup =
@@ -1023,14 +1066,17 @@ export function assessOfferPublicationOutcome(params: {
     proposal.temporaryId.length > 0
       ? temporaryProducts?.[proposal.temporaryId] ?? null
       : null
-  const isDefaultConsumerDomainEarly =
-    itemDomain === 'grocery' || itemDomain === 'household' || itemDomain === 'personal_care'
-
   const hasApprovedTempLink =
     !isExplicitAssortment &&
     tempGroup?.operatorDecision === 'approved' &&
     proposal?.operatorDecision !== 'rejected' &&
     approval?.decision !== 'rejected'
+
+  const isItemPricedOrMerchandise =
+    itemDomain !== 'grocery' ||
+    offer.sale_unit_type === 'piece' ||
+    offer.sale_unit_type === 'pack' ||
+    (offer.sale_unit_type !== 'kg' && (!tempGroup?.eachSizeUnit || tempGroup.eachSizeUnit === 'pcs' || tempGroup.eachSizeUnit === 'pc'))
 
   const hasValidAutoProvisionalTempLink =
     !isExplicitAssortment &&
@@ -1039,11 +1085,11 @@ export function assessOfferPublicationOutcome(params: {
     tempGroup!.operatorDecision !== 'rejected' &&
     proposal?.operatorDecision !== 'rejected' &&
     approval?.decision !== 'rejected' &&
-    isDefaultConsumerDomainEarly &&
     assortmentStatus !== 'multiple_variants' &&
     assortmentStatus !== 'ambiguous_alternatives' &&
     Boolean((tempGroup!.productNameEn || tempGroup!.productNameAr || '').trim()) &&
     (offer.sale_unit_type === 'kg' ||
+      isItemPricedOrMerchandise ||
       (typeof tempGroup!.eachSizeValue === 'number' &&
         Number.isFinite(tempGroup!.eachSizeValue) &&
         tempGroup!.eachSizeValue > 0 &&
@@ -1066,7 +1112,7 @@ export function assessOfferPublicationOutcome(params: {
       catalogMatchStatus: 'verified_linked',
       exactIdentityStatus: 'verified_sku',
       assortmentStatus,
-      comparisonDisabled: false,
+      comparisonDisabled: isHeterogeneousBundle ? true : false,
       unresolvedReason: null,
       quarantineReasons: [],
       correctionReasons: [],
@@ -1085,22 +1131,12 @@ export function assessOfferPublicationOutcome(params: {
       catalogMatchStatus: 'candidate_pending_review',
       exactIdentityStatus: 'unresolved',
       assortmentStatus,
-      comparisonDisabled: false,
+      comparisonDisabled: true,
       unresolvedReason: null,
       quarantineReasons: [],
       correctionReasons: [],
       perUnitPricing
     }
-  }
-
-  // Non-grocery scope gate (WP2 §4): preserve source record, keep out of default consumer feed
-  const isDefaultConsumerDomain =
-    itemDomain === 'grocery' || itemDomain === 'household' || itemDomain === 'personal_care'
-  if (!isDefaultConsumerDomain) {
-    quarantineReasons.push('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
-    correctionReasons.push(
-      `Domain '${itemDomain}' is excluded from WP2 default grocery consumer feed; archived without consumer publication.`
-    )
   }
 
   // Classify eligible non-catalog category (prioritize structured domain & packaged CPG guards before keyword fallback)
@@ -1129,39 +1165,39 @@ export function assessOfferPublicationOutcome(params: {
           eachUnitLower !== 'kg'
       ))
 
-  if (isDefaultConsumerDomain) {
-    if (isExplicitAssortment) {
-      category = 'unsplit_assortment'
-    } else if (
-      normExtractedDomain === 'bakery_inhouse' ||
-      (normExtractedDomain !== 'household' &&
-        normExtractedDomain !== 'personal_care' &&
-        !PACKAGED_CPG_OVERRIDE_REGEX.test(combinedTitle) &&
-        BAKERY_REGEX.test(combinedTitle))
-    ) {
-      category = 'in_house_bakery'
-    } else if (!isPackagedCpg && LOOSE_PRODUCE_REGEX.test(combinedTitle)) {
-      category = 'loose_produce'
-    } else if (!isPackagedCpg && MEAT_SEAFOOD_REGEX.test(combinedTitle)) {
-      category = 'meat_seafood_by_weight'
-    } else if (normExtractedDomain === 'fresh_loose' || isPerWeightSale) {
-      category = MEAT_SEAFOOD_REGEX.test(combinedTitle) ? 'meat_seafood_by_weight' : 'loose_produce'
-    } else {
-      category = 'valid_grocery_unresolved_sku'
-    }
+  if (isExplicitAssortment) {
+    category = 'unsplit_assortment'
+  } else if (
+    normExtractedDomain === 'bakery_inhouse' ||
+    (normExtractedDomain !== 'household' &&
+      normExtractedDomain !== 'personal_care' &&
+      !PACKAGED_CPG_OVERRIDE_REGEX.test(combinedTitle) &&
+      BAKERY_REGEX.test(combinedTitle))
+  ) {
+    category = 'in_house_bakery'
+  } else if (!isPackagedCpg && LOOSE_PRODUCE_REGEX.test(combinedTitle)) {
+    category = 'loose_produce'
+  } else if (!isPackagedCpg && MEAT_SEAFOOD_REGEX.test(combinedTitle)) {
+    category = 'meat_seafood_by_weight'
+  } else if (normExtractedDomain === 'fresh_loose' || isPerWeightSale) {
+    category = MEAT_SEAFOOD_REGEX.test(combinedTitle) ? 'meat_seafood_by_weight' : 'loose_produce'
+  } else if (itemDomain === 'grocery') {
+    category = 'valid_grocery_unresolved_sku'
+  } else {
+    category = 'valid_general_merchandise_unresolved_sku'
   }
 
   const unresolvedReason =
-    !isDefaultConsumerDomain
-      ? `Non-grocery item (${itemDomain}) is excluded from the default consumer grocery feed.`
-      : proposal?.validationIssues?.map((v) => v.message).join(' | ') ||
-        (isExplicitAssortment
-          ? 'Unsplit multi-variant assortment cannot map to a single manufacturer SKU.'
-          : category === 'loose_produce' || category === 'meat_seafood_by_weight' || category === 'in_house_bakery'
-          ? `Variable-weight or in-house retail offer (${category}) without a fixed manufacturer barcode/SKU.`
-          : 'Manufacturer product identity is not linked to a verified catalog SKU.')
+    proposal?.validationIssues?.map((v) => v.message).join(' | ') ||
+    (isExplicitAssortment
+      ? 'Unsplit multi-variant assortment cannot map to a single manufacturer SKU.'
+      : category === 'loose_produce' || category === 'meat_seafood_by_weight' || category === 'in_house_bakery'
+      ? `Variable-weight or in-house retail offer (${category}) without a fixed manufacturer barcode/SKU.`
+      : category === 'valid_general_merchandise_unresolved_sku'
+      ? 'General merchandise / non-grocery product identity is not linked to a verified catalog SKU.'
+      : 'Manufacturer product identity is not linked to a verified catalog SKU.')
 
-  const isEligible = quarantineReasons.length === 0 && isDefaultConsumerDomain
+  const isEligible = quarantineReasons.length === 0
   const catalogMatchStatus: OfferPublicationAssessment['catalogMatchStatus'] =
     quarantineReasons.some(
       (r) =>
@@ -1194,7 +1230,7 @@ export function assessOfferPublicationOutcome(params: {
   }
 
   // Eligible for safe non-catalog publication; operator explicit approval determines publish vs pending/rejected
-  if (approval?.decision === 'rejected') {
+  if (approval?.decision === 'rejected' || proposal?.operatorDecision === 'rejected') {
     return {
       batchOfferKey: offer.batchOfferKey,
       outcome: 'quarantined',
@@ -1208,13 +1244,115 @@ export function assessOfferPublicationOutcome(params: {
       comparisonDisabled: true,
       unresolvedReason,
       quarantineReasons: ['OPERATOR_REJECTED_NON_CATALOG'],
-      correctionReasons: ['Operator rejected non-catalog publication for this offer.'],
+      correctionReasons: ['Operator rejected publication for this offer.'],
       perUnitPricing
     }
   }
 
-  const isAutoApprovedAssortment = category === 'unsplit_assortment' || isExplicitAssortment
-  const isOperatorApproved = approval?.decision === 'approved' || isAutoApprovedAssortment
+  const hasProposalBrandConflict = Boolean(
+    proposal?.validationIssues?.some((i) => /CONFLICTING_BRAND|BRAND_CONFLICT/i.test(String(i.code)))
+  )
+  if (hasProposalBrandConflict && !quarantineReasons.includes('CONFLICTING_BRAND_EVIDENCE')) {
+    quarantineReasons.push('CONFLICTING_BRAND_EVIDENCE')
+    correctionReasons.push('Conflicting brand evidence requires operator verification.')
+  }
+
+  const hasUnresolvedPackagingOrFlavorAmbiguity = Boolean(
+    proposal?.validationIssues?.some(
+      (i) =>
+        i.code === 'PACKAGING_SEMANTICS_AMBIGUOUS' ||
+        i.code === 'AMBIGUOUS_UNSPECIFIED_MARINADE_OR_FLAVOR'
+    )
+  )
+
+  const hasUnresolvedProposalAmbiguity = Boolean(
+    proposal?.validationIssues?.some(
+      (i) =>
+        i.code === 'PACKAGING_SEMANTICS_AMBIGUOUS' ||
+        i.code === 'MULTI_OPTION_SLASH_TITLE' ||
+        i.code === 'MULTI_BRAND_ASSORTMENT' ||
+        i.code === 'CONFLICTING_BRAND_EVIDENCE' ||
+        i.code === 'AMBIGUOUS_UNSPECIFIED_MARINADE_OR_FLAVOR'
+    )
+  )
+
+  const rawBrandLower = String(offer.brandEn || offer.brand || offer.brandAr || '')
+    .trim()
+    .toLowerCase()
+  const isUnbrandedOrMissingBrand =
+    !rawBrandLower ||
+    /^(?:unbranded|unbranded_commodity|unknown|unknown_brand|no\s*brand|non-branded|generic|بدون\s*علامة(?:\s*تجارية)?|بدون\s*ماركة|علامة\s*غير\s*محددة)$/i.test(
+      rawBrandLower
+    ) ||
+    Boolean(
+      proposal?.validationIssues?.some(
+        (i) => i.code === 'UNBRANDED_COMMODITY' || i.code === 'UNKNOWN_BRAND'
+      )
+    )
+
+  const hasBlockingNonBrandGroceryIssue = Boolean(
+    proposal?.validationIssues?.some(
+      (i) =>
+        i.code === 'MISSING_UNIT_SIZE' ||
+        i.code === 'MISSING_PRODUCT_IDENTITY' ||
+        i.code === 'EVIDENCE_OVERLAY_ASSORTMENT' ||
+        i.code === 'MULTI_OPTION_SLASH_TITLE' ||
+        i.code === 'MULTI_BRAND_ASSORTMENT' ||
+        i.code === 'AMBIGUOUS_UNSPECIFIED_MARINADE_OR_FLAVOR' ||
+        i.code === 'PACKAGING_SEMANTICS_AMBIGUOUS' ||
+        i.code === 'CONFLICTING_BRAND_EVIDENCE'
+    )
+  )
+
+  const isSafeGenericCommodity =
+    !hasUnresolvedPackagingOrFlavorAmbiguity &&
+    !hasProposalBrandConflict &&
+    (category === 'loose_produce' ||
+      category === 'meat_seafood_by_weight' ||
+      category === 'in_house_bakery' ||
+      proposal?.validationIssues?.some((i) => i.code === 'UNBRANDED_COMMODITY') ||
+      (proposal?.validationIssues?.some((i) => i.code === 'UNKNOWN_BRAND') &&
+        !hasBlockingNonBrandGroceryIssue) ||
+      (isUnbrandedOrMissingBrand &&
+        !hasBlockingNonBrandGroceryIssue &&
+        Number.isFinite(promoPrice) &&
+        promoPrice > 0 &&
+        quarantineReasons.length === 0))
+
+  const isGeneralMerchandise =
+    itemDomain === 'electronics' || itemDomain === 'appliance' || itemDomain === 'other_non_grocery'
+  const isSafeSizeOptional =
+    !hasUnresolvedProposalAmbiguity &&
+    !hasProposalBrandConflict &&
+    isGeneralMerchandise &&
+    Number.isFinite(promoPrice) &&
+    promoPrice > 0 &&
+    quarantineReasons.length === 0
+
+  const isAutoApprovedAssortment =
+    v3RetentionMode !== 'unsplit_non_catalog_candidate' &&
+    !hasUnresolvedPackagingOrFlavorAmbiguity &&
+    !hasProposalBrandConflict &&
+    (category === 'unsplit_assortment' || isExplicitAssortment) &&
+    Number.isFinite(promoPrice) &&
+    promoPrice > 0 &&
+    quarantineReasons.length === 0
+
+  const isSafePackagedGrocery =
+    category === 'valid_grocery_unresolved_sku' &&
+    !hasBlockingNonBrandGroceryIssue &&
+    !hasUnresolvedProposalAmbiguity &&
+    !hasProposalBrandConflict &&
+    Number.isFinite(promoPrice) &&
+    promoPrice > 0 &&
+    quarantineReasons.length === 0
+
+  const isOperatorApproved =
+    approval?.decision === 'approved' ||
+    isAutoApprovedAssortment ||
+    isSafeGenericCommodity ||
+    isSafeSizeOptional ||
+    isSafePackagedGrocery
   if (!isOperatorApproved) {
     correctionReasons.push('OPERATOR_NON_CATALOG_APPROVAL_REQUIRED')
   }
@@ -1222,8 +1360,8 @@ export function assessOfferPublicationOutcome(params: {
   return enforceV3PublicationQuarantineInvariant({
     batchOfferKey: offer.batchOfferKey,
     outcome: isOperatorApproved ? 'approved_non_catalog' : 'quarantined',
-    isEligibleForNonCatalogPublication: true,
-    isSafeForNonCatalogPublication: true,
+    isEligibleForNonCatalogPublication: !hasProposalBrandConflict && quarantineReasons.length === 0,
+    isSafeForNonCatalogPublication: isOperatorApproved,
     category,
     itemDomain,
     catalogMatchStatus,
@@ -1231,7 +1369,7 @@ export function assessOfferPublicationOutcome(params: {
     assortmentStatus,
     comparisonDisabled: true,
     unresolvedReason,
-    quarantineReasons: [],
+    quarantineReasons: [...quarantineReasons],
     correctionReasons,
     perUnitPricing
   }, {

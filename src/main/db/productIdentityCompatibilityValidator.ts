@@ -414,10 +414,10 @@ export function extractProductIdentityFacts(product: any): ExtractedIdentityFact
   let sizeVal: number | null =
     product.each_size_value != null
       ? Number(product.each_size_value)
-      : (product.default_pack_size_value != null ? Number(product.default_pack_size_value) : keySizeVal)
+      : keySizeVal
 
   let sizeUnit: CanonicalExtractionUnit | null =
-    canonicalizeUnit(product.each_size_unit || product.default_pack_size_unit) || keySizeUnit
+    canonicalizeUnit(product.each_size_unit) || keySizeUnit
 
   let packCount: number | null =
     product.inner_pack_count != null ? Number(product.inner_pack_count) : keyPack

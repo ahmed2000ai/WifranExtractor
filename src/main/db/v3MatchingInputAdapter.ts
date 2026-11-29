@@ -25,7 +25,7 @@ import {
 } from '../../shared/utils/nonCatalogPublicationPolicy';
 import { BrandGroupingService } from './brandGroupingService';
 import { evaluateIdentitySufficiency } from './productIdentityPolicy';
-import { FACTUAL_PUBLICATION_CONFLICT_CODES } from '../ocr/offerV3DecompositionEngine';
+import { FACTUAL_PUBLICATION_CONFLICT_CODES, evaluateFactoryBonusPackConsistency } from '../ocr/offerV3DecompositionEngine';
 
 export interface V3MatchableChildCandidate {
   parent_source_offer_id: string;
@@ -158,8 +158,11 @@ export function adaptV3DecompositionToOfflineMatching(
         card.quantity_and_promo.factory_bonus_paid_qty && card.quantity_and_promo.factory_bonus_free_qty
           ? `${card.quantity_and_promo.factory_bonus_paid_qty}+${card.quantity_and_promo.factory_bonus_free_qty} Free`
           : null,
+      factory_bonus_paid_qty: card.quantity_and_promo.factory_bonus_paid_qty ?? null,
+      factory_bonus_free_qty: card.quantity_and_promo.factory_bonus_free_qty ?? null,
       customer_limit: child.customer_limit_pcs,
       promo_condition_quantity: child.retailer_checkout_multibuy_qty,
+      retailer_checkout_multibuy_qty: child.retailer_checkout_multibuy_qty ?? null,
       promotion_mechanic: child.retailer_checkout_multibuy_qty ? 'multi_buy' : 'standard_price',
       bundle_quantity: null,
       quantity_semantics:
@@ -271,6 +274,15 @@ export function adaptV3DecompositionToOfflineMatching(
         ? 'multiple_variants'
         : 'unknown_composition';
 
+  const bonusCheck = card.quantity_and_promo.sale_basis === 'factory_bonus_pack'
+    ? evaluateFactoryBonusPackConsistency(
+        card,
+        card.quantity_and_promo.manufacturer_pack_count,
+        `${src.raw_text.title_en || ''} ${src.raw_text.title_ar || ''} ${src.raw_text.size_text || ''} ${src.raw_text.promo_badge_text || ''}`
+      )
+    : null;
+  const isHeterogeneousBonus = Boolean(bonusCheck?.isHeterogeneous && bonusCheck?.isValid);
+
   const parentOfferForPolicyCheck: UnifiedBatchOffer = {
     batchOfferKey: `${batchId}:${src.leaflet_id}:p${src.page_number}:${src.source_offer_id}`,
     batchId,
@@ -311,9 +323,16 @@ export function adaptV3DecompositionToOfflineMatching(
         ? card.quantity_and_promo.each_size_value * card.quantity_and_promo.manufacturer_pack_count
         : null,
     total_content_unit: card.quantity_and_promo.each_size_unit,
-    free_units_text: null,
+    free_units_text:
+      card.quantity_and_promo.factory_bonus_paid_qty && card.quantity_and_promo.factory_bonus_free_qty
+        ? `${card.quantity_and_promo.factory_bonus_paid_qty}+${card.quantity_and_promo.factory_bonus_free_qty} Free`
+        : null,
+    factory_bonus_paid_qty: card.quantity_and_promo.factory_bonus_paid_qty ?? null,
+    factory_bonus_free_qty: card.quantity_and_promo.factory_bonus_free_qty ?? null,
+    is_heterogeneous_bundle: isHeterogeneousBonus,
     customer_limit: card.quantity_and_promo.customer_limit_pcs,
     promo_condition_quantity: card.quantity_and_promo.retailer_checkout_multibuy_qty,
+    retailer_checkout_multibuy_qty: card.quantity_and_promo.retailer_checkout_multibuy_qty ?? null,
     promotion_mechanic: card.quantity_and_promo.retailer_checkout_multibuy_qty ? 'multi_buy' : 'standard_price',
     bundle_quantity: null,
     quantity_semantics:
@@ -357,6 +376,7 @@ export function adaptV3DecompositionToOfflineMatching(
         retailer_checkout_multibuy_qty: card.quantity_and_promo.retailer_checkout_multibuy_qty ?? null,
         promo_conditions: card.pricing.promo_conditions ?? null,
         price_role_confidence: card.pricing.price_role_confidence,
+        is_heterogeneous_bundle: isHeterogeneousBonus,
         is_conditional_price:
           Boolean(card.quantity_and_promo.loyalty_required) ||
           card.pricing.price_basis === 'buy_n' ||
@@ -382,8 +402,7 @@ export function adaptV3DecompositionToOfflineMatching(
   const parentQuarantinedByV3 =
     decomposition.parent_offer_retention_mode === 'quarantined_do_not_publish' ||
     factualConflictCodes.length > 0 ||
-    decomposition.normalized_card.pricing.currency !== 'SAR' ||
-    decomposition.normalized_card.non_grocery_specs.excluded_from_default_grocery_feed;
+    decomposition.normalized_card.pricing.currency !== 'SAR';
 
   if (parentQuarantinedByV3) {
     matchableChildren.length = 0;

@@ -17,7 +17,8 @@ const api = {
   },
   files: {
     selectPdf: (): Promise<any> => ipcRenderer.invoke('file:selectPdf'),
-    selectMultiplePdfs: (): Promise<any[]> => ipcRenderer.invoke('file:selectMultiplePdfs')
+    selectMultiplePdfs: (): Promise<any[]> => ipcRenderer.invoke('file:selectMultiplePdfs'),
+    inspectPdfAsync: (input: { filePath: string }): Promise<any> => ipcRenderer.invoke('file:inspectPdfAsync', input)
   },
   pdf: {
     getPageCount: (filePath: string): Promise<number> => ipcRenderer.invoke('pdf:getPageCount', filePath),
@@ -248,10 +249,13 @@ const api = {
   batch: {
     backfillHistory: (options?: any): Promise<any> => ipcRenderer.invoke('batch:backfillHistory', options),
     inspectDuplicates: (input: any): Promise<any> => ipcRenderer.invoke('batch:inspectDuplicates', input),
+    validatePreflight: (input: any): Promise<any> => ipcRenderer.invoke('batch:validatePreflight', input),
     create: (input: any): Promise<any> => ipcRenderer.invoke('batch:create', input),
     start: (input: any): Promise<any> => ipcRenderer.invoke('batch:start', input),
     cancel: (batchId: string): Promise<any> => ipcRenderer.invoke('batch:cancel', batchId),
     resume: (input: any): Promise<any> => ipcRenderer.invoke('batch:resume', input),
+    runExceptionRecovery: (input: { batchId: string; leafletId?: string; approvedMaxBudgetUsd?: number | null }): Promise<any> =>
+      ipcRenderer.invoke('batch:runExceptionRecovery', input),
     getManifest: (batchId: string): Promise<any> => ipcRenderer.invoke('batch:getManifest', batchId),
     list: (): Promise<any[]> => ipcRenderer.invoke('batch:list'),
     getUnifiedOffers: (input: any): Promise<any[]> => ipcRenderer.invoke('batch:getUnifiedOffers', input),
@@ -281,6 +285,17 @@ const api = {
     clearActiveSession: (): Promise<any> => ipcRenderer.invoke('batch:clearActiveSession'),
     split: (input: { sourceBatchId: string; selectedLeafletIds: string[] }): Promise<any> =>
       ipcRenderer.invoke('batch:split', input),
+    getTrace: (batchId: string, limit?: number): Promise<any[]> =>
+      ipcRenderer.invoke('batch:getTrace', batchId, limit),
+    exportTrace: (batchId: string, format?: 'json' | 'jsonl'): Promise<string> =>
+      ipcRenderer.invoke('batch:exportTrace', batchId, format),
+    onTraceEvent: (callback: (event: any) => void) => {
+      const listener = (_event: any, data: any) => callback(data);
+      ipcRenderer.on('batch:trace-event', listener);
+      return () => {
+        ipcRenderer.removeListener('batch:trace-event', listener);
+      };
+    },
     onProgress: (callback: (event: any) => void) => {
       const listener = (_event: any, data: any) => callback(data);
       ipcRenderer.on('batch:progress', listener);
@@ -292,6 +307,8 @@ const api = {
   matching: {
     estimate: (batchId: string): Promise<any> => ipcRenderer.invoke('matching:estimate', batchId),
     start: (input: any): Promise<any> => ipcRenderer.invoke('matching:start', input),
+    refreshDeterministic: (input: any): Promise<any> =>
+      ipcRenderer.invoke('matching:refreshDeterministic', input),
     pause: (batchId: string): Promise<any> => ipcRenderer.invoke('matching:pause', batchId),
     cancel: (batchId: string): Promise<any> => ipcRenderer.invoke('matching:cancel', batchId),
     getRetryFailedSummary: (batchId: string): Promise<any> =>
@@ -302,6 +319,8 @@ const api = {
     saveConsumerImageApproval: (input: any): Promise<any> =>
       ipcRenderer.invoke('matching:saveConsumerImageApproval', input),
     publishApproved: (input: any): Promise<any> => ipcRenderer.invoke('matching:publishApproved', input),
+    cancelPublishConfirmation: (input: { confirmationToken?: string | null }): Promise<any> =>
+      ipcRenderer.invoke('matching:cancelPublishConfirmation', input),
     getPublicationHistory: (input?: any): Promise<any[]> =>
       ipcRenderer.invoke('matching:getPublicationHistory', input),
     getPublicationOperationDetails: (input: { context?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'; publishOperationId: string }): Promise<any> =>
@@ -325,6 +344,13 @@ const api = {
       ipcRenderer.on('matching:progress', listener);
       return () => {
         ipcRenderer.removeListener('matching:progress', listener);
+      };
+    },
+    onPublicationProgress: (callback: (event: any) => void) => {
+      const listener = (_event: any, data: any) => callback(data);
+      ipcRenderer.on('matching:publicationProgress', listener);
+      return () => {
+        ipcRenderer.removeListener('matching:publicationProgress', listener);
       };
     }
   }

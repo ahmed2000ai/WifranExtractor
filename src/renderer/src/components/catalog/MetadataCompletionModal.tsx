@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import { useEscapeToClose } from '../../hooks/useEscapeToClose'
 import type { StagedLeafletHeader, StagedLeafletDraft } from '../../../../shared/types/productImageEnrichment'
 import { mergeSupermarketCatalogLists } from '../../../../shared/utils/supermarketCandidateUtils'
 
@@ -50,6 +51,7 @@ export function MetadataCompletionModal({
 
   const [saving, setSaving] = useState<boolean>(false)
   const [formError, setFormError] = useState<string | null>(null)
+  useEscapeToClose(true, onClose, { disabled: saving })
 
   // 1. Fetch Supermarkets & Regions from DB via IPC / Reference Data
   useEffect(() => {

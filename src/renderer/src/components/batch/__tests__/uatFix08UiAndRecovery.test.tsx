@@ -132,6 +132,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-UAT-FIX-08 — UI Cleanup, Duplicate Pr
         name: 'othaim.pdf',
         extension: '.pdf',
         sizeBytes: 4096,
+        contentFingerprint: 'fp-othaim-001',
         pageCount: 50,
         pageSelectionMode: 'specific',
         pageSelectionInput: '27, 41',
@@ -367,10 +368,19 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-UAT-FIX-08 — UI Cleanup, Duplicate Pr
     };
 
     const publishApprovedMock = vi.fn(async ({ preflightOnly }: { preflightOnly?: boolean }) => ({
+      success: true,
+      targetProjectRef: 'swratbmclahjyekouned',
+      confirmationToken: preflightOnly ? 'tok-prod-recon-1' : undefined,
       preflight: {
+        ready: true,
         preflightReady: true,
         blockingReasons: [],
         existingProductMatchesCount: 2,
+        newProductsToCreateCount: 1,
+        approvedNonCatalogCount: 0,
+        deferredOffersCount: 0,
+        quarantinedOffersCount: 0,
+        alreadyPublishedOffersCount: 1,
         temporaryGroupsCount: 1,
         reconciliationSummary: {
           newCount: 1,
@@ -392,7 +402,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-UAT-FIX-08 — UI Cleanup, Duplicate Pr
           ]
         }
       },
-      publishResult: preflightOnly
+      result: preflightOnly
         ? undefined
         : {
             success: true,
@@ -415,7 +425,8 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-UAT-FIX-08 — UI Cleanup, Duplicate Pr
         pause: vi.fn(async () => ({ message: 'paused' })),
         cancel: vi.fn(async () => ({ message: 'cancelled' })),
         saveDecision: vi.fn(async () => manifest),
-        publishApproved: publishApprovedMock
+        publishApproved: publishApprovedMock,
+        cancelPublishConfirmation: vi.fn(async () => ({ invalidated: true }))
       }
     };
 
@@ -427,16 +438,14 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-UAT-FIX-08 — UI Cleanup, Duplicate Pr
       />
     );
 
-    const reconcileBtn = await screen.findByRole('button', { name: /Preflight & Reconcile DB/i });
-    const publishBtn = screen.getByRole('button', { name: /Publish \d+ Ready Offers/i });
+    const publishBtn = await screen.findByRole('button', { name: /Publish \d+ Ready Offers/i });
 
-    // Manifest has matchingDatabaseContext = PRODUCTION_UI -> auto-selects PRODUCTION_UI target
-    await waitFor(() => {
-      expect(screen.getByLabelText(/Authorize Production DB Publish/i)).toBeInTheDocument();
-    });
-    expect(publishBtn).toBeDisabled();
+    // Standalone Authorize Production checkbox & Preflight button are removed from Step 4 normal workflow
+    expect(screen.queryByLabelText(/Authorize Production DB Publish/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Preflight & Reconcile DB/i })).not.toBeInTheDocument();
 
-    fireEvent.click(reconcileBtn);
+    // Clicking Publish automatically runs read-only preflight first
+    fireEvent.click(publishBtn);
 
     expect(
       await screen.findByText(/Pre-Publication Database Reconciliation \(PRODUCTION_UI\)/i)
@@ -447,12 +456,15 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-UAT-FIX-08 — UI Cleanup, Duplicate Pr
     expect(screen.getByText(/Conflicts: 1/i)).toBeInTheDocument();
     expect(screen.getByText(/promoPrice: 12.5 → 10.95/i)).toBeInTheDocument();
 
+    // Toggling Approve Update / Override Logical Conflict invalidates stale confirmation and requires re-preflight
     fireEvent.click(screen.getByLabelText(/Approve Update/i));
     fireEvent.click(screen.getByLabelText(/Override Logical Conflict/i));
-    fireEvent.click(screen.getByLabelText(/Authorize Production DB Publish/i));
 
     expect(publishBtn).toBeEnabled();
     fireEvent.click(publishBtn);
+
+    const confirmPublishBtn = await screen.findByRole('button', { name: /^Confirm & Publish$/i });
+    fireEvent.click(confirmPublishBtn);
 
     await waitFor(() => {
       expect(publishApprovedMock).toHaveBeenLastCalledWith(
@@ -460,6 +472,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-UAT-FIX-08 — UI Cleanup, Duplicate Pr
           batchId: 'batch-prod-recon',
           targetContext: 'PRODUCTION_UI',
           operatorAuthorizedProductionPublish: true,
+          confirmationToken: 'tok-prod-recon-1',
           enforceUpdateApproval: true,
           approvedUpdateSourceIds: ['doc_1:p001:i001:s01'],
           overrideConflictSourceIds: ['doc_1:p001:i002:s01'],

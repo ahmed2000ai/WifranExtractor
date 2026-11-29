@@ -18,6 +18,7 @@ export type OfferDiagnosticKind =
   | 'ready'
   | 'published'
   | 'non_grocery_excluded'
+  | 'unpriced_banner_deferred'
   | 'extraction_conflict'
   | 'missing_identity'
   | 'manual_review_required'
@@ -32,6 +33,7 @@ export interface OfferReviewTriageResult {
   reasons: string[]
   blockingReasons: string[]
   reviewReasons: string[]
+  informationalNotices?: string[]
   technicalReasons?: string[]
   assessment: OfferPublicationAssessment
   metadataAccepted: boolean
@@ -55,7 +57,9 @@ function buildOperatorFacingConflictMessages(params: {
   if (
     allCodes.has('EN_AR_WEIGHT_VOLUME_CONFLICT') ||
     allCodes.has('EN_AR_PACK_COUNT_CONFLICT') ||
-    allCodes.has('PROMO_QTY_VS_MFG_PACK_CONFLICT')
+    allCodes.has('PROMO_QTY_VS_MFG_PACK_CONFLICT') ||
+    allCodes.has('CONTRADICTORY_QUANTITY_FIELDS') ||
+    allCodes.has('CONTRADICTORY_MULTIPACK_SEMANTICS')
   ) {
     messages.push(
       isOilOrBottle
@@ -76,12 +80,14 @@ function buildOperatorFacingConflictMessages(params: {
     messages.push('Multiple product varieties detected. Verify the varieties before publishing.')
   }
 
-  if (allCodes.has('PRICE_ROLE_AMBIGUOUS') || allCodes.has('INVALID_OR_MISSING_OFFER_PRICE') || allCodes.has('ORIGINAL_PRICE_LESS_THAN_OFFER_PRICE')) {
+  if (allCodes.has('PRICE_ROLE_AMBIGUOUS') || allCodes.has('ORIGINAL_PRICE_LESS_THAN_OFFER_PRICE')) {
     messages.push('Price conflict detected. Verify the promotional and original prices.')
+  } else if (allCodes.has('INVALID_OR_MISSING_OFFER_PRICE')) {
+    messages.push('Promotional banner or advertisement without retail offer price.')
   }
 
-  if (allCodes.has('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')) {
-    messages.push('Non-grocery item excluded from default grocery consumer feed.')
+  if (allCodes.has('CONFLICTING_BRAND_EVIDENCE') || allCodes.has('BRAND_CONFLICT')) {
+    messages.push('Conflicting brand evidence detected. Verify the actual brand before publishing.')
   }
 
   if (messages.length === 0 && hardQuarantines.length > 0) {
@@ -181,6 +187,7 @@ export function classifyOfferReviewTriage(params: {
 
   const blockingReasons: string[] = []
   const reviewReasons: string[] = []
+  const informationalNotices: string[] = []
 
   const metadataAccepted = isOfferMetadataAccepted(offer)
 
@@ -227,13 +234,19 @@ export function classifyOfferReviewTriage(params: {
     (code) => !CURRENCY_CONFLICT_CODE_REGEX.test(String(code)) && !NON_BLOCKING_ASSORTMENT_CODES.has(String(code))
   )
   const rawOfferQuarantines = (Array.isArray(offer.quarantineReasons) ? offer.quarantineReasons : []).filter(
-    (code) => !CURRENCY_CONFLICT_CODE_REGEX.test(String(code)) && !NON_BLOCKING_ASSORTMENT_CODES.has(String(code))
+    (code) =>
+      !CURRENCY_CONFLICT_CODE_REGEX.test(String(code)) &&
+      !NON_BLOCKING_ASSORTMENT_CODES.has(String(code)) &&
+      code !== 'NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE'
   )
   const combinedQuarantines = Array.from(
     new Set([
       ...rawOfferQuarantines,
       ...assessment.quarantineReasons.filter(
-        (code) => !CURRENCY_CONFLICT_CODE_REGEX.test(String(code)) && !NON_BLOCKING_ASSORTMENT_CODES.has(String(code))
+        (code) =>
+          !CURRENCY_CONFLICT_CODE_REGEX.test(String(code)) &&
+          !NON_BLOCKING_ASSORTMENT_CODES.has(String(code)) &&
+          code !== 'NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE'
       )
     ])
   )
@@ -291,13 +304,24 @@ export function classifyOfferReviewTriage(params: {
   if (!proposal) {
     reviewReasons.push('Catalog matching has not run or no proposal exists yet.')
   } else if (proposal.decision === 'unresolved') {
-    const isAutoApprovedAssortment =
+    const isAssortmentOutcome = assessment.category === 'unsplit_assortment' || assessment.assortmentStatus === 'multiple_variants'
+    const hasBrandConflictIssue = Boolean(
+      proposal.validationIssues?.some((i) => /CONFLICTING_BRAND|BRAND_CONFLICT/i.test(String(i.code)))
+    )
+    const hasUnresolvedProposalAmbiguity = Boolean(
+      hasBrandConflictIssue ||
+        proposal.validationIssues?.some(
+          (i) =>
+            i.code === 'PACKAGING_SEMANTICS_AMBIGUOUS' ||
+            i.code === 'AMBIGUOUS_UNSPECIFIED_MARINADE_OR_FLAVOR' ||
+            (!isAssortmentOutcome && (i.code === 'MULTI_OPTION_SLASH_TITLE' || i.code === 'MULTI_BRAND_ASSORTMENT'))
+        )
+    )
+    const isAutoApprovedNonCatalog =
       assessment.isSafeForNonCatalogPublication &&
-      (assessment.category === 'unsplit_assortment' ||
-        offer.assortment_status === 'visual_multiple_variants' ||
-        offer.assortment_status === 'multiple_variants' ||
-        offer.assortment_status === 'unsplit_assortment')
-    if (!isAutoApprovedAssortment && approval?.decision !== 'approved') {
+      !hasUnresolvedProposalAmbiguity
+
+    if (!isAutoApprovedNonCatalog && approval?.decision !== 'approved') {
       reviewReasons.push(
         assessment.unresolvedReason || 'Unresolved catalog identity — inspect, edit, or approve non-catalog if safe.'
       )
@@ -313,8 +337,15 @@ export function classifyOfferReviewTriage(params: {
     } else {
       const hasValidTempName = Boolean((tempGroup.productNameEn || tempGroup.productNameAr || '').trim())
       const isWeighted = String(offer.sale_unit_type || tempGroup.saleUnitType || '').toLowerCase() === 'kg'
+      const isItemPricedOrMerchandise =
+        assessment.itemDomain !== 'grocery' ||
+        (tempGroup as any).domain !== 'grocery' ||
+        ['piece', 'pack', 'unit', 'set', 'pair', 'pcs', 'item'].includes(
+          String(offer.sale_unit_type || tempGroup.saleUnitType || '').toLowerCase()
+        )
       const hasValidTempSize =
         isWeighted ||
+        isItemPricedOrMerchandise ||
         (typeof tempGroup.eachSizeValue === 'number' &&
           Number.isFinite(tempGroup.eachSizeValue) &&
           tempGroup.eachSizeValue > 0 &&
@@ -348,12 +379,73 @@ export function classifyOfferReviewTriage(params: {
     (offer.publicationState?.state === 'published' || offer.status === 'published') &&
     !offer.publicationState?.needsUpdateReview
 
-  const category: ReviewTriageCategory =
-    blockingReasons.length > 0
-      ? 'blocked'
-      : reviewReasons.length > 0
-        ? 'needs_review'
-        : 'ready'
+  const hasGenuinePriceInversion =
+    combinedQuarantines.includes('ORIGINAL_PRICE_LESS_THAN_OFFER_PRICE') ||
+    (typeof offer.promoPrice === 'number' &&
+      typeof offer.originalPrice === 'number' &&
+      offer.promoPrice > offer.originalPrice)
+
+  const isUnpricedBanner =
+    !hasGenuinePriceInversion &&
+    (offer.promoPrice == null || (offer.promoPrice === 0 && (offer.originalPrice == null || offer.originalPrice === 0)))
+
+  const rawBrandLower = String(offer.brandEn || offer.brand || offer.brandAr || '').trim().toLowerCase()
+  const hasBrandConflictFlag =
+    combinedQuarantines.some((c) => /CONFLICTING_BRAND|BRAND_CONFLICT/i.test(c)) ||
+    Boolean(proposal?.validationIssues?.some((i) => /CONFLICTING_BRAND|BRAND_CONFLICT/i.test(i.code)))
+  const hasUnbrandedOrUnknownBrand =
+    !hasBrandConflictFlag &&
+    (!rawBrandLower ||
+      /^(?:unbranded|unbranded_commodity|unknown|unknown_brand|no\s*brand|non-branded|generic|بدون\s*علامة(?:\s*تجارية)?|بدون\s*ماركة|علامة\s*غير\s*محددة)$/i.test(
+        rawBrandLower
+      ) ||
+      Boolean(proposal?.validationIssues?.some((i) => i.code === 'UNKNOWN_BRAND' || i.code === 'UNBRANDED_COMMODITY')))
+  if (hasUnbrandedOrUnknownBrand) {
+    informationalNotices.push(
+      'Brand unidentified or unbranded; eligible for Ready non-catalog publication without exact catalog SKU matching.'
+    )
+  } else if (
+    assessment.outcome === 'approved_non_catalog' &&
+    assessment.exactIdentityStatus === 'unresolved'
+  ) {
+    informationalNotices.push('No exact catalog SKU linked; eligible for Ready non-catalog publication.')
+  }
+
+  let category: ReviewTriageCategory
+  let diagnosticKind: OfferDiagnosticKind
+
+  if (isPublished) {
+    category = 'ready'
+    diagnosticKind = 'published'
+  } else if (isUnpricedBanner) {
+    category = 'deferred'
+    diagnosticKind = 'unpriced_banner_deferred'
+  } else if (blockingReasons.length > 0) {
+    category = 'blocked'
+    diagnosticKind =
+      sanitizedConflictCodes.length > 0 ||
+      hardQuarantines.some((c) => /CONFLICT|PRICE|COMPOUND_TIER_INCOMPLETE/i.test(c)) ||
+      blockingReasons.some((r) => /Invalid validity dates|Environment mismatch|Rejected|Price conflict|Conflicting brand/i.test(r))
+        ? 'extraction_conflict'
+        : 'manual_review_required'
+  } else if (reviewReasons.length > 0) {
+    category = 'needs_review'
+    const hasNonBrandIdentityBlocker = Boolean(
+      proposal?.validationIssues?.some((i) =>
+        /^(?:MISSING_|AMBIGUOUS_|CONFLICTING_BRAND|MULTI_BRAND|MULTI_OPTION|EVIDENCE_OVERLAY|INSUFFICIENT_IDENTITY|REMATCH_IDENTITY)/i.test(
+          i.code
+        )
+      ) ||
+        hardQuarantines.some((c) => /MISSING_UNIT_SIZE|MISSING_PRODUCT_IDENTITY|CONFLICTING_BRAND/i.test(c))
+    )
+    diagnosticKind =
+      hasNonBrandIdentityBlocker || (proposal?.decision === 'unresolved' && !hasUnbrandedOrUnknownBrand)
+        ? 'missing_identity'
+        : 'manual_review_required'
+  } else {
+    category = 'ready'
+    diagnosticKind = 'ready'
+  }
 
   const eligibilityStatus: OfferEligibilityStatus = isPublished ? 'published' : category
 
@@ -365,46 +457,11 @@ export function classifyOfferReviewTriage(params: {
     proposal?.decision === 'existing' &&
     Boolean(proposal?.matchedProductId)
 
-  const isNonGroceryExcluded =
-    combinedQuarantines.includes('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE') ||
-    (assessment.itemDomain !== 'grocery' &&
-      assessment.itemDomain !== 'household' &&
-      assessment.itemDomain !== 'personal_care')
-
-  const hasExtractionConflicts =
-    sanitizedConflictCodes.length > 0 ||
-    hardQuarantines.some(
-      (c) =>
-        /CONFLICT|PRICE_ROLE_AMBIGUOUS|COMPOUND_TIER_INCOMPLETE|MISSING_OR_INVALID_PROMO_PRICE/i.test(
-          c
-        ) || (c === 'V3_PARENT_OFFER_QUARANTINED' && !isNonGroceryExcluded)
-    )
-
-  const hasMissingIdentity =
-    !isNonGroceryExcluded &&
-    (proposal?.decision === 'unresolved' ||
-      proposal?.validationIssues?.some((i) =>
-        /MISSING_|UNKNOWN_BRAND|UNBRANDED|IDENTITY/i.test(i.code)
-      ) ||
-      hardQuarantines.some((c) => /MISSING_UNIT_SIZE|MISSING_PRODUCT_IDENTITY|UNKNOWN_BRAND/i.test(c)))
-
-  const diagnosticKind: OfferDiagnosticKind =
-    isPublished
-      ? 'published'
-      : isNonGroceryExcluded
-      ? 'non_grocery_excluded'
-      : hasExtractionConflicts || blockingReasons.some((r) => /Invalid validity dates|Environment mismatch|Rejected/i.test(r))
-      ? 'extraction_conflict'
-      : hasMissingIdentity
-      ? 'missing_identity'
-      : category === 'ready'
-      ? 'ready'
-      : 'manual_review_required'
-
   const diagnosticLabelMap: Record<OfferDiagnosticKind, string> = {
     ready: 'Ready to Publish',
     published: 'Already Published',
-    non_grocery_excluded: 'Non-Grocery Excluded',
+    non_grocery_excluded: 'Automatically Deferred (Non-Grocery)',
+    unpriced_banner_deferred: 'Automatically Deferred (Unpriced Banner)',
     extraction_conflict: 'Extraction Conflict',
     missing_identity: 'Missing Product Identity',
     manual_review_required: 'Manual Review Required'
@@ -420,6 +477,7 @@ export function classifyOfferReviewTriage(params: {
     reasons: blockingReasons.length > 0 ? blockingReasons : reviewReasons,
     blockingReasons,
     reviewReasons,
+    informationalNotices: Array.from(new Set(informationalNotices)),
     technicalReasons: Array.from(new Set(technicalReasons)),
     assessment,
     metadataAccepted,
@@ -434,6 +492,7 @@ export function summarizeBatchReviewTriage(params: {
 }): BatchReviewTriageSummary {
   const byOfferKey: Record<string, OfferReviewTriageResult> = {}
   let readyCount = 0
+  let deferredCount = 0
   let needsReviewCount = 0
   let blockedCount = 0
   let publishedCount = 0
@@ -449,6 +508,7 @@ export function summarizeBatchReviewTriage(params: {
     byOfferKey[offer.batchOfferKey] = res
     if (res.isPublished) publishedCount++
     else if (res.category === 'ready') readyCount++
+    else if (res.category === 'deferred') deferredCount++
     else if (res.category === 'needs_review') needsReviewCount++
     else blockedCount++
   }
@@ -459,7 +519,7 @@ export function summarizeBatchReviewTriage(params: {
     readyToPublishCount: readyCount,
     needsReviewCount,
     blockedCount,
-    deferredCount: needsReviewCount + blockedCount,
+    deferredCount,
     publishedCount,
     byOfferKey
   }

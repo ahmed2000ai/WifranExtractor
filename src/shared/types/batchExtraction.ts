@@ -76,7 +76,8 @@ export type MetadataAcceptanceStatus =
 export type ReviewTriageCategory =
   | 'ready'
   | 'needs_review'
-  | 'blocked';
+  | 'blocked'
+  | 'deferred';
 
 export type OfferEligibilityStatus =
   | ReviewTriageCategory
@@ -90,6 +91,8 @@ export interface LeafletMetadataRevision {
   metadata: {
     supermarketId?: string | null;
     supermarketName?: string | null;
+    supermarketNameAr?: string | null;
+    retailerPendingCatalogCreation?: boolean;
     locationScope?: 'national' | 'region' | 'city' | null;
     locationLabel?: string | null;
     locationSlug?: string | null;
@@ -158,6 +161,8 @@ export interface MetadataValidityConflictSummary {
 export interface LeafletMetadataScope {
   supermarketId?: string | null;
   supermarketName?: string | null;
+  supermarketNameAr?: string | null;
+  retailerPendingCatalogCreation?: boolean;
   locationScope?: 'national' | 'region' | 'city' | null;
   locationLabel?: string | null;
   locationSlug?: string | null;
@@ -227,6 +232,13 @@ export interface LeafletBatchItem {
   metadata: LeafletMetadataScope;
   startedAt?: string | null;
   completedAt?: string | null;
+  renderDpi?: 200 | 400;
+  geminiMediaResolution?: string;
+  renderedPageDimensions?: { width: number; height: number; dpi: number };
+  mtimeMs?: number;
+  preflightVerified?: boolean;
+  failedPageNumbers?: number[];
+  failedPages?: Array<{ pageNumber: number; error: string; category?: string; attempts?: number }>;
   error?: string | null;
 }
 
@@ -246,6 +258,16 @@ export interface BatchProcessingStages {
   metadata: ProcessingStageStatus;
   crops: ProcessingStageStatus;
   matching: ProcessingStageStatus;
+  stageDurationsMs?: {
+    rendering?: number;
+    b1Extraction?: number;
+    metadata?: number;
+    crops?: number;
+    matching?: number;
+    recovery?: number;
+    total?: number;
+  };
+  perPageTiming?: Record<number, { renderMs?: number; b1Ms?: number; totalMs?: number }>;
 }
 
 export interface BatchMatchingStageSummary {
@@ -295,7 +317,77 @@ export interface BatchManifest {
   publicationOperations?: BatchPublicationOperationRecord[];
   archivedFromActiveWorkspace?: boolean;
   model: string;
+  b1ModelSelection?: import('../utils/b1ModelSelection').B1ModelConfig;
+  renderDpi?: 200 | 400;
+  geminiMediaResolution?: string;
+  transmittedImageDimensions?: { width: number; height: number } | null;
+  stageDurationsMs?: {
+    rendering?: number;
+    b1Extraction?: number;
+    metadata?: number;
+    crops?: number;
+    matching?: number;
+    recovery?: number;
+    total?: number;
+  };
+  preflightVerified?: boolean;
+  preflightSummary?: ExtractionPreflightResult | null;
   error?: string | null;
+}
+
+export interface PreflightLeafletSummary {
+  filePath: string;
+  fileName: string;
+  fileFingerprint: string;
+  pageCount: number;
+  pagesToProcess: number[];
+  reusablePages: number[];
+  payablePages: number[];
+  sourceVerified: boolean;
+  mtimeMs: number;
+  sizeBytes: number;
+}
+
+export interface ExtractionPreflightInput {
+  files: Array<{
+    path: string;
+    name?: string;
+    contentFingerprint?: string;
+    pageCount?: number;
+    pagesToProcess?: number[];
+    sizeBytes?: number;
+    mtimeMs?: number;
+    metadata?: any;
+  }>;
+  extractionPipelineMode?: ExtractionPipelineMode;
+  modelId?: string;
+  tier?: 'flex' | 'standard';
+  renderDpi?: 200 | 400;
+  approvedMaxBudgetUsd?: number | null;
+  forceReextract?: boolean;
+}
+
+export interface ExtractionPreflightResult {
+  ok: boolean;
+  canExecute: boolean;
+  requiresOperatorReauthorization: boolean;
+  reauthorizationReason?: string;
+  error?: {
+    code: string;
+    message: string;
+  };
+  totalSelectedPages: number;
+  totalReusablePages: number;
+  totalPayablePages: number;
+  estimatedCostLowUsd: number;
+  estimatedCostHighUsd: number;
+  maxAuthorizedCapUsd: number;
+  approvedMaxBudgetUsd: number;
+  renderDpi: 200 | 400;
+  modelId: string;
+  tier: 'flex' | 'standard';
+  leaflets: PreflightLeafletSummary[];
+  preflightTimestamp: string;
 }
 
 export interface UnifiedBatchOffer {
@@ -320,6 +412,8 @@ export interface UnifiedBatchOffer {
   // Retailer and leaflet validity
   supermarketId: string | null;
   supermarketName: string | null;
+  supermarketNameAr?: string | null;
+  retailerPendingCatalogCreation?: boolean;
   locationScope: 'national' | 'region' | 'city' | null;
   locationLabel: string | null;
   cityId: string | null;
@@ -341,6 +435,7 @@ export interface UnifiedBatchOffer {
   originalPrice: number | null;
   discountPercent: number | null;
   promoNotes: string | null;
+  price_basis?: string | null;
 
   // Standardized quantity & unit representation
   sizeOrWeight: string | null;
@@ -351,8 +446,12 @@ export interface UnifiedBatchOffer {
   total_content_value: number | null;
   total_content_unit: string | null;
   free_units_text: string | null;
+  factory_bonus_paid_qty?: number | null;
+  factory_bonus_free_qty?: number | null;
+  is_heterogeneous_bundle?: boolean | null;
   customer_limit: number | null;
   promo_condition_quantity?: number | null;
+  retailer_checkout_multibuy_qty?: number | null;
   promotion_mechanic?: string | null;
   bundle_quantity?: number | null;
   quantity_semantics?: 'manufacturer_multipack' | 'retail_promo_quantity' | 'checkout_multibuy' | 'ambiguous' | null;
@@ -391,6 +490,7 @@ export interface UnifiedBatchOffer {
   decomposedChildrenCount?: number | null;
   operatorEdited?: boolean;
   operatorEditedAt?: string | null;
+  operatorEditedFields?: string[];
   originalOcrSnapshot?: Record<string, unknown> | null;
   rematchOutcome?: 'reconciled_existing' | 'reconciled_temporary' | 'needs_review' | 'metadata_only_preserved' | 'not_run';
   rematchMessage?: string | null;

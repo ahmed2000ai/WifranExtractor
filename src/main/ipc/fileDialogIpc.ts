@@ -1,60 +1,31 @@
-import { ipcMain, dialog, app } from 'electron'
-import { stat, readFile } from 'fs/promises'
-import crypto from 'crypto'
-import { extname, basename, join } from 'path'
+import { ipcMain, dialog } from 'electron'
+import { stat } from 'fs/promises'
+import { extname, basename } from 'path'
 import { error as logError } from '../logging/logger'
 import type { SelectedPdfFile } from '../../shared/types/importForm'
-import { parseLeafletFilename } from '../../shared/utils/leafletFilenameParser'
-import { loadSupermarketCodeMap, loadOfferLocationCodeMap } from '../reference/offerReferenceCodeLoader'
 import { validatePdfFile } from '../pdf/pdfValidator'
+import {
+  sharedPdfAsyncInspectionService,
+  type PdfAsyncInspectionResult
+} from '../pdf/pdfAsyncInspectionService'
 
 export async function inspectPdfFile(filePath: string): Promise<SelectedPdfFile> {
-  const extension = extname(filePath).toLowerCase()
-  if (extension !== '.pdf') {
-    throw new Error(`Selected file is not a PDF: ${filePath}`)
-  }
-
-  const fileStats = await stat(filePath)
-  const baseFileName = basename(filePath)
-
-  let pageCount: number | undefined
-  let contentFingerprint: string | undefined
-  try {
-    const pdfVal = await validatePdfFile(filePath)
-    if (pdfVal.isValid && typeof pdfVal.pageCount === 'number') {
-      pageCount = pdfVal.pageCount
-    }
-    const pdfBytes = await readFile(filePath)
-    contentFingerprint = crypto.createHash('sha256').update(pdfBytes).digest('hex')
-  } catch (valErr: any) {
-    logError(`Failed to inspect PDF file ${filePath}: ${valErr.message}`)
-  }
-
-  let parsedMetadata
-  try {
-    const isPackaged = app.isPackaged
-    const projectRoot = isPackaged ? join(process.resourcesPath, 'app.asar.unpacked') : process.cwd()
-
-    const supermarketCodes = await loadSupermarketCodeMap(projectRoot)
-    const locationCodes = await loadOfferLocationCodeMap(projectRoot)
-
-    parsedMetadata = parseLeafletFilename({
-      fileName: baseFileName,
-      supermarketCodes,
-      locationCodes
-    })
-  } catch (err: any) {
-    logError(`Failed to parse leaflet filename for ${baseFileName}: ${err.message}`)
+  const result = await sharedPdfAsyncInspectionService.inspectPdf(filePath)
+  if (!result.ok) {
+    throw new Error(result.error?.message || `Failed to inspect PDF file: ${filePath}`)
   }
 
   return {
-    path: filePath,
-    name: baseFileName,
-    sizeBytes: fileStats.size,
-    extension,
-    pageCount,
-    contentFingerprint,
-    parsedMetadata
+    path: result.filePath,
+    name: result.fileName,
+    sizeBytes: result.sizeBytes,
+    extension: result.extension,
+    pageCount: result.pageCount,
+    contentFingerprint: result.contentFingerprint,
+    parsedMetadata: result.parsedMetadata,
+    mtimeMs: result.mtimeMs,
+    status: 'checking_history',
+    statusMessage: 'Checking previous extractions…'
   }
 }
 
@@ -78,6 +49,8 @@ export function registerFileDialogIpcHandlers(): void {
     }
   })
 
+  // Phase A: Immediate UI Registration (< 2ms per file)
+  // Reads basic filesystem stats and returns immediately to keep the UI fully responsive.
   ipcMain.handle('file:selectMultiplePdfs', async (): Promise<SelectedPdfFile[]> => {
     try {
       const result = await dialog.showOpenDialog({
@@ -93,15 +66,57 @@ export function registerFileDialogIpcHandlers(): void {
       const files: SelectedPdfFile[] = []
       for (const fp of result.filePaths) {
         try {
-          const inspected = await inspectPdfFile(fp)
-          files.push(inspected)
+          const extension = extname(fp).toLowerCase()
+          if (extension !== '.pdf') continue
+
+          const fileStats = await stat(fp)
+          const baseFileName = basename(fp)
+
+          // Check if previously inspected and unchanged
+          const cached = sharedPdfAsyncInspectionService.getCached(fp, fileStats.mtimeMs, fileStats.size)
+
+          if (cached && cached.ok) {
+            files.push({
+              path: fp,
+              name: baseFileName,
+              sizeBytes: fileStats.size,
+              extension,
+              status: 'checking_history',
+              statusMessage: 'Checking previous extractions…',
+              pageCount: cached.pageCount,
+              contentFingerprint: cached.contentFingerprint,
+              mtimeMs: cached.mtimeMs,
+              parsedMetadata: cached.parsedMetadata
+            })
+          } else {
+            files.push({
+              path: fp,
+              name: baseFileName,
+              sizeBytes: fileStats.size,
+              extension,
+              status: 'reading_pdf',
+              statusMessage: 'Reading PDF…',
+              mtimeMs: fileStats.mtimeMs
+            })
+          }
         } catch (fileErr: any) {
-          logError(`Skipping invalid PDF file ${fp}: ${fileErr.message}`)
+          logError(`Skipping unreadable PDF file ${fp}: ${fileErr.message}`)
         }
       }
       return files
     } catch (err: any) {
       logError(`Error selecting multiple PDF files: ${err.message}`)
+      throw err
+    }
+  })
+
+  // Phase B: Asynchronous Worker Inspection
+  // Executes structural parsing, page count, and SHA-256 fingerprinting in a background thread.
+  ipcMain.handle('file:inspectPdfAsync', async (_event, input: { filePath: string }): Promise<PdfAsyncInspectionResult> => {
+    try {
+      return await sharedPdfAsyncInspectionService.inspectPdf(input.filePath)
+    } catch (err: any) {
+      logError(`file:inspectPdfAsync error for ${input.filePath}: ${err.message}`)
       throw err
     }
   })

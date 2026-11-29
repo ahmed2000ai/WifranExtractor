@@ -1218,7 +1218,8 @@ describe('WIFRAN FIX-08 Phase 3 Completion: Backfill, Consumer Image Approval & 
       }
     )
     expect(nonGroceryEval.codes).not.toContain('MISSING_UNIT_SIZE')
-    expect(nonGroceryEval.codes).toContain('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
+    expect(nonGroceryEval.codes).not.toContain('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
+    expect(nonGroceryEval.isSufficient).toBe(true)
 
     // Grocery item missing net size MUST still emit MISSING_UNIT_SIZE cleanly
     const groceryMissingSizeEval = evaluateIdentitySufficiency(

@@ -1,0 +1,80 @@
+# WIFRAN — OPTION A+ IMPLEMENTATION CORRECTIONS & FINAL MIGRATION ACCEPTANCE REPORT
+
+> [!IMPORTANT]
+> **Strict Safety & Environment Guarantee:**
+> - **Zero live database or storage mutations** were performed on `PRODUCTION` (`swratbmclahjyekouned`) or `DEV` (`gykrbpykjhpyrdrinkuk`).
+> - **Zero Gemini API calls** and zero re-extractions were executed.
+> - **Historical publication journals** (`49166ea5`, `f5f9cf97`, `c95be056`) were preserved verbatim (`pre_state` / `post_state` JSON payloads and hashes unmodified).
+> - **Next.js security upgrade (`next upgrade --agent=security`)** was NOT executed automatically; surfaced for explicit operator confirmation.
+
+---
+
+## 1. Executive Decision Readiness Summary
+
+Every architectural defect and incomplete requirement identified during the Option A+ Acceptance Gate review has been resolved and verified offline across SQL migrations (`017`–`019` and rollbacks), **Wifran Extractor**, **Wifran Consumer App**, schema matrix documentation, and end-to-end `PGlite` replay:
+
+1. **Part A — Complete Physical Normalization of `public.offers` (`019`)**: All **8** redundant offer-level columns (`supermarket_id`, `city_id`, `region_id`, `location_scope`, `offer_start_date`, `offer_end_date`, `source_document_id`, `source_pdf_sha256`) plus legacy `offer_sources` duplicates and `products.default_image_url` are physically dropped in [`019_wifran_post_cutover_retirement_verification.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/019_wifran_post_cutover_retirement_verification.sql). Inheritance triggers (`trg_validate_offer_parent_inheritance`, `trg_revalidate_children_on_offer_source_update`), [`v_consumer_offers`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/019_wifran_post_cutover_retirement_verification.sql#L315-L639), and Extractor publication/reconciliation services run cleanly after Phase 4 retirement.
+2. **Part B — Delta-Driven `018` Rollback & Fail-Closed `017` Rollback**: [`018_wifran_evidence_based_backfill_and_repair.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/018_wifran_evidence_based_backfill_and_repair.sql) logs exact `pre_state` and `post_state` rows in `public.migration_applied_repairs`, [`018_wifran_evidence_based_backfill_and_repair_rollback.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/018_wifran_evidence_based_backfill_and_repair_rollback.sql) reverses only recorded deltas, aborts with `ROLLBACK_018_CONFLICT` if external edits occurred after `018`, handles `chk_offers_buy_n_requires_qty` safely during revert, and preserves unrelated pre-existing rows. [`017_wifran_option_a_plus_additive_normalization_rollback.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/017_wifran_option_a_plus_additive_normalization_rollback.sql) avoids `CASCADE`, verifies `pg_depend` (`pg_rewrite` views + `pg_proc`/`pg_type` routines excluding `get_consumer_offers_for_shopping_date`), cleanly recreates `get_consumer_offers_for_shopping_date(date, text, text)`, and restores the 98-column `v_consumer_offers`.
+3. **Part C — `products.approved_primary_image_id` Integrity**: Enforced via unique pair `uq_product_images_id_product`, composite deferrable FK `fk_products_approved_primary_image_same_product`, and lifecycle triggers `trg_validate_product_primary_image` + `trg_protect_product_approved_primary_image` in [`017_wifran_option_a_plus_additive_normalization.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/017_wifran_option_a_plus_additive_normalization.sql), blocking unapproved or cross-product links and auto-clearing stale pointers on rejection/deletion.
+4. **Part D — Extractor Schema-Era Parity & Full 212-Mutation Semantic Undo**: Fixed post-`016`/`019` column assumptions across [`publishedOfferRepairService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/batch/publishedOfferRepairService.ts), [`batchOrchestrationService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/batch/batchOrchestrationService.ts), [`productImageEnrichmentService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/productImageEnrichmentService.ts), [`prePublicationDuplicateReconciler.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/prePublicationDuplicateReconciler.ts), [`catalogPublicationService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/catalogPublicationService.ts), and [`publicationJournalAndUndoService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/publicationJournalAndUndoService.ts). [`optionAPlusFinalAcceptance.test.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/__tests__/optionAPlusFinalAcceptance.test.ts) replays all **212** PROD mutations (`92` + `27` pre-`016`, `93` post-`016`), proves raw Al Nokhba dates (`2026-11-16..2026-11-30`), preserves `supermarkets.name_ar = 'Al Nokhba Markets'` / `code = NULL`, verifies semantic Undo across `017/018/019`, and blocks external edits on new Option A+ columns.
+5. **Part E — Consumer App Commercial Math, Disclosure & Rendered React UI**: Fixed comparison denominator suppression/normalization, loose-commodity `effective_price_per_retail_unit = null`, checkout-total multibuy discount gating, `'verified_sku'` disclosure discipline, unit-aware normalized sorting (`normalizeComparisonUnitPriceForSort`, `compareOffersByNormalizedUnitPrice`), regional planning/retrieval mapping, and verified real `OfferCard`, `OfferPriceDetails`, and `OfferDetailModal` rendering in EN & AR via [`option-a-plus-rendered-ui.test.ts`](file:///F:/Work/AI%20Projects/Wifran/consumer-app/src/lib/consumer-offers/__tests__/option-a-plus-rendered-ui.test.ts).
+6. **Part F & G — Matrix Reconciliation, Schema Spec & Runbook**: [`WIFRAN-DATABASE-DEPENDENCY-AND-MIGRATION-MATRIX.csv`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/WIFRAN-DATABASE-DEPENDENCY-AND-MIGRATION-MATRIX.csv) contains **515 data rows** (**515** unique keys, zero missing objects vs `pg_catalog` across Baseline `016`, `017..018`, and `019`). [`WIFRAN-OPTION-A-PLUS-REVISED-TARGET-SCHEMA.md`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/WIFRAN-OPTION-A-PLUS-REVISED-TARGET-SCHEMA.md) and [`WIFRAN-PRODUCTION-MIGRATION-AND-RECOVERY-RUNBOOK.md`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/WIFRAN-PRODUCTION-MIGRATION-AND-RECOVERY-RUNBOOK.md) reflect exact post-`019` target architecture and future phased rollout procedures.
+
+---
+
+## 2. Detailed Fixes & Architectural Proof
+
+### 2.1 Physical Retirement in `019` & Parent-Source Ownership
+- [`019_wifran_post_cutover_retirement_verification.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/019_wifran_post_cutover_retirement_verification.sql#L657-L665) sets `offer_sources.supermarket_id` and `offers.source_id` to `NOT NULL`, rewrites `fn_revalidate_children_on_offer_source_update`, `fn_sync_offer_sources_geo`, `fn_validate_offer_parent_inheritance`, and `v_consumer_offers` (preserving columns `1..110`), drops legacy indexes/constraints referencing retired columns, and drops all **8** duplicate columns from `public.offers`:
+  - `supermarket_id`, `city_id`, `region_id`, `location_scope`, `offer_start_date`, `offer_end_date`, `source_document_id`, `source_pdf_sha256`
+- Plus retired duplicates on `public.offer_sources` (`title`, `valid_from`, `valid_to`, `leaflet_id`, `storage_prefix`, `image_count`) and `public.products` (`default_image_url`).
+- Verified in [`optionAPlusFinalAcceptance.test.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/__tests__/optionAPlusFinalAcceptance.test.ts#L285-L295) via `information_schema.columns` returning `[]`, `v_consumer_offers` serving all `54` replayed PROD offers, and [`optionAPlusFinalAcceptance.test.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/__tests__/optionAPlusFinalAcceptance.test.ts#L526-L630) publishing 2 new post-`019` offers (catalog + non-catalog loose produce), running post-`019` preflight (`alreadyPublishedCount = 2`), rejecting invalid parent window overrides, enforcing authenticated JWT RLS isolation, and cleanly undoing.
+
+### 2.2 Delta-Driven Rollback (`018_rollback`) & Non-`CASCADE` Rollback (`017_rollback`)
+- [`018_wifran_evidence_based_backfill_and_repair_rollback.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/018_wifran_evidence_based_backfill_and_repair_rollback.sql):
+  - Checks `public.migration_applied_repairs` existence (failing closed with `ROLLBACK_018_ABORT` if missing).
+  - Detects any external modification diverging from recorded `post_state` and aborts cleanly with `ROLLBACK_018_CONFLICT`.
+  - Temporarily drops `chk_offers_buy_n_requires_qty`, restores exact `pre_state` rows in reverse sequence, deletes `018`-created `insert` rows (such as backfilled `offer_sources`/`brands`/`brand_aliases`), marks repairs reverted, and re-adds `chk_offers_buy_n_requires_qty` `NOT VALID` before `COMMIT`.
+- [`017_wifran_option_a_plus_additive_normalization_rollback.sql`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/project-knowledge/wifran_docs/017_wifran_option_a_plus_additive_normalization_rollback.sql):
+  - Queries `pg_depend` for both dependent views (`pg_rewrite`) and routines (`pg_proc` / `pg_type`) excluding `get_consumer_offers_for_shopping_date` before dropping Option A+ view columns, drops/recreates `get_consumer_offers_for_shopping_date(date, text, text)`, and restores the 98-column `v_consumer_offers` + pre-`017` `check_wifran_schema_readiness()`.
+
+### 2.3 Extractor Schema-Era Compatibility & Semantic Undo (`evaluateSemanticRowIntegrity`)
+- [`publishedOfferRepairService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/batch/publishedOfferRepairService.ts), [`batchOrchestrationService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/batch/batchOrchestrationService.ts), [`prePublicationDuplicateReconciler.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/prePublicationDuplicateReconciler.ts), and [`catalogPublicationService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/catalogPublicationService.ts):
+  - Inspect `information_schema.columns` before reading/updating `offers` (`image_url`, `thumbnail_url`, `supermarket_id`, `offer_start_date`, `offer_end_date`), `offer_sources`, or `brands` (using `SAVEPOINT brand_upsert_sp` in `brands` upsert and `Number.isInteger` on `customer_limit`).
+- [`publicationJournalAndUndoService.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/publicationJournalAndUndoService.ts):
+  - `evaluateSemanticRowIntegrity()` handles timezone-normalized `Asia/Riyadh` date comparison, numeric/bigint string-vs-number equivalence, chain reconstruction across `migration_applied_repairs`, parent `offer_sources` inheritance after `019` column drops, and strict blocking on post-publish edits to Option A+ columns (`retailer_checkout_multibuy_qty`, `override_start_date`, `offer_sources.offer_end_date`, `products.product_form`) proved in [`optionAPlusFinalAcceptance.test.ts`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/src/main/db/__tests__/optionAPlusFinalAcceptance.test.ts#L245-L299).
+  - Historical PROD replay proved all **212** mutations across `49166ea5` (`92` mutations, `pre_016_104col`), `f5f9cf97` (`27` mutations, `pre_016_104col`), and `c95be056` (`93` mutations, `post_016_47col`), plus raw REST Al Nokhba dates `2026-11-16..2026-11-30`.
+
+### 2.4 Consumer App Fixes & Rendered UI Verification
+- [`mapper.ts`](file:///F:/Work/AI%20Projects/Wifran/consumer-app/src/lib/consumer-offers/mapper.ts), [`presentation.ts`](file:///F:/Work/AI%20Projects/Wifran/consumer-app/src/lib/consumer-offers/presentation.ts), [`search-and-filters.ts`](file:///F:/Work/AI%20Projects/Wifran/consumer-app/src/lib/consumer-offers/search-and-filters.ts), [`retrieval.ts`](file:///F:/Work/AI%20Projects/Wifran/consumer-app/src/lib/matching/retrieval.ts), [`evaluator.ts`](file:///F:/Work/AI%20Projects/Wifran/consumer-app/src/lib/planning/evaluator.ts):
+  - Fixed strict unit normalization (`liter`, `ml`, `piece`, `pack`, `g`, `kg`, `egg`, `roll`, `sheet`, `tea_bag`, `capsule`, `diaper`, `pad`, `tablet`, `sachet`, `strip`, `wipe`), loose-item `effective_price_per_retail_unit = null`, assorted/BXGY/conflict denominator suppression, checkout-total multibuy discount gating, `'verified_sku'` disclosure blocking on assorted/unlinked offers, cross-unit normalized sort comparators, and regional city/region applicability.
+  - Verified live React SSR markup in [`option-a-plus-rendered-ui.test.ts`](file:///F:/Work/AI%20Projects/Wifran/consumer-app/src/lib/consumer-offers/__tests__/option-a-plus-rendered-ui.test.ts) on `OfferCard`, `OfferPriceDetails`, and `OfferDetailModal` in both English and Arabic.
+
+---
+
+## 3. Baseline Test Classification (Outside Option A+)
+
+- **Consumer App `npm run test:offers-search-filters`**: `22 / 23` passed; `offers-search-filters.test.ts:1220` is a **pre-existing live-DB fixture failure** querying live `WifranV2` for expired `alwafa` `"انتاج"` rows no longer present on live `WifranV2`.
+- **Extractor `phase3Completion008.test.ts` (Tests 11, 12–13)**: **Obsolete superseded-policy expectation** expecting non-grocery quarantine & single-offer behavior previously superseded before Option A+.
+- **Extractor `migration011CandidateConsumerVisibility.test.ts` (Test 1 on `upToMigration: 10`)**: **Time-dependent fixture expectation** using a cached Carrefour batch dated `2026-11-15` relative to current system date `2026-11-26` (Test 2 passed).
+
+---
+
+## 4. Verification Ledger (Post-Final-Edit)
+
+| Workspace | Check Command / Suite | Result | Duration / Notes |
+|---|---|---|---|
+| **Extractor** | `npm run build` (`typecheck:node` + `typecheck:web` + `electron-vite build`) | **PASS (exit 0)** | Main `2,797.73 kB`, preload `19.61 kB`, renderer `975.87 kB` |
+| **Extractor** | `npx vitest run --maxWorkers=1` across 9 suites (`catalogMatching.test.ts`, `optionAPlusNormalizationAndReplay.test.ts`, `optionAPlusFinalAcceptance.test.ts`, `preDeploymentVerification008.test.ts`, `publicationJournalAndUndo008.test.ts`, `uatPrePublicationSafetyVerification.test.ts`, `selectivePublication008.test.ts`, `streamlinedPublicationSafety.test.ts`, `priceAndUnitNormalizer.test.ts`) | **9 / 9 files, 94 / 94 PASS** | `141.74s` total (`58 + 5 + 3 + 4 + 3 + 4 + 3 + 2 + 12 = 94`) |
+| **Extractor** | `WIFRAN-DATABASE-DEPENDENCY-AND-MIGRATION-MATRIX.csv` line & schema check | **515 data rows, 515 unique keys** | Zero missing objects vs Baseline `016` (`28`/`368`/`98`), `017..018` (`30`/`403`/`110`), `019` (`30`/`388`/`110`) |
+| **Consumer App** | `npm run typecheck` | **PASS (exit 0)** | Zero TypeScript errors |
+| **Consumer App** | `npm run build` (`next build`, Next.js `16.4.4`) | **PASS (exit 0)** | `26/26` static/partial pages |
+| **Consumer App** | 22 `node --test` offline & rendered UI suites | **34 suites, 693 / 693 PASS** | Includes `option-a-plus-denominator.test.ts` & `option-a-plus-rendered-ui.test.ts` |
+| **Consumer App** | `npm run test:offers-search-filters` | **22 / 23 PASS** | Only `offers-search-filters.test.ts:1220` pre-existing live-DB expired fixture missing |
+
+---
+
+## 5. Rollout Sign-Off & Operator Action Items
+
+- Follow [`WIFRAN-PRODUCTION-MIGRATION-AND-RECOVERY-RUNBOOK.md`](file:///F:/Work/AI%20Projects/wifran-offers-extractor/WIFRAN-PRODUCTION-MIGRATION-AND-RECOVERY-RUNBOOK.md) sequentially: Phase 0 Backup -> `017` -> `018` -> Verification SQL -> Al Nokhba operator master-data confirmation (`name_ar`, `code`) -> Phase 3 Extractor + Consumer App deployment -> Live Soak -> `019` Phase 4 physical retirement.
+- **Next.js Advisory:** Confirm separately if `next upgrade --agent=security` should be executed on Consumer App (Next.js `16.4.4`).

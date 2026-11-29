@@ -1,5 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 import { ProductMatchingReview } from './ProductMatchingReview';
+import { CatalogMatchingWorkspace } from './CatalogMatchingWorkspace';
 import { BatchWorkflowStepper } from './BatchWorkflowStepper';
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard';
 import {
@@ -9,8 +11,9 @@ import {
 import { buildCrossRetailerGroups } from '../../../../shared/utils/crossRetailerGrouping';
 import {
   buildPendingSupermarketCatalogEntry,
-  parseBilingualSupermarketInput,
+  findNearMatchingCatalogSupermarkets,
   mergeSupermarketCatalogLists,
+  resolveAddNewSupermarketPrefill,
   type PendingSupermarketCatalogEntry
 } from '../../../../shared/utils/supermarketCandidateUtils';
 import type {
@@ -101,21 +104,53 @@ export function UnifiedBatchPreview({
   const [savingEdit, setSavingEdit] = useState(false);
 
   const [localPendingSupermarkets, setLocalPendingSupermarkets] = useState<PendingSupermarketCatalogEntry[]>([]);
+
+  const savedPendingFromSummary = useMemo(() => {
+    const out: PendingSupermarketCatalogEntry[] = [];
+    for (const leaf of summary?.leaflets || []) {
+      const m = leaf.metadata;
+      const smId = (m?.supermarketId || '').trim();
+      const smName = (m?.supermarketName || '').trim();
+      const smNameAr = (m?.supermarketNameAr || '').trim();
+      if (!smId || (!smName && !smNameAr)) continue;
+      const existsInCatalog = catalogSupermarkets.some((c) => c.id === smId);
+      const existsInLocal = localPendingSupermarkets.some((p) => p.id === smId);
+      if (!existsInCatalog && !existsInLocal) {
+        const { entry } = buildPendingSupermarketCatalogEntry({
+          detectedName: smName || smNameAr,
+          resolvedNameEn: smName && !/[\u0600-\u06FF]/.test(smName) ? smName : undefined,
+          resolvedNameAr: smNameAr || (/[\u0600-\u06FF]/.test(smName) ? smName : undefined),
+          preferExplicitNames: true,
+          preserveBlankArabic: true,
+          existingId: smId,
+          existingCatalog: [...catalogSupermarkets, ...localPendingSupermarkets, ...out]
+        });
+        out.push(entry);
+      }
+    }
+    return out;
+  }, [summary?.leaflets, catalogSupermarkets, localPendingSupermarkets]);
+
   const effectiveSupermarkets = useMemo(
-    () => mergeSupermarketCatalogLists<RefItem>(catalogSupermarkets, localPendingSupermarkets),
-    [catalogSupermarkets, localPendingSupermarkets]
+    () => mergeSupermarketCatalogLists<RefItem>(catalogSupermarkets, localPendingSupermarkets, savedPendingFromSummary),
+    [catalogSupermarkets, localPendingSupermarkets, savedPendingFromSummary]
   );
 
   const [isNewSupermarketModalOpen, setIsNewSupermarketModalOpen] = useState(false);
+  const [newSupermarketLeafletId, setNewSupermarketLeafletId] = useState<string | null>(null);
   const [newSupermarketNameEn, setNewSupermarketNameEn] = useState('');
   const [newSupermarketNameAr, setNewSupermarketNameAr] = useState('');
+  const [newSupermarketSuggestionNote, setNewSupermarketSuggestionNote] = useState<string | null>(null);
+  const [newSupermarketExistingMatch, setNewSupermarketExistingMatch] = useState<RefItem | null>(null);
   const [newSupermarketError, setNewSupermarketError] = useState<string | null>(null);
+  const [newSupermarketNearMatchConfirmed, setNewSupermarketNearMatchConfirmed] = useState(false);
 
   // Step 3 Leaflet Metadata verification state
   const [editingMetaLeafletId, setEditingMetaLeafletId] = useState<string | null>(null);
   const [metaDraft, setMetaDraft] = useState<{
     supermarketId: string;
     supermarketName: string;
+    supermarketNameAr: string;
     leafletTitle: string;
     offerStartDate: string;
     offerEndDate: string;
@@ -127,24 +162,54 @@ export function UnifiedBatchPreview({
   const [metaSaveError, setMetaSaveError] = useState<string | null>(null);
   const [savingMeta, setSavingMeta] = useState(false);
 
-  const openNewSupermarketModal = (leaflet?: LeafletBatchItem) => {
+  const closeNewSupermarketModal = () => {
+    setIsNewSupermarketModalOpen(false);
+    setNewSupermarketLeafletId(null);
+    setNewSupermarketNameEn('');
+    setNewSupermarketNameAr('');
+    setNewSupermarketSuggestionNote(null);
+    setNewSupermarketExistingMatch(null);
     setNewSupermarketError(null);
-    const m = leaflet?.metadata;
-    const detected = m?.supermarketName || '';
-    const parsed = parseBilingualSupermarketInput(detected);
-    const evidenceText = m?.evidenceByField?.retailer?.evidenceText || '';
-    const isArScript = /[\u0600-\u06FF]/.test(evidenceText);
+    setNewSupermarketNearMatchConfirmed(false);
+  };
 
-    let prefillEn = parsed.resolvedNameEn || (!/[\u0600-\u06FF]/.test(detected) ? detected : '');
-    let prefillAr = parsed.resolvedNameAr || (isArScript ? evidenceText : '') || (/[\u0600-\u06FF]/.test(detected) ? detected : '');
+  useEscapeToClose(Boolean(selectedOffer), () => setSelectedOffer(null));
+  useEscapeToClose(isNewSupermarketModalOpen, closeNewSupermarketModal);
 
-    if (detected.toLowerCase().includes('nokhba') || evidenceText.includes('النخبة')) {
-      if (!prefillEn) prefillEn = 'Al Nokhba Markets';
-      if (!prefillAr) prefillAr = 'أسواق النخبة';
-    }
+  const openNewSupermarketModal = (leaflet?: LeafletBatchItem) => {
+    const activeLeaflet =
+      leaflet ||
+      (editingMetaLeafletId ? summary?.leaflets.find((l) => l.leafletId === editingMetaLeafletId) : undefined);
 
-    setNewSupermarketNameEn(prefillEn || 'Al Nokhba Markets');
-    setNewSupermarketNameAr(prefillAr || 'أسواق النخبة');
+    const activeDraft =
+      activeLeaflet && metaDraft && editingMetaLeafletId === activeLeaflet.leafletId
+        ? {
+            supermarketId: metaDraft.supermarketId || null,
+            supermarketName: metaDraft.supermarketName || null,
+            supermarketNameAr: metaDraft.supermarketNameAr || null,
+            isOperatorEditedRetailer: Boolean(
+              metaDraft.supermarketId &&
+                (effectiveSupermarkets.some((s) => s.id === metaDraft.supermarketId && (s as any).pendingCatalogCreation) ||
+                  (activeLeaflet?.metadata?.retailerPendingCatalogCreation &&
+                    metaDraft.supermarketId === activeLeaflet?.metadata?.supermarketId))
+            )
+          }
+        : null;
+
+    const prefill = resolveAddNewSupermarketPrefill({
+      fileName: activeLeaflet?.fileName,
+      metadata: activeLeaflet?.metadata,
+      activeDraft,
+      existingCatalog: effectiveSupermarkets
+    });
+
+    setNewSupermarketError(null);
+    setNewSupermarketNearMatchConfirmed(false);
+    setNewSupermarketLeafletId(activeLeaflet?.leafletId ?? null);
+    setNewSupermarketNameEn(prefill.nameEn);
+    setNewSupermarketNameAr(prefill.nameAr);
+    setNewSupermarketSuggestionNote(prefill.suggestionNotice);
+    setNewSupermarketExistingMatch((prefill.existingCatalogMatch as RefItem | null | undefined) ?? null);
     setIsNewSupermarketModalOpen(true);
   };
 
@@ -155,35 +220,47 @@ export function UnifiedBatchPreview({
       setNewSupermarketError('Please provide at least an English or Arabic supermarket name.');
       return;
     }
-    const { entry, alreadyInCatalog } = buildPendingSupermarketCatalogEntry({
+    const { entry, alreadyInCatalog, nearMatches } = buildPendingSupermarketCatalogEntry({
       detectedName: en || ar,
       resolvedNameEn: en,
       resolvedNameAr: ar,
       preferExplicitNames: true,
+      preserveBlankArabic: true,
       existingCatalog: effectiveSupermarkets
     });
-
-    if (!alreadyInCatalog) {
-      setLocalPendingSupermarkets((prev) => [...prev, entry]);
+    if (!alreadyInCatalog && nearMatches && nearMatches.length > 0 && !newSupermarketNearMatchConfirmed) {
+      setNewSupermarketError(
+        `Possible duplicate of existing supermarket "${nearMatches[0].entry.name_en || nearMatches[0].entry.name_ar}". Select the existing retailer or confirm creating a separate record.`
+      );
+      return;
     }
 
-    if (metaDraft) {
+    if (!alreadyInCatalog || entry.pendingCatalogCreation) {
+      setLocalPendingSupermarkets((prev) =>
+        mergeSupermarketCatalogLists([entry], prev.filter((p) => p.id !== entry.id))
+      );
+    }
+
+    if (metaDraft && (!newSupermarketLeafletId || editingMetaLeafletId === newSupermarketLeafletId)) {
       setMetaDraft({
         ...metaDraft,
         supermarketId: entry.id,
-        supermarketName: entry.name_en || entry.name_ar || en
+        supermarketName: entry.name_en || entry.name_ar || en,
+        supermarketNameAr: entry.name_ar || ''
       });
     }
-    setIsNewSupermarketModalOpen(false);
+    closeNewSupermarketModal();
   };
 
   const openLeafletMetaEditor = (leaflet: LeafletBatchItem) => {
     const m = leaflet.metadata || {};
+    closeNewSupermarketModal();
     setEditingMetaLeafletId(leaflet.leafletId);
     setMetaSaveError(null);
     setMetaDraft({
       supermarketId: m.supermarketId || '',
       supermarketName: m.supermarketName || '',
+      supermarketNameAr: m.supermarketNameAr || '',
       leafletTitle: m.leafletTitle || '',
       offerStartDate: isStrictIsoCalendarInput(m.offerStartDate) ? m.offerStartDate! : '',
       offerEndDate: isStrictIsoCalendarInput(m.offerEndDate) ? m.offerEndDate! : '',
@@ -227,6 +304,12 @@ export function UnifiedBatchPreview({
       const selectedMarket = effectiveSupermarkets.find((s) => s.id === metaDraft.supermarketId);
       const selectedRegion = catalogRegions.find((r) => r.id === metaDraft.regionId);
       const selectedCity = catalogCities.find((c) => c.id === metaDraft.cityId);
+      const selectedIsPending = Boolean(
+        (selectedMarket as any)?.pendingCatalogCreation ||
+          (metaDraft.supermarketId && !catalogSupermarkets.some((c) => c.id === metaDraft.supermarketId))
+      );
+      const resolvedSupermarketNameAr =
+        (metaDraft.supermarketNameAr || selectedMarket?.name_ar || '').trim() || null;
 
       await window.wifranExtractor.batch.updateLeafletMetadata({
         batchId,
@@ -235,7 +318,9 @@ export function UnifiedBatchPreview({
         operatorId: 'operator_ui',
         metadata: {
           supermarketId: metaDraft.supermarketId || null,
-          supermarketName: selectedMarket?.name_en || metaDraft.supermarketName.trim() || null,
+          supermarketName: selectedMarket?.name_en || selectedMarket?.name_ar || metaDraft.supermarketName.trim() || null,
+          supermarketNameAr: resolvedSupermarketNameAr,
+          retailerPendingCatalogCreation: selectedIsPending,
           leafletTitle: metaDraft.leafletTitle.trim() || null,
           offerStartDate: metaDraft.offerStartDate,
           offerEndDate: metaDraft.offerEndDate,
@@ -479,6 +564,7 @@ export function UnifiedBatchPreview({
   };
 
   const [showImageRepairModal, setShowImageRepairModal] = useState<boolean>(false);
+  useEscapeToClose(showImageRepairModal, () => setShowImageRepairModal(false));
   const [repairPreviewData, setRepairPreviewData] = useState<import('../../../../shared/types/batchExtraction').PublishedOfferImageRepairResult | null>(null);
   const [loadingRepairPreview, setLoadingRepairPreview] = useState<boolean>(false);
   const [repairingImages, setRepairingImages] = useState<boolean>(false);
@@ -837,14 +923,14 @@ export function UnifiedBatchPreview({
         <div>
           <div className="flex items-center gap-3">
             <h2 className="text-xl font-bold text-white flex items-center gap-2">
-              <span>📝</span> Step 3 — Consolidated Operator Review
+              <span>📝</span> Step 3 — Matching &amp; Consolidated Review
             </h2>
             <span className="font-mono text-xs px-2.5 py-0.5 bg-slate-800 border border-slate-700 text-indigo-300 rounded-full">
               {batchId}
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
-            Unified workspace for leaflet metadata, extracted offers, cross-retailer catalog grouping, and exception triage prior to Step 4 Publication.
+            Unified workspace for leaflet metadata, automatic product matching, extracted offers, cross-retailer catalog grouping, and exception triage prior to Step 4 Pre-Publication.
           </p>
         </div>
 
@@ -854,7 +940,7 @@ export function UnifiedBatchPreview({
             onClick={handleSwitchToMatching}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg shadow transition-all flex items-center gap-1.5"
           >
-            🚀 Step 4: Publication &amp; Reconciliation →
+            🚀 Step 4: Pre-Publication &amp; Publish →
           </button>
           <button
             type="button"
@@ -957,7 +1043,11 @@ export function UnifiedBatchPreview({
                             : '⚠ Needs Review'}
                       </span>
                       <span className="text-[11px] text-slate-400">
-                        Retailer: <strong className="text-slate-200">{m.supermarketName || m.supermarketId || 'Unresolved'}</strong>
+                        Retailer:{' '}
+                        <strong className="text-slate-200">
+                          {m.supermarketName || m.supermarketId || 'Unresolved'}
+                          {m.supermarketNameAr && m.supermarketNameAr !== m.supermarketName ? ` (${m.supermarketNameAr})` : ''}
+                        </strong>
                         {' · '}
                         Dates: <strong className="text-slate-200">{m.offerStartDate || '?'} → {m.offerEndDate || '?'}</strong>
                         {' · '}
@@ -1041,7 +1131,8 @@ export function UnifiedBatchPreview({
                                 setMetaDraft({
                                   ...metaDraft,
                                   supermarketId: e.target.value,
-                                  supermarketName: found?.name_en || metaDraft.supermarketName
+                                  supermarketName: found?.name_en || found?.name_ar || '',
+                                  supermarketNameAr: found?.name_ar || ''
                                 });
                               }}
                               className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-white"
@@ -1056,6 +1147,67 @@ export function UnifiedBatchPreview({
                               ))}
                             </select>
                           </div>
+                          {Boolean(
+                            metaDraft.supermarketId &&
+                              !catalogSupermarkets.some((c) => c.id === metaDraft.supermarketId)
+                          ) && (() => {
+                            const pendingNear = findNearMatchingCatalogSupermarkets(
+                              {
+                                detectedName: metaDraft.supermarketName,
+                                resolvedNameEn: metaDraft.supermarketName,
+                                resolvedNameAr: metaDraft.supermarketNameAr
+                              },
+                              catalogSupermarkets
+                            );
+                            const matchCandidate = pendingNear.exactMatch || pendingNear.nearMatches[0]?.entry || null;
+                            return (
+                              <div className="mt-2 space-y-2">
+                                {matchCandidate && (
+                                  <div className="p-2 bg-amber-950/60 border border-amber-700/80 rounded text-amber-200 text-[11px] flex flex-col gap-1.5">
+                                    <span>
+                                      ⚠ Pending retailer resembles existing catalog entry:{' '}
+                                      <strong>{matchCandidate.name_en || matchCandidate.name_ar}</strong>
+                                      {matchCandidate.name_ar ? ` (${matchCandidate.name_ar})` : ''}.
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setMetaDraft({
+                                          ...metaDraft,
+                                          supermarketId: matchCandidate.id,
+                                          supermarketName: matchCandidate.name_en || matchCandidate.name_ar || '',
+                                          supermarketNameAr: matchCandidate.name_ar || ''
+                                        })
+                                      }
+                                      className="self-start px-2 py-0.5 bg-amber-700 hover:bg-amber-600 text-white rounded text-[10px] font-semibold"
+                                    >
+                                      Use Existing {matchCandidate.name_en || matchCandidate.name_ar}
+                                    </button>
+                                  </div>
+                                )}
+                                <label className="text-[11px] text-slate-400 block mb-1">
+                                  Pending Retailer Arabic Name (Optional to save; required before creating DB record)
+                                </label>
+                                <input
+                                  aria-label={`Pending Retailer Arabic Name for ${leaf.fileName}`}
+                                  type="text"
+                                  dir="rtl"
+                                  placeholder="Enter Arabic supermarket name before publication"
+                                  value={metaDraft.supermarketNameAr}
+                                  onChange={(e) => {
+                                    const nextAr = e.target.value;
+                                    setMetaDraft({ ...metaDraft, supermarketNameAr: nextAr });
+                                    setLocalPendingSupermarkets((prev) =>
+                                      prev.map((p) =>
+                                        p.id === metaDraft.supermarketId ? { ...p, name_ar: nextAr } : p
+                                      )
+                                    );
+                                  }}
+                                  className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-white text-xs"
+                                />
+                              </div>
+                            );
+                          })()}
                         </div>
                         <div>
                           <label className="text-[11px] text-slate-400 block mb-1">Start Date *</label>
@@ -1218,7 +1370,7 @@ export function UnifiedBatchPreview({
 
       {/* Consolidated Batch Summary Banner */}
       {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+        <div className="grid grid-cols-2 md:grid-cols-7 gap-3">
           <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
             <span className="text-[11px] text-slate-400">Leaflets / Retailers</span>
             <p className="text-base font-bold text-white mt-0.5">
@@ -1244,6 +1396,10 @@ export function UnifiedBatchPreview({
             </p>
           </div>
           <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+            <span className="text-[11px] text-slate-400">Auto-Deferred</span>
+            <p className="text-base font-bold text-slate-300 mt-0.5">{triageSummary.deferredCount}</p>
+          </div>
+          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
             <span className="text-[11px] text-slate-400">Blocked / Quarantined</span>
             <p className="text-base font-bold text-rose-400 mt-0.5">{triageSummary.blockedCount}</p>
           </div>
@@ -1260,6 +1416,16 @@ export function UnifiedBatchPreview({
           batchStatus={summary.status}
         />
       )}
+
+      {/* Step 3B — Automatic Product Matching & Catalog Reconciliation Workspace */}
+      <CatalogMatchingWorkspace
+        batchId={batchId}
+        offers={offers}
+        targetDatabaseContext={targetDatabaseContext}
+        externalManifest={matchingManifest}
+        onManifestUpdated={setMatchingManifest}
+        onBatchUpdated={loadData}
+      />
 
       {/* Exception Triage Bar + Consolidated Review Sub-Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-950/75 border border-slate-800 p-3 rounded-xl">
@@ -1285,7 +1451,7 @@ export function UnifiedBatchPreview({
             </button>
           </div>
 
-          {(['all', 'ready', 'needs_review', 'blocked', 'published'] as const).map((cat) => {
+          {(['all', 'ready', 'needs_review', 'blocked', 'deferred', 'published'] as const).map((cat) => {
             const count =
               cat === 'all'
                 ? offers.length
@@ -1295,7 +1461,9 @@ export function UnifiedBatchPreview({
                     ? triageSummary.needsReviewCount
                     : cat === 'blocked'
                       ? triageSummary.blockedCount
-                      : triageSummary.publishedCount;
+                      : cat === 'deferred'
+                        ? triageSummary.deferredCount
+                        : triageSummary.publishedCount;
             const label =
               cat === 'all'
                 ? 'All'
@@ -1304,8 +1472,10 @@ export function UnifiedBatchPreview({
                   : cat === 'needs_review'
                     ? '⚠ Needs Review'
                     : cat === 'blocked'
-                      ? '⛔ Blocked (Deferred)'
-                      : '🚀 Published';
+                      ? '⛔ Blocked'
+                      : cat === 'deferred'
+                        ? '💤 Deferred'
+                        : '🚀 Published';
             return (
               <button
                 key={cat}
@@ -1669,10 +1839,22 @@ export function UnifiedBatchPreview({
                         </div>
                       )}
                       <div className="mt-1 flex flex-wrap gap-1">
-                        {offer.brand && (
+                        {offer.brand ? (
                           <span className="px-1.5 py-0.5 bg-amber-950/80 border border-amber-800/60 text-amber-300 text-[10px] rounded font-medium">
                             Brand: {offer.brand}
                           </span>
+                        ) : (
+                          (() => {
+                            const triage = triageSummary.byOfferKey[offer.batchOfferKey];
+                            if (triage?.informationalNotices?.length && triage.category === 'ready') {
+                              return (
+                                <span className="px-1.5 py-0.5 bg-sky-950/70 border border-sky-800/70 text-sky-300 text-[10px] rounded font-medium">
+                                  Brand: Unidentified (Non-Catalog)
+                                </span>
+                              );
+                            }
+                            return null;
+                          })()
                         )}
                         {offer.operatorEdited && (
                           <span className="px-1.5 py-0.5 bg-emerald-950/80 border border-emerald-800 text-emerald-300 text-[10px] rounded font-semibold">
@@ -1686,6 +1868,13 @@ export function UnifiedBatchPreview({
                             return (
                               <span className="px-1.5 py-0.5 bg-slate-800 border border-slate-600 text-slate-200 text-[10px] rounded font-semibold">
                                 Non-Grocery Excluded
+                              </span>
+                            );
+                          }
+                          if (triage.diagnosticKind === 'unpriced_banner_deferred') {
+                            return (
+                              <span className="px-1.5 py-0.5 bg-slate-800 border border-slate-600 text-slate-200 text-[10px] rounded font-semibold">
+                                Unpriced Banner
                               </span>
                             );
                           }
@@ -1804,14 +1993,18 @@ export function UnifiedBatchPreview({
                                 ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800'
                                 : triageSummary.byOfferKey[offer.batchOfferKey].category === 'blocked'
                                   ? 'bg-rose-950/80 text-rose-300 border-rose-800'
-                                  : 'bg-amber-950/80 text-amber-300 border-amber-800'
+                                  : triageSummary.byOfferKey[offer.batchOfferKey].category === 'deferred'
+                                    ? 'bg-slate-800 text-slate-300 border-slate-600'
+                                    : 'bg-amber-950/80 text-amber-300 border-amber-800'
                             }`}
                           >
                             {triageSummary.byOfferKey[offer.batchOfferKey].category === 'ready'
                               ? '✓ Ready'
                               : triageSummary.byOfferKey[offer.batchOfferKey].category === 'blocked'
                                 ? '⛔ Blocked'
-                                : '⚠ Needs Review'}
+                                : triageSummary.byOfferKey[offer.batchOfferKey].category === 'deferred'
+                                  ? '💤 Deferred'
+                                  : '⚠ Needs Review'}
                           </span>
                         </div>
                       )}
@@ -2096,21 +2289,41 @@ export function UnifiedBatchPreview({
                 const triage = triageSummary.byOfferKey[selectedOffer.batchOfferKey];
                 const hasConflicts = (selectedOffer.conflictCodes?.length || 0) > 0;
                 const hasQuarantines = (selectedOffer.quarantineReasons?.length || 0) > 0;
-                const hasDiagnostics =
+                const infoNotices = triage?.informationalNotices || [];
+                const isBlocking =
+                  triage?.category === 'blocked' || (triage?.blockingReasons?.length || 0) > 0;
+                const isActionableWarning =
+                  !isBlocking &&
+                  (triage?.category === 'needs_review' || (triage?.reviewReasons?.length || 0) > 0);
+                const hasTechnicalOnly =
                   hasConflicts ||
                   hasQuarantines ||
                   Boolean(triage?.technicalReasons && triage.technicalReasons.length > 0);
-                if (!hasDiagnostics && (!triage || triage.diagnosticKind === 'ready')) return null;
+                if (!isBlocking && !isActionableWarning && infoNotices.length === 0 && !hasTechnicalOnly) {
+                  return null;
+                }
+                const boxStyle = isBlocking
+                  ? 'bg-rose-950/60 border-rose-800 text-rose-200'
+                  : isActionableWarning
+                    ? 'bg-amber-950/50 border-amber-700 text-amber-200'
+                    : 'bg-sky-950/40 border-sky-800/70 text-sky-200';
+                const headingText = isBlocking || isActionableWarning
+                  ? triage
+                    ? triage.diagnosticLabel
+                    : 'Review Required'
+                  : 'Non-Catalog Ready Notice';
+                const subText = isBlocking || isActionableWarning
+                  ? triage?.reasons?.join(' ')
+                  : infoNotices.join(' ');
                 return (
-                  <div className="p-3 bg-rose-950/60 border border-rose-800 rounded-lg text-xs text-rose-200 space-y-1.5">
-                    <div className="font-bold">
-                      {triage ? `${triage.diagnosticLabel}` : 'Review Required'}
-                    </div>
-                    {triage && triage.reasons.length > 0 && (
-                      <div className="text-rose-100">{triage.reasons.join(' ')}</div>
+                  <div className={`p-3 border rounded-lg text-xs space-y-1.5 ${boxStyle}`}>
+                    <div className="font-bold">{headingText}</div>
+                    {subText && <div className="opacity-95">{subText}</div>}
+                    {isActionableWarning && infoNotices.length > 0 && (
+                      <div className="text-[11px] text-sky-300/90">{infoNotices.join(' ')}</div>
                     )}
-                    {hasDiagnostics && (
-                      <details className="text-[11px] text-rose-300/80 pt-1 border-t border-rose-900/60">
+                    {hasTechnicalOnly && (
+                      <details className="text-[11px] opacity-85 pt-1 border-t border-slate-800/60">
                         <summary className="cursor-pointer select-none font-semibold">
                           Developer Diagnostics
                         </summary>
@@ -2383,72 +2596,179 @@ export function UnifiedBatchPreview({
         </div>
       )}
 
-      {isNewSupermarketModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-md w-full p-6 shadow-2xl space-y-4">
-            <div>
-              <h3 className="text-base font-bold text-white flex items-center gap-2">
-                <span>🏪</span> Add New Supermarket
-              </h3>
-              <p className="text-xs text-slate-400 mt-1">
-                Creates a pending retailer record locally with zero database writes. It will be created atomically when publishing to production.
-              </p>
-            </div>
-
-            {newSupermarketError && (
-              <div className="p-2.5 bg-rose-950/70 border border-rose-700 rounded text-rose-200 text-xs">
-                {newSupermarketError}
-              </div>
-            )}
-
-            <div className="space-y-3">
+      {isNewSupermarketModalOpen && (() => {
+        const previewEn = newSupermarketNameEn.trim();
+        const previewAr = newSupermarketNameAr.trim();
+        const duplicatePreview =
+          previewEn || previewAr
+            ? buildPendingSupermarketCatalogEntry({
+                detectedName: previewEn || previewAr,
+                resolvedNameEn: previewEn,
+                resolvedNameAr: previewAr,
+                preferExplicitNames: true,
+                preserveBlankArabic: true,
+                existingCatalog: effectiveSupermarkets
+              })
+            : null;
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add New Supermarket"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          >
+            <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-md w-full p-6 shadow-2xl space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  English Supermarket Name *
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. Al Nokhba Markets"
-                  value={newSupermarketNameEn}
-                  onChange={(e) => setNewSupermarketNameEn(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded px-3 py-2 text-white text-xs focus:border-indigo-500 focus:outline-none"
-                />
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <span>🏪</span> Add New Supermarket
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Creates a pending retailer record locally with zero database writes. It will be created atomically when publishing to production.
+                </p>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Arabic Supermarket Name (Optional / Prefilled)
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. أسواق النخبة"
-                  dir="rtl"
-                  value={newSupermarketNameAr}
-                  onChange={(e) => setNewSupermarketNameAr(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded px-3 py-2 text-white text-xs focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-            </div>
+              {newSupermarketSuggestionNote && (
+                <div className="p-2.5 bg-sky-950/60 border border-sky-700/80 rounded text-sky-200 text-xs flex flex-col gap-2">
+                  <span>{newSupermarketSuggestionNote}</span>
+                  {newSupermarketExistingMatch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (metaDraft && (!newSupermarketLeafletId || editingMetaLeafletId === newSupermarketLeafletId)) {
+                          setMetaDraft({
+                            ...metaDraft,
+                            supermarketId: newSupermarketExistingMatch.id,
+                            supermarketName:
+                              newSupermarketExistingMatch.name_en ||
+                              newSupermarketExistingMatch.name_ar ||
+                              '',
+                            supermarketNameAr: newSupermarketExistingMatch.name_ar || ''
+                          });
+                        }
+                        closeNewSupermarketModal();
+                      }}
+                      className="self-start px-2.5 py-1 bg-sky-700 hover:bg-sky-600 text-white rounded text-[11px] font-semibold"
+                    >
+                      Select Existing{' '}
+                      {newSupermarketExistingMatch.name_en || newSupermarketExistingMatch.name_ar}
+                    </button>
+                  )}
+                </div>
+              )}
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => setIsNewSupermarketModalOpen(false)}
-                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs font-medium"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmNewSupermarket}
-                className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-bold shadow"
-              >
-                Save Supermarket
-              </button>
+              {duplicatePreview?.alreadyInCatalog && (
+                <div className="p-2.5 bg-amber-950/60 border border-amber-700/80 rounded text-amber-200 text-xs">
+                  Matches existing {duplicatePreview.entry.pendingCatalogCreation ? 'pending' : 'catalog'} record:{' '}
+                  <strong>{duplicatePreview.entry.name_en || duplicatePreview.entry.name_ar}</strong>. Saving will reuse it without creating a duplicate.
+                </div>
+              )}
+
+              {!duplicatePreview?.alreadyInCatalog &&
+                duplicatePreview?.nearMatches &&
+                duplicatePreview.nearMatches.length > 0 && (
+                  <div className="p-2.5 bg-amber-950/60 border border-amber-700/80 rounded text-amber-200 text-xs space-y-2">
+                    <div className="font-semibold">
+                      ⚠ Possible duplicate of existing catalog retailer(s):
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {duplicatePreview.nearMatches.map((nm) => (
+                        <button
+                          key={nm.entry.id}
+                          type="button"
+                          onClick={() => {
+                            if (metaDraft && (!newSupermarketLeafletId || editingMetaLeafletId === newSupermarketLeafletId)) {
+                              setMetaDraft({
+                                ...metaDraft,
+                                supermarketId: nm.entry.id,
+                                supermarketName: nm.entry.name_en || nm.entry.name_ar || '',
+                                supermarketNameAr: nm.entry.name_ar || ''
+                              });
+                            }
+                            closeNewSupermarketModal();
+                          }}
+                          className="px-2 py-1 bg-amber-700 hover:bg-amber-600 text-white rounded text-[11px] font-semibold"
+                        >
+                          Select Existing {nm.entry.name_en || nm.entry.name_ar}
+                          {nm.entry.name_ar ? ` (${nm.entry.name_ar})` : ''}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="flex items-start gap-2 text-[11px] text-amber-100 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={newSupermarketNearMatchConfirmed}
+                        onChange={(e) => setNewSupermarketNearMatchConfirmed(e.target.checked)}
+                      />
+                      <span>Confirm this is a genuinely distinct retailer (not an existing chain above).</span>
+                    </label>
+                  </div>
+                )}
+
+              {newSupermarketError && (
+                <div className="p-2.5 bg-rose-950/70 border border-rose-700 rounded text-rose-200 text-xs">
+                  {newSupermarketError}
+                </div>
+              )}
+
+              <div className="space-y-3">
+                <div>
+                  <label htmlFor="new-supermarket-name-en" className="block text-xs font-medium text-slate-300 mb-1">
+                    English Supermarket Name *
+                  </label>
+                  <input
+                    id="new-supermarket-name-en"
+                    aria-label="English Supermarket Name"
+                    type="text"
+                    placeholder="Enter English supermarket name"
+                    value={newSupermarketNameEn}
+                    onChange={(e) => {
+                      setNewSupermarketNameEn(e.target.value);
+                      setNewSupermarketNearMatchConfirmed(false);
+                    }}
+                    className="w-full bg-slate-950 border border-slate-700 rounded px-3 py-2 text-white text-xs focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="new-supermarket-name-ar" className="block text-xs font-medium text-slate-300 mb-1">
+                    Arabic Supermarket Name (Optional)
+                  </label>
+                  <input
+                    id="new-supermarket-name-ar"
+                    aria-label="Arabic Supermarket Name"
+                    type="text"
+                    placeholder="Optional — enter Arabic name if printed on leaflet"
+                    dir="rtl"
+                    value={newSupermarketNameAr}
+                    onChange={(e) => {
+                      setNewSupermarketNameAr(e.target.value);
+                      setNewSupermarketNearMatchConfirmed(false);
+                    }}
+                    className="w-full bg-slate-950 border border-slate-700 rounded px-3 py-2 text-white text-xs focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={closeNewSupermarketModal}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmNewSupermarket}
+                  className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-xs font-bold shadow"
+                >
+                  Save Supermarket
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {showImageRepairModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">

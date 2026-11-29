@@ -1227,9 +1227,9 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
     it('Scenario 1: Multiple offers sharing one temporary group produce 1 product and multiple linked offers', async () => {
       const { client: pgClient } = await createIsolatedWifranPostgres()
 
-      const offer1 = makeOffer({ keySuffix: 's1_a', supermarketId: validSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
-      const offer2 = makeOffer({ keySuffix: 's1_b', supermarketId: secondSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
-      const offer3 = makeOffer({ keySuffix: 's1_c', supermarketId: thirdSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
+      const offer1 = makeOffer({ keySuffix: 's1_a', leafletId: 'leaflet_s1_a', supermarketId: validSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
+      const offer2 = makeOffer({ keySuffix: 's1_b', leafletId: 'leaflet_s1_b', supermarketId: secondSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
+      const offer3 = makeOffer({ keySuffix: 's1_c', leafletId: 'leaflet_s1_c', supermarketId: thirdSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
 
       const manifest: any = {
         schemaVersion: '1.0',
@@ -1440,8 +1440,8 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
 
       // Pre-insert product with same name, brand & pack config
       const preInsert = await pgClient.query(`
-        INSERT INTO public.products (name_en, name_ar, brand_name, each_size_value, each_size_unit, inner_pack_count, verification_status, is_active)
-        VALUES ('Exact Duplicate Name S4', 'اسم مكرر س4', 'Almarai', 500, 'g', 1, 'verified', true)
+        INSERT INTO public.products (name_en, name_ar, brand_name, each_size_value, each_size_unit, inner_pack_count, sale_unit_type, verification_status, is_active)
+        VALUES ('Exact Duplicate Name S4', 'اسم مكرر س4', 'Almarai', 500, 'g', 1, 'piece', 'verified', true)
         RETURNING id
       `)
       const existingId = String(preInsert.rows[0].id)
@@ -1472,6 +1472,7 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
             eachSizeValue: 500,
             eachSizeUnit: 'g',
             innerPackCount: 1,
+            saleUnitType: 'piece',
             operatorDecision: 'approved'
           }
         },
@@ -1502,8 +1503,8 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
       const { client: pgClient } = await createIsolatedWifranPostgres()
 
       const registry = new TemporaryProductRegistry('batch_sc5')
-      const offer1 = makeOffer({ keySuffix: 's5_1', supermarketId: validSupermarketId, titleEn: 'Juice Orange 1L' })
-      const offer2 = makeOffer({ keySuffix: 's5_2', supermarketId: secondSupermarketId, titleEn: 'Juice Orange 1L' })
+      const offer1 = makeOffer({ keySuffix: 's5_1', leafletId: 'leaflet_s5_1', supermarketId: validSupermarketId, titleEn: 'Juice Orange 1L' })
+      const offer2 = makeOffer({ keySuffix: 's5_2', leafletId: 'leaflet_s5_2', supermarketId: secondSupermarketId, titleEn: 'Juice Orange 1L' })
 
       const attrs1 = brandService.extractNormalizedAttributes(offer1)
       const attrs2 = brandService.extractNormalizedAttributes(offer2)
@@ -1560,8 +1561,8 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
       const pgCtlExe = path.join(pgBinDir, 'pg_ctl.exe')
 
       const uniqueProdName = `Concurrent Advisory Lock Test ${Date.now()}`
-      const offerA = makeOffer({ keySuffix: 's5b_a', supermarketId: validSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
-      const offerB = makeOffer({ keySuffix: 's5b_b', supermarketId: secondSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
+      const offerA = makeOffer({ keySuffix: 's5b_a', leafletId: 'leaflet_s5b_a', supermarketId: validSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
+      const offerB = makeOffer({ keySuffix: 's5b_b', leafletId: 'leaflet_s5b_b', supermarketId: secondSupermarketId, each_size_value: 500, each_size_unit: 'g', sizeOrWeight: '500g', total_content_value: 500, total_content_unit: 'g' })
 
       const manifestA: any = {
         schemaVersion: '1.0',
@@ -1588,6 +1589,7 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
             eachSizeValue: 500,
             eachSizeUnit: 'g',
             innerPackCount: 1,
+            saleUnitType: 'piece',
             operatorDecision: 'approved'
           }
         },
@@ -1619,6 +1621,7 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
             eachSizeValue: 500,
             eachSizeUnit: 'g',
             innerPackCount: 1,
+            saleUnitType: 'piece',
             operatorDecision: 'approved'
           }
         },
@@ -1850,6 +1853,7 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
             eachSizeValue: 500,
             eachSizeUnit: 'g',
             innerPackCount: 1,
+            saleUnitType: 'piece',
             operatorDecision: 'approved'
           }
         },
@@ -1870,7 +1874,7 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
         expect(res1.success).toBe(true)
         const prodId = res1.createdProductMap['t_s7']
 
-        // Retry publication with distinct idempotency key to exercise DB product reuse
+        // Retry exact same publication with distinct idempotency key -> DUP-02 safely skips already-published offer without duplicate products
         const res2 = await pubService.publishApprovedCatalogBatch({
           manifest,
           offers: [offer],
@@ -1882,7 +1886,39 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
           operatorId: 'vitest_sc7'
         })
         expect(res2.success).toBe(true)
-        expect(res2.createdProductMap['t_s7']).toBe(prodId) // Reuses existing product
+        expect(res2.unchangedNoopCount).toBe(1)
+        expect(res2.createdProductsCount).toBe(0)
+
+        // Publishing a distinct offer (different retailer) sharing the same temporary group reuses existing DB product without duplication
+        const offer2 = makeOffer({
+          keySuffix: 's7_b',
+          supermarketId: secondSupermarketId,
+          supermarketName: 'Danube',
+          each_size_value: 500,
+          each_size_unit: 'g',
+          sizeOrWeight: '500g',
+          total_content_value: 500,
+          total_content_unit: 'g'
+        })
+        const manifest2 = {
+          ...manifest,
+          proposals: {
+            [offer2.batchOfferKey]: { batchOfferKey: offer2.batchOfferKey, decision: 'temporary', temporaryId: 't_s7', operatorDecision: 'approved' }
+          }
+        }
+        const res3 = await pubService.publishApprovedCatalogBatch({
+          manifest: manifest2,
+          offers: [offer2],
+          context: 'DEVELOPMENT_TEST',
+          pgClient,
+          allowIsolatedTestDb: true,
+          enableImageUpload: false,
+          idempotencyKey: `sc7_reuse_${Date.now()}`,
+          operatorId: 'vitest_sc7'
+        })
+        expect(res3.success).toBe(true)
+        expect(res3.createdProductMap['t_s7']).toBe(prodId) // Reuses existing product
+        expect(res3.reusedProductsCount).toBe(1)
 
         // Verify product count in DB remains exactly 1
         const countRes = await pgClient.query('SELECT count(*) FROM public.products WHERE name_en = $1', [uniqueName])
@@ -1901,8 +1937,8 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
 
       // Insert baseline product
       const ins = await pgClient.query(`
-        INSERT INTO public.products (name_en, name_ar, brand_name, each_size_value, each_size_unit, inner_pack_count, verification_status, is_active)
-        VALUES ($1, $1, $2, 500, 'g', 1, 'verified', true)
+        INSERT INTO public.products (name_en, name_ar, brand_name, each_size_value, each_size_unit, inner_pack_count, sale_unit_type, verification_status, is_active)
+        VALUES ($1, $1, $2, 500, 'g', 1, 'piece', 'verified', true)
         RETURNING id
       `, [uniqueName, uniqueBrand])
       const existingId = String(ins.rows[0].id)
@@ -1933,6 +1969,7 @@ describe('WIFRAN-EXTRACTOR-CATALOG-MATCH-001: Intelligent Catalog Matching Suite
             eachSizeValue: 500,
             eachSizeUnit: 'g',
             innerPackCount: 1,
+            saleUnitType: 'piece',
             operatorDecision: 'approved'
           }
         },

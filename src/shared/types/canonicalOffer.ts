@@ -123,7 +123,7 @@ export type CanonicalOffer = {
     display_unit_price_label_en: string | null;
     below_min_display_price_threshold: boolean;
     min_display_unit_price_sar: number;
-    hidden_reason: 'comparison_not_eligible' | 'missing_offer_price' | 'missing_total_content' | 'unsupported_unit' | 'non_grocery_item' | 'unsafe_conversion' | null;
+    hidden_reason: 'comparison_not_eligible' | 'missing_offer_price' | 'missing_total_content' | 'unsupported_unit' | 'non_grocery_item' | 'unknown_product_domain' | 'unsafe_conversion' | null;
   };
 
   quality: {

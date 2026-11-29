@@ -1,6 +1,8 @@
 import { ipcMain, BrowserWindow } from 'electron';
 import { sharedBatchOrchestrationService } from '../batch/batchOrchestrationService';
+import { sharedLiveActivityTraceService, type RecordLiveTraceEventInput } from '../trace/liveActivityTraceService';
 import { sharedCatalogMatchingOrchestrator } from './catalogMatchingIpc';
+import { sharedExtractionPreflightService } from '../pdf/extractionPreflightService';
 import { getSupabaseAdminClient } from '../db/supabaseAdminClient';
 import { getGuardedSupabaseClient, type DatabaseContext } from '../db/databaseEnvironmentResolver';
 import type { BatchProgressEvent, BatchFilterOptions } from '../../shared/types/batchExtraction';
@@ -46,6 +48,7 @@ export function registerBatchExtractionIpcHandlers(): void {
     extractionPipelineMode?: import('../../shared/types/batchExtraction').ExtractionPipelineMode;
     modelId?: string;
     tier?: 'flex' | 'standard';
+    renderDpi?: 200 | 400;
     forceReextract?: boolean;
   }) => {
     try {
@@ -88,6 +91,15 @@ export function registerBatchExtractionIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('batch:validatePreflight', async (_event, input: import('../pdf/extractionPreflightService').ExtractionPreflightInput) => {
+    try {
+      return await sharedExtractionPreflightService.validatePreflight(input);
+    } catch (err: any) {
+      logError(`batch:validatePreflight error: ${err.message}`);
+      throw err;
+    }
+  });
+
   ipcMain.handle('batch:create', async (_event, input: {
     files: Array<{
       path: string;
@@ -106,6 +118,7 @@ export function registerBatchExtractionIpcHandlers(): void {
     approvedMaxBudgetUsd?: number | null;
     autoRunCatalogMatching?: boolean;
     targetDatabaseContext?: DatabaseContext;
+    renderDpi?: 200 | 400;
   }) => {
     try {
       return await sharedBatchOrchestrationService.createBatch(input);
@@ -125,6 +138,7 @@ export function registerBatchExtractionIpcHandlers(): void {
     approvedMaxBudgetUsd?: number | null;
     autoRunCatalogMatching?: boolean;
     targetDatabaseContext?: DatabaseContext;
+    renderDpi?: 200 | 400;
   }) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const onProgress = (p: BatchProgressEvent) => {
@@ -139,7 +153,12 @@ export function registerBatchExtractionIpcHandlers(): void {
     };
 
     try {
-      const targetDatabaseContext: DatabaseContext = input.targetDatabaseContext || 'PRODUCTION_UI';
+      const defaultCtx: DatabaseContext =
+        process.env.WIFRAN_DEV_UAT_HARNESS === '1' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI';
+      const targetDatabaseContext: DatabaseContext =
+        process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'DEVELOPMENT_TEST'
+          : (input.targetDatabaseContext || defaultCtx);
       const autoRunCatalogMatching = input.autoRunCatalogMatching ?? true;
       const catalogMatchingSupabase = autoRunCatalogMatching
         ? resolveOptionalSupabaseClient(targetDatabaseContext)
@@ -206,9 +225,11 @@ export function registerBatchExtractionIpcHandlers(): void {
     try {
       const existing = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId);
       const targetDatabaseContext: DatabaseContext =
-        input.targetDatabaseContext ||
-        existing?.approvedScope?.targetDatabaseContext ||
-        'PRODUCTION_UI';
+        process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'DEVELOPMENT_TEST'
+          : (input.targetDatabaseContext ||
+            existing?.approvedScope?.targetDatabaseContext ||
+            'PRODUCTION_UI');
       const autoRunCatalogMatching =
         input.autoRunCatalogMatching ?? existing?.approvedScope?.autoRunCatalogMatching ?? true;
       const catalogMatchingSupabase = autoRunCatalogMatching
@@ -236,6 +257,19 @@ export function registerBatchExtractionIpcHandlers(): void {
       );
     } catch (err: any) {
       logError(`batch:resume error: ${err.message}`);
+      throw err;
+    }
+  });
+
+  ipcMain.handle('batch:runExceptionRecovery', async (_event, input: {
+    batchId: string;
+    leafletId?: string;
+    approvedMaxBudgetUsd?: number | null;
+  }) => {
+    try {
+      return await sharedBatchOrchestrationService.runExceptionRecovery(input.batchId, input);
+    } catch (err: any) {
+      logError(`batch:runExceptionRecovery error: ${err.message}`);
       throw err;
     }
   });
@@ -333,9 +367,11 @@ export function registerBatchExtractionIpcHandlers(): void {
     const manifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId);
     const matchingManifest = sharedCatalogMatchingOrchestrator.loadManifest(input.batchId);
     const databaseContext: DatabaseContext =
-      matchingManifest?.matchingDatabaseContext ||
-      manifest?.approvedScope?.targetDatabaseContext ||
-      'PRODUCTION_UI';
+      process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+        ? 'DEVELOPMENT_TEST'
+        : (matchingManifest?.matchingDatabaseContext ||
+          manifest?.approvedScope?.targetDatabaseContext ||
+          'PRODUCTION_UI');
     const supabase = resolveOptionalSupabaseClient(databaseContext);
     return await sharedBatchOrchestrationService.updateBatchOfferFields({
       ...input,
@@ -355,9 +391,11 @@ export function registerBatchExtractionIpcHandlers(): void {
     const manifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId);
     const matchingManifest = sharedCatalogMatchingOrchestrator.loadManifest(input.batchId);
     const databaseContext: DatabaseContext =
-      matchingManifest?.matchingDatabaseContext ||
-      manifest?.approvedScope?.targetDatabaseContext ||
-      'PRODUCTION_UI';
+      process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+        ? 'DEVELOPMENT_TEST'
+        : (matchingManifest?.matchingDatabaseContext ||
+          manifest?.approvedScope?.targetDatabaseContext ||
+          'PRODUCTION_UI');
     const supabase = resolveOptionalSupabaseClient(databaseContext);
     return await sharedBatchOrchestrationService.resolveOfferAsAssorted({
       ...input,
@@ -418,6 +456,33 @@ export function registerBatchExtractionIpcHandlers(): void {
     databaseContext?: DatabaseContext;
   }) => {
     return await sharedBatchOrchestrationService.repairPublishedOfferImages(input);
+  });
+
+  ipcMain.handle('batch:getTrace', async (_event, batchId: string, limit?: number) => {
+    try {
+      return sharedLiveActivityTraceService.getEvents(batchId, limit);
+    } catch (err: any) {
+      logError(`batch:getTrace error: ${err.message}`);
+      return [];
+    }
+  });
+
+  ipcMain.handle('batch:exportTrace', async (_event, batchId: string, format?: 'json' | 'jsonl') => {
+    try {
+      return sharedLiveActivityTraceService.exportTrace(batchId, format);
+    } catch (err: any) {
+      logError(`batch:exportTrace error: ${err.message}`);
+      return '';
+    }
+  });
+
+  ipcMain.handle('batch:recordTraceEvent', async (_event, input: RecordLiveTraceEventInput) => {
+    try {
+      return sharedLiveActivityTraceService.record(input);
+    } catch (err: any) {
+      logError(`batch:recordTraceEvent error: ${err.message}`);
+      return null;
+    }
   });
 }
 

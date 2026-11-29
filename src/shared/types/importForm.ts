@@ -1,17 +1,47 @@
 import type { LeafletFilenameMetadataResult } from '../utils/leafletFilenameParser'
 
+export type PdfInspectionStatus =
+  | 'reading_pdf'
+  | 'checking_history'
+  | 'ready'
+  | 'validation_failed'
+
+export interface PdfAsyncInspectionResult {
+  ok: boolean
+  filePath: string
+  fileName: string
+  sizeBytes: number
+  extension: string
+  status: PdfInspectionStatus
+  statusMessage?: string
+  pageCount?: number
+  contentFingerprint?: string
+  mtimeMs?: number
+  parsedMetadata?: LeafletFilenameMetadataResult
+  error?: {
+    code: string
+    message: string
+  }
+}
+
 export type SelectedPdfFile = {
   path: string
   name: string
   sizeBytes: number
   extension: string
+  status?: PdfInspectionStatus
+  statusMessage?: string
   pageCount?: number
   contentFingerprint?: string
+  mtimeMs?: number
   parsedMetadata?: LeafletFilenameMetadataResult
   pageSelectionMode?: PageSelectionMode
   pageSelectionInput?: string
   selectedPages?: number[]
   pageSelectionError?: string | null
+  reusablePages?: number[]
+  payablePages?: number[]
+  inspectionToken?: string
 }
 
 export type SelectedImportLocation = {

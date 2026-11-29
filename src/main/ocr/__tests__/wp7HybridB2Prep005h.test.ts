@@ -27,6 +27,7 @@ import { assessOfferPublicationOutcome } from '../../../shared/utils/nonCatalogP
 import {
   V3_CROP_PROMPT_VERSION,
   V3_PROMPT_VERSION,
+  V3_PROMPT_VERSION_BASELINE,
   buildV3CardCropSystemPrompt,
   buildV3CardCropUserPrompt,
   estimateV3CropPromptSavings,
@@ -129,6 +130,7 @@ describe('005H-B2-PREP: Core Extraction Fixes & B2 Readiness (Offline)', () => {
         pageNumber: 2,
         retailer: 'Panda',
         manifestPath: resolve(process.cwd(), 'Extracts/Panda_Test/manifest.json'),
+        enableDiagnosticB2CropVerification: true,
         disablePageContextVerification: true,
         pageAssetPath: 'Extracts/Panda_Test/pages/page.2.png',
         pageImagePath: resolve(process.cwd(), 'Extracts/Panda_Test/pages/page.2.png'),
@@ -167,10 +169,20 @@ describe('005H-B2-PREP: Core Extraction Fixes & B2 Readiness (Offline)', () => {
 
   it('uses lightweight extraction_v3_crop_r1 on card crops while keeping Stage 1 page prompt & schema frozen', async () => {
     const pageFp = getV3PromptAndSchemaFingerprints();
+    const baselineFp = getV3PromptAndSchemaFingerprints(V3_PROMPT_VERSION_BASELINE);
     const cropFp = getV3CropPromptAndSchemaFingerprints();
-    expect(pageFp.promptVersion).toBe('extraction_v3_stage2_r1');
+
+    // R2 is the active default
+    expect(pageFp.promptVersion).toBe('extraction_v3_b1_opt_r2');
     expect(pageFp.schemaVersion).toBe('wifran.extractor.card/3.0');
-    expect(V3_PROMPT_VERSION).toBe('extraction_v3_stage2_r1');
+    expect(V3_PROMPT_VERSION).toBe('extraction_v3_b1_opt_r2');
+
+    // Baseline remains available and rollback behavior unchanged
+    expect(baselineFp.promptVersion).toBe('extraction_v3_stage2_r1');
+    expect(baselineFp.schemaVersion).toBe('wifran.extractor.card/3.0');
+    expect(baselineFp.schemaSha256).toBe(pageFp.schemaSha256);
+    expect(V3_PROMPT_VERSION_BASELINE).toBe('extraction_v3_stage2_r1');
+
     expect(V3_EXTRACTION_SCHEMA_VERSION).toBe('wifran.extractor.card/3.0');
     expect(cropFp.promptVersion).toBe(V3_CROP_PROMPT_VERSION);
     expect(cropFp.promptVersion).toBe('extraction_v3_crop_r1');

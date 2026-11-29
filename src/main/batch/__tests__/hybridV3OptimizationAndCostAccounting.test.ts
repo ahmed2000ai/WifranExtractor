@@ -318,10 +318,10 @@ describe('Wifran Hybrid V3 Token Ceiling, Optimization, Cost Accounting & Recove
     expect(visionRes.usageAttempts?.[0].costUsd).toBeGreaterThan(0);
   });
 
-  it('prevents false 16/16 B2 crop floods on Al Nokhbah Page 1 while keeping output compaction and MVP currency omission', () => {
+  it('prevents false 16/16 B2 crop floods on Al Nokhbah Page 1 while keeping R2 contract fidelity and MVP currency omission', () => {
     const prompt = buildV3PageExtractionSystemPrompt();
-    expect(prompt).toContain('OUTPUT TOKEN COMPACTION (LOSSLESS)');
-    expect(prompt).toContain('single-line minified JSON');
+    expect(prompt).toContain('Output contract: wifran.extractor.card/3.0.');
+    expect(prompt).toContain('Extract observations, not guesses.');
     expect(prompt).toContain('independent_promo_price');
     // Wifran MVP currency omission policy preserved
     expect(prompt.toLowerCase()).not.toContain('saudi riyal');
@@ -529,6 +529,7 @@ describe('Wifran Hybrid V3 Token Ceiling, Optimization, Cost Accounting & Recove
 
     const dummyPdf = path.join(tmpRoot, 'alnokhbah-sim.pdf');
     fs.writeFileSync(dummyPdf, Buffer.from('%PDF-1.4\n%%EOF'));
+    const dummyPdfSize = fs.statSync(dummyPdf).size;
 
     // Seed an extraction_manifest.json + manifest.json in_progress as streaming renderer does
     const initialWsManifest = {
@@ -545,7 +546,7 @@ describe('Wifran Hybrid V3 Token Ceiling, Optimization, Cost Accounting & Recove
         {
           path: dummyPdf,
           name: 'alnokhbah-sim.pdf',
-          sizeBytes: 128,
+          sizeBytes: dummyPdfSize,
           contentFingerprint: 'fp-sim-alnokhbah-001',
           pageCount: 2,
           pagesToProcess: [1],
@@ -568,6 +569,11 @@ describe('Wifran Hybrid V3 Token Ceiling, Optimization, Cost Accounting & Recove
       approvedMaxBudgetUsd: 1.0,
       autoRunCatalogMatching: false
     });
+    const activeWsDir = created.leaflets[0].workspacePath;
+    fs.mkdirSync(path.join(activeWsDir, 'pages'), { recursive: true });
+    fs.copyFileSync(p1Path, path.join(activeWsDir, 'pages', 'page.1.png'));
+    fs.writeFileSync(path.join(activeWsDir, 'extraction_manifest.json'), JSON.stringify(initialWsManifest, null, 2));
+    fs.writeFileSync(path.join(activeWsDir, 'manifest.json'), JSON.stringify(initialWsManifest, null, 2));
 
     // Run 1: Unrecoverable failure on full-page + split-half MAX_TOKENS
     const failProvider: HybridExtractionProvider = {
@@ -613,20 +619,20 @@ describe('Wifran Hybrid V3 Token Ceiling, Optimization, Cost Accounting & Recove
 
     // Checkpoints and workspace manifests must reflect failure cleanly (NOT 'page_done' and NOT 'in_progress')
     const p1Cp = JSON.parse(
-      fs.readFileSync(path.join(wsDir, 'hybrid_v3_checkpoints/page_1.checkpoint.json'), 'utf8')
+      fs.readFileSync(path.join(activeWsDir, 'hybrid_v3_checkpoints/page_1.checkpoint.json'), 'utf8')
     );
     expect(p1Cp.stage).toBe('page_failed');
     expect(p1Cp.completedPageKey).toBeNull();
     expect(p1Cp.cumulativeCostUsd).toBeGreaterThan(0);
 
     const progressCp = JSON.parse(
-      fs.readFileSync(path.join(wsDir, 'hybrid_v3_checkpoints/leaflet_v3_progress.json'), 'utf8')
+      fs.readFileSync(path.join(activeWsDir, 'hybrid_v3_checkpoints/leaflet_v3_progress.json'), 'utf8')
     );
     expect(progressCp.completedPages).toEqual([]);
     expect(progressCp.totalCostUsd).toBeGreaterThan(0);
 
-    const wsExManifest = JSON.parse(fs.readFileSync(path.join(wsDir, 'extraction_manifest.json'), 'utf8'));
-    const wsLegacyManifest = JSON.parse(fs.readFileSync(path.join(wsDir, 'manifest.json'), 'utf8'));
+    const wsExManifest = JSON.parse(fs.readFileSync(path.join(activeWsDir, 'extraction_manifest.json'), 'utf8'));
+    const wsLegacyManifest = JSON.parse(fs.readFileSync(path.join(activeWsDir, 'manifest.json'), 'utf8'));
     expect(wsExManifest.extraction_status).toBe('failed');
     expect(wsLegacyManifest.extraction_status).toBe('failed');
     expect(wsExManifest.processing_selection.processingStatus).toBe('failed');

@@ -20,6 +20,108 @@ import {
 import { UnifiedBatchOffer } from '../../shared/types/batchExtraction'
 import { PROMO_MECHANIC_REGEX } from '../../shared/utils/priceAndUnitNormalizer'
 import { findMatchingRawExtractionEntry } from '../../shared/utils/canonicalRawAttributes'
+import { normalizeMeasurementUnitCode } from '../../shared/utils/offerCommercialCalculator'
+
+/**
+ * Builds an authoritative canonical_product_key ONLY when all applicable material SKU
+ * identity attributes are reliably established.
+ * Never emits placeholder tokens ('_novariant', '_noform', '_nofat', 'unbranded', 'std')
+ * for unknown attributes, and never defaults missing pack counts or sale-unit types.
+ */
+const NON_FAT_CATEGORY_SLUGS = new Set([
+  'water',
+  'beverages_water',
+  'household_cleaning',
+  'cleaning',
+  'paper_goods',
+  'paper_tissue',
+  'personal_care',
+  'baby_care_diapers',
+  'electronics',
+  'appliances',
+  'non_grocery'
+])
+
+export function buildCompleteCanonicalProductKey(params: {
+  brandName?: string | null
+  brandStatus?: 'known' | 'unbranded' | 'unknown' | string | null
+  nameEn?: string | null
+  nameAr?: string | null
+  variantOrFlavor?: string | null
+  variantStatus?: 'known' | 'not_applicable' | 'unknown' | null
+  productForm?: string | null
+  formStatus?: 'known' | 'not_applicable' | 'unknown' | null
+  fatContent?: string | null
+  fatStatus?: 'known' | 'not_applicable' | 'unknown' | null
+  categorySlug?: string | null
+  eachSizeValue?: number | null
+  eachSizeUnit?: string | null
+  innerPackCount?: number | null
+  saleUnitType?: string | null
+}): string | null {
+  const cleanPart = (val?: string | null) =>
+    (val || '')
+      .toLowerCase()
+      .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+      .replace(/[^a-z0-9\u0600-\u06ff]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .trim()
+
+  const rawBrand = (params.brandName || '').trim()
+  const isConfirmedUnbranded = params.brandStatus === 'unbranded'
+  if (!isConfirmedUnbranded && (!rawBrand || ['unknown', 'unbranded', 'none', 'generic', 'assorted'].includes(rawBrand.toLowerCase()))) {
+    return null
+  }
+  const brandSlug = isConfirmedUnbranded ? 'confirmed-unbranded' : cleanPart(rawBrand)
+  const nameSlug = cleanPart(params.nameEn || params.nameAr)
+  if (!brandSlug || !nameSlug) return null
+
+  const sizeVal = params.eachSizeValue != null ? Number(params.eachSizeValue) : NaN
+  const sizeUnit = normalizeMeasurementUnitCode(params.eachSizeUnit)
+  if (!Number.isFinite(sizeVal) || sizeVal <= 0 || !sizeUnit) return null
+
+  const packVal = params.innerPackCount != null ? Number(params.innerPackCount) : NaN
+  if (!Number.isInteger(packVal) || packVal <= 0) return null
+
+  const saleUnit = normalizeMeasurementUnitCode(params.saleUnitType)
+  if (!saleUnit) return null
+
+  // Reject placeholder strings disguised as real values
+  const rejectUnknownToken = (slug: string): string => {
+    if (!slug || ['unknown', 'none', 'na', 'n-a', 'novariant', 'noform', 'nofat'].includes(slug)) return ''
+    return slug
+  }
+
+  const varRaw = rejectUnknownToken(cleanPart(params.variantOrFlavor))
+  const variantSlug = varRaw || (params.variantStatus === 'not_applicable' ? 'na' : '')
+  if (!variantSlug) return null
+
+  const formRaw = rejectUnknownToken(cleanPart(params.productForm))
+  const formSlug = formRaw || (params.formStatus === 'not_applicable' ? 'na' : '')
+  if (!formSlug) return null
+
+  const combinedTitle = `${params.nameEn || ''} ${params.nameAr || ''}`
+  const isDairyOrFatSensitive =
+    /\b(?:milk|yogurt|yoghurt|labneh|cheese|cream|butter|ghee|ice\s*cream|tuna|mayo|chocolate)\b|حليب|لبن|زبادي|لبنة|جبن|قشطة|زبدة|سمن|آيس|تونة/i.test(
+      combinedTitle
+    )
+  const catSlugNorm = cleanPart(params.categorySlug)
+  const fatExplicitNa =
+    params.fatStatus === 'not_applicable' ||
+    (!isDairyOrFatSensitive && Boolean(catSlugNorm && NON_FAT_CATEGORY_SLUGS.has(catSlugNorm)))
+  const fatRaw = rejectUnknownToken(cleanPart(params.fatContent))
+  const fatSlug = fatRaw || (fatExplicitNa ? 'na' : '')
+  if (!fatSlug) return null
+
+  let normalizedSizeToken: string
+  if (sizeUnit === 'kg') normalizedSizeToken = `${Number((sizeVal * 1000).toFixed(4))}g`
+  else if (sizeUnit === 'g') normalizedSizeToken = `${Number(sizeVal.toFixed(4))}g`
+  else if (sizeUnit === 'liter') normalizedSizeToken = `${Number((sizeVal * 1000).toFixed(4))}ml`
+  else if (sizeUnit === 'ml') normalizedSizeToken = `${Number(sizeVal.toFixed(4))}ml`
+  else normalizedSizeToken = `${Number(sizeVal.toFixed(4))}${sizeUnit}`
+
+  return `${brandSlug}|${nameSlug}|${variantSlug}|${formSlug}|${fatSlug}|${normalizedSizeToken}|x${packVal}|${saleUnit}`
+}
 
 export interface QuantityAndPromoResolution {
   manufacturerPackCount: number
@@ -88,6 +190,55 @@ const EXPLICIT_ASSORTMENT_STATUSES = new Set([
   'assorted'
 ])
 
+export function cleanNonAlternativeSlashes(text: string): string {
+  if (!text) return ''
+  let cleaned = text
+
+  // 1. Language pairs / Layouts: English/Arabic, عربي/إنجليزي
+  cleaned = cleaned.replace(/\b(?:English\s*\/\s*Arabic|Arabic\s*\/\s*English)\b/gi, ' ')
+  cleaned = cleaned.replace(/(?:عربي\s*\/\s*إنجليزي|إنجليزي\s*\/\s*عربي)/g, ' ')
+
+  // 2. Unit price indicators: /kg, /pc, /piece, /pack, /حبة, /كجم
+  cleaned = cleaned.replace(/\/\s*(?:kg|kilo|bag|pc|pcs|piece|pack|ctn|carton|set|pair|كيلو|كجم|كغ|حبة|قطعة|كيس|ربطة|علبة|كرتون)(?![a-zA-Z\u0600-\u06FF0-9])/gi, ' ')
+
+  // 3. Retail abbreviations: R/C, B/O, B/Operated, H/Trly, L/B/Pack, L/B, M/grain, B/Berry, A/R, With/Okra
+  cleaned = cleaned.replace(/\b(?:R\/C|B\/O|B\/Operated|H\/Trly|L\/B\/Pack|L\/B|M\/grain|B\/Berry|A\/R|With\/Okra)\b/gi, ' ')
+  cleaned = cleaned.replace(/\b[A-Za-z]\/[A-Za-z0-9]{1,8}\b/g, ' ')
+
+  // 4. Model numbers / Product codes: e.g. MG3930/15, HD7462/20, Plate /F013
+  cleaned = cleaned.replace(/\b[A-Za-z0-9]*\d+[A-Za-z0-9]*\/[A-Za-z0-9]+\b/gi, ' ')
+  cleaned = cleaned.replace(/\b[A-Za-z0-9]+\/[A-Za-z0-9]*\d+[A-Za-z0-9]*\b/gi, ' ')
+  cleaned = cleaned.replace(/(^|\s)\/(?=[A-Za-z]*\d)[A-Za-z0-9]+\b/gi, '$1')
+
+  // 5. Technical specs / Memory / Storage / RAM: e.g. 12/256GB, 16/512GB, 8/256GB, 256/12 جيجابايت
+  cleaned = cleaned.replace(/\b\d+\s*(?:\/\s*\d+)+\s*(?:gb|tb|mb|g|kg|ml|l|gal|s|sheets?|pcs?|حبة|مل|جم|كجم|كغ|جالون|جيجابايت|ميجابايت|تيرابايت|جيجا)\b/gi, ' ')
+  cleaned = cleaned.replace(/(?:سعة\s*)?\b\d+\s*\/\s*\d+\s*(?:جيجابايت|ميجابايت|تيرابايت|جيجا)\b/gi, ' ')
+  cleaned = cleaned.replace(/[٠-٩]+\s*(?:\/\s*[٠-٩]+)+\s*(?:حبة|مل|جم|كجم|كغ|جالون|جيجابايت|جيجا)/g, ' ')
+
+  // 6. Multi-size/volume specs (e.g. 709ml / 500ml, 100gm/90 gram, 50/60ml, 30/50/55gal, 260/300/325/330/335gm)
+  cleaned = cleaned.replace(/\b\d+(?:\s*\/\s*\d+)+(?:\s*(?:gm?s?|gram(?:s)?|ml|l|lt|ltr|kg|kilo|gal|gallon|s|sheets?|pcs?|حبة|مل|جم|جرام|كجم|كغ|جالون))?\b/gi, ' ')
+  cleaned = cleaned.replace(/\b\d+s(?:\s*\/\s*\d+s)+\b/gi, ' ')
+  cleaned = cleaned.replace(/(?:\b\d+(?:\.\d+)?\s*(?:gm?s?|gram(?:s)?|ml|l|lt|ltr|kg|kilo|gal|gallon|s|sheets?|pcs?)\s*[\/]\s*)+\d+(?:\.\d+)?\s*(?:gm?s?|gram(?:s)?|ml|l|lt|ltr|kg|kilo|gal|gallon|s|sheets?|pcs?)\b/gi, ' ')
+  cleaned = cleaned.replace(/(?:[٠-٩]+(?:\s*(?:حبة|مل|جم|جرام|كجم|كغ|جالون))?\s*[\/]\s*)+[٠-٩]+\s*(?:حبة|مل|جم|جرام|كجم|كغ|جالون)?/g, ' ')
+  cleaned = cleaned.replace(/[٠-٩]+(?:\s*\/\s*[٠-٩]+)+(?:\s*(?:حبة|مل|جم|جرام|كجم|كغ|جالون))?/g, ' ')
+
+  // 7. Caliber / count sizing grades: e.g. 23/25, 50/60, 60/70, ٢٣/٢٥, ٥٠/٦٠, ٦٠/٧٠
+  cleaned = cleaned.replace(/\b\d{2}\s*\/\s*\d{2}\b/g, ' ')
+  cleaned = cleaned.replace(/[٠-٩]{2}\s*\/\s*[٠-٩]{2}/g, ' ')
+
+  // 8. Harmless fractions: 1/2, 1/4, 3/4
+  cleaned = cleaned.replace(/\b\d+\s*\/\s*\d+\b/g, ' ')
+  cleaned = cleaned.replace(/[٠-٩]+\s*\/\s*[٠-٩]+/g, ' ')
+
+  return cleaned.trim()
+}
+
+export function hasSemanticSlash(t: string): boolean {
+  if (!t) return false
+  const cleaned = cleanNonAlternativeSlashes(t)
+  return /[/]/.test(cleaned)
+}
+
 /**
  * Separates physical manufacturer packaging from retailer-level promotional quantities
  * using explicit structured signals and textual evidence — NEVER blind universal rewriting.
@@ -108,8 +259,8 @@ export function resolveQuantityAndPromoSemantics(
       resolvedEvidence.manufacturer_pack_count && resolvedEvidence.manufacturer_pack_count > 1
         ? resolvedEvidence.manufacturer_pack_count
         : rawPackCount > 1
-        ? rawPackCount
-        : 1
+          ? rawPackCount
+          : 1
     diagnostics.push(`Operator overlay verified manufacturer multipack (pack=${packCount}).`)
     return {
       manufacturerPackCount: packCount,
@@ -142,9 +293,8 @@ export function resolveQuantityAndPromoSemantics(
 
   const titleText = toLatinDigitsSimple(`${offer.titleEn || ''} ${offer.titleAr || ''}`.trim())
   const promoText = toLatinDigitsSimple(
-    `${offer.promoNotes || ''} ${offer.free_units_text || ''} ${
-      typeof canonicalPromo?.special_offer === 'string' ? canonicalPromo.special_offer : ''
-    }`.trim()
+    `${offer.promoNotes || ''} ${offer.free_units_text || ''} ${typeof canonicalPromo?.special_offer === 'string' ? canonicalPromo.special_offer : ''
+      }`.trim()
   )
   const sizeTextForRegex = toLatinDigitsSimple(`${offer.sizeOrWeight || ''} ${canonicalContent?.size_text || ''}`.trim())
   const combinedText = `${titleText} ${sizeTextForRegex} ${promoText}`.trim()
@@ -173,13 +323,45 @@ export function resolveQuantityAndPromoSemantics(
   const capturedMultipackNum = multipackMatch
     ? multipackMatch.slice(1).find((v) => v && /^\d+$/.test(v))
     : undefined
+  const isDimensionalMatch = (() => {
+    if (!multipackMatch) return false
+    const matchedStr = multipackMatch[0]
+    const trailingSlice = multipackSourceText.slice(multipackMatch.index + matchedStr.length, multipackMatch.index + matchedStr.length + 14)
+    const hasMultipackUnitInMatch =
+      /(?:kg|g|gm|gms|ml|l|lt|ltr|pcs|pc|sheet|sheets|roll|rolls|pack|carton|box|s\b|جم|جرام|كجم|كيلو|مل|ملل|لتر|منديل|مناديل|كرتون|ربطة)/i.test(matchedStr)
+    if (hasMultipackUnitInMatch) return false
+
+    const hasTrailingWeightVolumeOrPackUnit =
+      /^\s*(?:kg|g|gm|gms|mg|ml|l|lt|ltr|oz|lb|pcs|pc|sheet|sheets|roll|rolls|pack|s\b|جم|جرام|كجم|كيلو|مل|ملل|لتر|منديل|مناديل)\b/i.test(
+        trailingSlice
+      )
+    if (hasTrailingWeightVolumeOrPackUnit) return false
+
+    const axBMatch = /^\s*(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*$/i.exec(matchedStr)
+    if (!axBMatch) return false
+
+    const hasTrailingDimUnit = /^\s*(?:cm|mm|m|inch|inches|in|ft|yd|px|سم|متر|مم|بوصة)\b/i.test(trailingSlice)
+    if (hasTrailingDimUnit) return true
+
+    const nonGrocerySpecs = (offer.canonical as any)?.reconciled_v3?.non_grocery_specs
+    const dimText = String(nonGrocerySpecs?.textile_dimensions || nonGrocerySpecs?.display_size_text || '').trim().toLowerCase()
+    if (dimText && matchedStr.toLowerCase().replace(/\s+/g, '') === dimText.replace(/\s+/g, '')) {
+      return true
+    }
+
+    const numA = Number(axBMatch[1])
+    const numB = Number(axBMatch[2])
+    const hasTissueOrPackCue = /\b(?:sheet|sheets|tissue|tissues|roll|rolls|pack|pcs)\b|منديل|مناديل|رول/i.test(multipackSourceText)
+    return rawPackCount <= 1 && numA >= 25 && numB >= 25 && !hasTissueOrPackCue
+  })()
   const isSmallSizeFirstFallback = Boolean(
     sizeFirstMatch &&
-      capturedMultipackNum &&
-      Number(capturedMultipackNum) < 4 &&
-      !/\b(?:pack|carton|box)\b|كرتون|ربطة/i.test(multipackSourceText)
+    capturedMultipackNum &&
+    Number(capturedMultipackNum) < 4 &&
+    !/\b(?:pack|carton|box)\b|كرتون|ربطة/i.test(multipackSourceText)
   )
-  const hasExplicitMultipackText = Boolean(multipackMatch) && !isSmallSizeFirstFallback
+  const effectiveMultipackNum = isDimensionalMatch ? undefined : capturedMultipackNum
+  const hasExplicitMultipackText = Boolean(multipackMatch) && !isSmallSizeFirstFallback && !isDimensionalMatch
 
   // Handle concise standalone multi-buy strings in promo fields (e.g. promotion.special_offer = "2pcs", "3 pcs", "9 حبات")
   // only when there is no manufacturer multipack notation.
@@ -189,8 +371,8 @@ export function resolveQuantityAndPromoSemantics(
       toLatinDigitsSimple(
         String(
           (typeof canonicalPromo?.special_offer === 'string' && canonicalPromo.special_offer) ||
-            offer.promoNotes ||
-            ''
+          offer.promoNotes ||
+          ''
         )
       )
     )
@@ -207,7 +389,7 @@ export function resolveQuantityAndPromoSemantics(
     offer.quantity_semantics === 'checkout_multibuy' ||
     EXPLICIT_MULTI_BUY_WORDING_REGEX.test(combinedText) ||
     EXPLICIT_CHECKOUT_BXGY_REGEX.test(combinedText)
-  const capturedMultipackCount = capturedMultipackNum ? Number(capturedMultipackNum) : null
+  const capturedMultipackCount = effectiveMultipackNum ? Number(effectiveMultipackNum) : null
   const hasConsistentMultipackCount =
     capturedMultipackCount === null ||
     rawPackCount <= 1 ||
@@ -320,7 +502,7 @@ export function resolveQuantityAndPromoSemantics(
   ) {
     // If title/size explicitly specifies a true manufacturer carton (e.g. "10 x 900g" AND retail promo buy 2 cartons),
     // keep the carton count as manufacturer pack and promo condition separate.
-    const explicitCartonCount = capturedMultipackNum ? Number(capturedMultipackNum) : null
+    const explicitCartonCount = effectiveMultipackNum ? Number(effectiveMultipackNum) : null
     const isBuyXOfDistinctCarton =
       explicitCartonCount !== null &&
       explicitCartonCount > 1 &&
@@ -368,15 +550,25 @@ export function resolveQuantityAndPromoSemantics(
     }
   }
 
-  // Case C: rawPackCount > 1 without retail promo signals — verify explicit manufacturer multipack evidence!
-  if (rawPackCount > 1) {
+  // Case C: rawPackCount > 1 (or unpopulated inner_pack_count with unambiguous multipack notation e.g. "30 x 30g")
+  const inferredNullPackCount =
+    (offer.inner_pack_count === null || offer.inner_pack_count === undefined) &&
+    hasExplicitMultipackText &&
+    capturedMultipackCount !== null &&
+    capturedMultipackCount > 1 &&
+    !hasMultiBuyMechanic &&
+    !hasPlusFreeBonus
+      ? capturedMultipackCount
+      : rawPackCount
+
+  if (inferredNullPackCount > 1) {
     if (
       (hasPlusFreeBonus ? hasExplicitMultipackText && hasConsistentMultipackCount : hasExplicitMultipackText) ||
       (!hasPlusFreeBonus && offer.quantity_semantics === 'manufacturer_multipack')
     ) {
-      diagnostics.push(`Confirmed manufacturer multipack of ${rawPackCount}`)
+      diagnostics.push(`Confirmed manufacturer multipack of ${inferredNullPackCount}`)
       return {
-        manufacturerPackCount: rawPackCount,
+        manufacturerPackCount: inferredNullPackCount,
         promoPurchaseQuantity: null,
         promotionMechanic,
         packagingSemantics: 'manufacturer_multipack',
@@ -437,7 +629,7 @@ export function resolveQuantityAndPromoSemantics(
  * temporary registry, benchmark runner, and publication preflight.
  */
 export function evaluateIdentitySufficiency(
-  attrs: Partial<NormalizedIdentityAttributes>,
+  attrs: Partial<NormalizedIdentityAttributes> & { category?: string | null; itemDomain?: string | null },
   offer?: Partial<UnifiedBatchOffer> | null,
   evidence?: MatchingEvidenceAnnotation | null
 ): IdentitySufficiencyEvaluation {
@@ -451,15 +643,19 @@ export function evaluateIdentitySufficiency(
   const titleAr = (attrs.productNameAr || offer?.titleAr || '').trim()
   const combinedTitle = `${titleEn} ${titleAr}`.trim()
 
-  // 1. Brand completeness
+  // 1. Brand completeness & conflict detection
   if (attrs.brandStatus === 'multi_brand') {
     isAssortment = true
     codes.push('MULTI_BRAND_ASSORTMENT')
     reasons.push('Multi-brand offer spans multiple manufacturers and cannot map to one SKU.')
   } else if (attrs.brandStatus === 'unbranded') {
     codes.push('UNBRANDED_COMMODITY')
-    reasons.push('Unbranded loose/commodity offer requires manual verification before catalog SKU assignment.')
+    reasons.push('Unbranded commodity offer uses non-catalog identity without catalog SKU linking.')
   } else if (attrs.brandStatus === 'unknown') {
+    if (attrs.hasBrandConflict) {
+      codes.push('CONFLICTING_BRAND_EVIDENCE')
+      reasons.push('Conflicting brand evidence requires operator verification.')
+    }
     codes.push('UNKNOWN_BRAND')
     reasons.push('Brand identity is missing or unknown.')
   }
@@ -470,18 +666,27 @@ export function evaluateIdentitySufficiency(
   const v3Card = (offer?.canonical as any)?.reconciled_v3
   const v3SubItemsCount = Array.isArray(v3Card?.sub_items) ? v3Card.sub_items.length : 0
   const v3RetentionMode = (offer as any)?.v3RetentionMode || null
+  const isDecomposedChild =
+    offer?.decomposedChildIndex != null ||
+    Boolean(offer?.parentSourceOfferId && offer?.sourceOfferId && offer.sourceOfferId !== offer.parentSourceOfferId) ||
+    v3RetentionMode === 'reconciled_single_sku' ||
+    v3Card?.retention_mode === 'reconciled_single_sku'
   const isV3MultiVariantParent =
-    (v3SubItemsCount > 1 && offer?.decomposedChildIndex == null) ||
-    v3RetentionMode === 'decomposed_shared_promo_parent' ||
-    v3RetentionMode === 'unsplit_assortment'
+    !isDecomposedChild &&
+    (v3SubItemsCount > 1 ||
+      v3RetentionMode === 'decomposed_shared_promo_parent' ||
+      v3RetentionMode === 'unsplit_assortment')
 
-  const assortmentStatus =
-    attrs.assortmentStatus ||
-    offer?.assortment_status ||
-    v3Card?.assortment?.status ||
-    (offer?.canonical as any)?.assortment?.status ||
-    (offer?.canonical as any)?.contract_v2?.assortment?.status ||
-    (rawAssortmentFlag ? 'multiple_variants' : null)
+  const assortmentStatus = isDecomposedChild
+    ? offer?.assortment_status ||
+      attrs.assortmentStatus ||
+      null
+    : attrs.assortmentStatus ||
+      offer?.assortment_status ||
+      v3Card?.assortment?.status ||
+      (offer?.canonical as any)?.assortment?.status ||
+      (offer?.canonical as any)?.contract_v2?.assortment?.status ||
+      (rawAssortmentFlag ? 'multiple_variants' : null)
 
   if (resolvedEvidence) {
     if (
@@ -497,7 +702,9 @@ export function evaluateIdentitySufficiency(
     }
   }
 
-  const operatorConfirmedSingleSku = resolvedEvidence?.assortment_status === 'single_sku'
+  const operatorConfirmedSingleSku =
+    resolvedEvidence?.assortment_status === 'single_sku' ||
+    offer?.assortment_status === 'confirmed_single_sku'
   const isResolvedAssortment =
     assortmentStatus === 'unsplit_assortment' ||
     attrs.assortmentStatus === 'unsplit_assortment' ||
@@ -527,16 +734,6 @@ export function evaluateIdentitySufficiency(
       reasons.push('Offer title explicitly indicates assorted or mixed product variants.')
     }
 
-    const isUnitPriceSlashOnly = (t: string) =>
-      /^[^/]+\/\s*(?:kg|kilo|bag|pc|pcs|piece|pack|ctn|carton|كيلو|كجم|كغ|حبة|قطعة|كيس|ربطة|علبة|كرتون)\s*$/i.test(
-        t.trim()
-      )
-    const hasSemanticSlash = (t: string) => {
-      if (!t || isUnitPriceSlashOnly(t)) return false
-      // Ignore harmless fraction notation like "1/2 Price"
-      const withoutFraction = t.replace(/\b1\s*\/\s*2\b/g, '').trim()
-      return /[/]/.test(withoutFraction)
-    }
     const hasChoiceJoiner = /\s+(?:or|أو)\s+/i.test(combinedTitle)
 
     if (!operatorConfirmedSingleSku && (hasSemanticSlash(titleEn) || hasSemanticSlash(titleAr) || hasChoiceJoiner)) {
@@ -578,10 +775,10 @@ export function evaluateIdentitySufficiency(
     'other_non_grocery'
   ])
   const v3DomainRaw = String(v3NonGrocerySpecs?.domain || '').toLowerCase().trim()
-  const offerCatRaw = String(offer?.category || '').toLowerCase().trim()
-  const canonicalDomainRaw = String((offer?.canonical as any)?.item_domain || '').toLowerCase().trim()
+  const offerCatRaw = String(attrs.category || offer?.category || '').toLowerCase().trim()
+  const canonicalDomainRaw = String(attrs.itemDomain || (offer as any)?.item_domain || (offer?.canonical as any)?.item_domain || '').toLowerCase().trim()
   const nonGroceryTitleRx =
-    /\b(?:smart\s*tv|qled|oled|uhd|led\s*tv|television|microwave|air\s*fryer|vacuum|blender|food\s*processor|kettle|iron|steam\s*iron|heater|washing\s*machine|refrigerator|freezer|air\s*conditioner|laptop|tablet|smartphone|mobile\s*phone|printer|router|headphone|earbud|speaker|camera|drill|suitcase|luggage|blanket|comforter|pillow|bedsheet|towel|frying\s*pan|cookware|pressure\s*cooker)\b|تلفزيون|شاشة|ميكروويف|قلاية\s*هوائية|مكنسة|خلاط|غلاية|مكواة|غسالة|ثلاجة|فريزر|مكيف|لابتوب|جوال|سماعة|حقيبة\s*سفر|بطانية|لحاف|وسادة|مخدة|منشفة|مقلاة|أواني|طنجرة\s*ضغط/i
+    /\b(?:smart\s*tv|qled|oled|uhd|led\s*tv|television|microwave|air\s*fryer|vacuum|blender|food\s*processor|kettle(?!\s*(?:cooked|chips?|crisps?))|iron|steam\s*iron|heater|washing\s*machine|refrigerator|freezer|air\s*conditioner|laptop|tablet|smartphone|mobile\s*phone|printer|router|headphone|earbud|speaker|camera|drill|suitcase|luggage|blanket|comforter|pillow|bedsheet|towel|frying\s*pan|cookware|pressure\s*cooker|watch|strap\s*watch|wrist\s*watch|water\s*colou?rs?|sketchbook|crayon|stationery|cloth(?:es)?\s*dryer|drying\s*rack|clothes\s*rack|bicycle|scooter|toy|doll)\b|تلفزيون|شاشة|ميكروويف|قلاية\s*هوائية|مكنسة|خلاط|غلاية|مكواة|غسالة|ثلاجة|فريزر|مكيف|لابتوب|جوال|سماعة|حقيبة\s*سفر|بطانية|لحاف|وسادة|مخدة|منشفة|مقلاة|أواني|طنجرة\s*ضغط|ساعة\s*(?:يد|للرجال|نسائية|رجالية)?|ألوان\s*مائية|منشر\s*غسيل|مبشر\s*ملابس/i
   const detectedNonGroceryDomain =
     (v3DomainRaw && explicitNonGroceryDomains.has(v3DomainRaw) && v3DomainRaw) ||
     (canonicalDomainRaw && explicitNonGroceryDomains.has(canonicalDomainRaw) && canonicalDomainRaw) ||
@@ -594,12 +791,8 @@ export function evaluateIdentitySufficiency(
   const isNonGroceryItem = Boolean(detectedNonGroceryDomain)
 
   if (isNonGroceryItem) {
-    if (!codes.includes('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')) {
-      codes.push('NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE')
-      reasons.push(
-        `Non-grocery exclusion (${detectedNonGroceryDomain}): excluded from the default grocery consumer feed; grocery net weight/volume requirements do not apply.`
-      )
-    }
+    // Non-grocery merchandise (electronics, appliances, clothing, home goods, etc.) is eligible for retail publication;
+    // grocery-specific net weight/volume requirements do not apply.
   } else {
     const isPieceUnit =
       attrs.eachSizeUnit === 'pcs' ||
@@ -611,7 +804,7 @@ export function evaluateIdentitySufficiency(
       )
     const isBeverageOrLiquidInPieces =
       isPieceUnit &&
-      /(?:\b(?:coca[\s-]?cola|cola|pepsi|soda|juice|nectar|milk|water|oil|shampoo|detergent|bleach|drink|beverage)\b|كوكا\s*كولا|كوكاكولا|بيبسي|عصير|حليب|لبن|مياه|زيت|شامبو)/i.test(
+      /(?:\b(?:coca[\s-]?cola|cola|pepsi|soda|juice|nectar|milk|water(?!\s*colou?rs?)|oil|shampoo|detergent|bleach|drink|beverage)\b|كوكا\s*كولا|كوكاكولا|بيبسي|عصير|حليب|لبن|مياه|زيت|شامبو)/i.test(
         `${combinedTitle} ${attrs.brandNameEn || ''} ${attrs.brandNameAr || ''}`
       )
     const isUnderspecifiedSinglePieceCount =

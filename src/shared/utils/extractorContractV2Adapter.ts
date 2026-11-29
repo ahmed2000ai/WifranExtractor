@@ -165,12 +165,15 @@ export function toConsumerOfferProjection(
   const bonusFulfillment = contract.promotion_terms.bonus_fulfillment;
   const subcategory = contract.product_facts.derived_subcategory_slug || null;
   const commodityTag = contract.product_facts.derived_subcategory_slug || canonical.product?.commodity_tag || null;
-  const itemDomain = canonical.product?.item_domain || 'grocery';
+  const itemDomain = canonical.product?.item_domain || 'unknown';
+  const isGroceryDomain = String(itemDomain).toLowerCase().trim() === 'grocery';
   const productAttributes = contract.product_facts.attributes || {};
   const assortmentStatus = contract.assortment.status;
   const exactIdentityStatus = contract.product_facts.exact_identity_status;
   const reasonCodes = contract.assessments.reason_codes || [];
-  const capabilities = contract.assessments.capabilities;
+  const capabilities = isGroceryDomain
+    ? contract.assessments.capabilities
+    : { ...contract.assessments.capabilities, unit_price_calculation: 'blocked' as CapabilityStateV2 };
 
   return {
     source_offer_id: contract.record_metadata.source_offer_id,
@@ -223,9 +226,9 @@ export function toConsumerOfferProjection(
     exact_identity_status: exactIdentityStatus,
     reason_codes: reasonCodes,
 
-    display_unit_price: canonical.display?.display_unit_price ?? null,
-    display_unit_price_label_ar: canonical.display?.display_unit_price_label_ar ?? null,
-    display_unit_price_label_en: canonical.display?.display_unit_price_label_en ?? null,
+    display_unit_price: isGroceryDomain ? (canonical.display?.display_unit_price ?? null) : null,
+    display_unit_price_label_ar: isGroceryDomain ? (canonical.display?.display_unit_price_label_ar ?? null) : null,
+    display_unit_price_label_en: isGroceryDomain ? (canonical.display?.display_unit_price_label_en ?? null) : null,
 
     image_url: safeImageUrl,
     thumbnail_url: safeThumbUrl,
@@ -375,7 +378,8 @@ export function mapSqlConsumerViewRowToConsumerDto(
 
   const subcategory = sqlViewRow.derived_subcategory_slug || contractV2?.product_facts?.derived_subcategory_slug || null;
   const commodityTag = sqlViewRow.commodity_tag || contractV2?.product_facts?.derived_subcategory_slug || null;
-  const itemDomain = sqlViewRow.item_domain || contractV2?.product_facts?.item_domain || 'grocery';
+  const itemDomain = sqlViewRow.item_domain || contractV2?.product_facts?.item_domain || 'unknown';
+  const isGroceryDomain = String(itemDomain).toLowerCase().trim() === 'grocery';
   const productAttributes = sqlViewRow.product_attributes && Object.keys(sqlViewRow.product_attributes).length > 0
     ? sqlViewRow.product_attributes
     : (contractV2?.product_facts?.attributes || {});
@@ -386,14 +390,25 @@ export function mapSqlConsumerViewRowToConsumerDto(
     ? sqlViewRow.scoped_assessments
     : (contractV2?.assessments?.capabilities || {});
   const reasonCodes: string[] = sqlViewRow.reason_codes || contractV2?.assessments?.reason_codes || [];
-  const capabilities =
-    sqlViewRow.product_id == null &&
+
+  const isExactSkuVerified =
+    sqlViewRow.product_id != null &&
+    (exactIdentityStatus === 'verified_sku' || exactIdentityStatus === 'verified_exact') &&
+    sqlViewRow.catalog_match_status !== 'candidate_pending_review' &&
+    !reasonCodes.includes('COMPARISON_DISABLED_NO_VERIFIED_SKU') &&
+    !reasonCodes.includes('NON_CATALOG_APPROVED');
+
+  const baseCapabilities =
+    !isExactSkuVerified &&
     (reasonCodes.includes('COMPARISON_DISABLED_NO_VERIFIED_SKU') ||
       reasonCodes.includes('NON_CATALOG_APPROVED') ||
       rawCapabilities.exact_product_comparison == null ||
       rawCapabilities.exact_product_comparison === 'supported')
       ? { ...rawCapabilities, exact_product_comparison: 'blocked' as CapabilityStateV2 }
       : rawCapabilities;
+  const capabilities = isGroceryDomain
+    ? baseCapabilities
+    : { ...baseCapabilities, unit_price_calculation: 'blocked' as CapabilityStateV2 };
 
   return {
     source_offer_id: sqlViewRow.source_offer_id,
@@ -445,11 +460,13 @@ export function mapSqlConsumerViewRowToConsumerDto(
     exact_identity_status: exactIdentityStatus,
     reason_codes: reasonCodes,
 
-    display_unit_price: sqlViewRow.display_unit_price != null
-      ? Number(sqlViewRow.display_unit_price)
-      : (sqlViewRow.unit_price != null ? Number(sqlViewRow.unit_price) : null),
-    display_unit_price_label_ar: sqlViewRow.display_unit_price_label_ar ?? null,
-    display_unit_price_label_en: sqlViewRow.display_unit_price_label_en ?? null,
+    display_unit_price: isGroceryDomain
+      ? (sqlViewRow.display_unit_price != null
+          ? Number(sqlViewRow.display_unit_price)
+          : (sqlViewRow.unit_price != null ? Number(sqlViewRow.unit_price) : null))
+      : null,
+    display_unit_price_label_ar: isGroceryDomain ? (sqlViewRow.display_unit_price_label_ar ?? null) : null,
+    display_unit_price_label_en: isGroceryDomain ? (sqlViewRow.display_unit_price_label_en ?? null) : null,
 
     image_url: safeViewImageUrl,
     thumbnail_url: safeViewThumbUrl,
@@ -591,7 +608,7 @@ export function buildContractV2FromCanonical(
     dimensions: { value: null, state: 'not_applicable', provenance: null }
   };
 
-  const domain = canonical.product?.item_domain || 'grocery';
+  const domain = canonical.product?.item_domain || 'unknown';
   const category = canonical.product?.category_hint || '';
 
   // Soap / Personal care
@@ -833,7 +850,7 @@ export function buildContractV2FromCanonical(
     offer_display: 'supported',
     save_to_list: 'supported',
     selected_offer_subtotal: 'supported',
-    unit_price_calculation: canonical.comparison?.comparison_eligible ? 'supported' : 'blocked',
+    unit_price_calculation: String(domain || '').toLowerCase().trim() === 'grocery' && canonical.comparison?.comparison_eligible ? 'supported' : 'blocked',
     exact_product_comparison: exactProductComp,
     automatic_list_fulfillment: autoListFulfillment
   };

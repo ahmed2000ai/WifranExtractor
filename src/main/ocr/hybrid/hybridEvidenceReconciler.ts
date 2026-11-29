@@ -273,7 +273,8 @@ function deriveOverallStatus(input: {
   if (
     input.decomposition.parent_offer_retention_mode === 'quarantined_do_not_publish' ||
     (input.publicationAssessment.outcome === 'quarantined' &&
-      !input.publicationAssessment.isEligibleForNonCatalogPublication)
+      !input.publicationAssessment.isEligibleForNonCatalogPublication &&
+      !input.decomposition.decomposed)
   ) {
     return 'quarantined_conflict';
   }

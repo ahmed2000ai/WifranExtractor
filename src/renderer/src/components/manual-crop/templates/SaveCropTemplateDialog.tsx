@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useEscapeToClose } from '../../../hooks/useEscapeToClose'
 import { SaveCropLayoutTemplateInput } from '../../../../../shared/types/cropLayoutTemplate'
 import { ManualCropPageLayout } from '../../../../../shared/types/manualCrop'
 
@@ -14,6 +15,7 @@ export const SaveCropTemplateDialog: React.FC<SaveCropTemplateDialogProps> = ({ 
   const [notes, setNotes] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  useEscapeToClose(isOpen, onClose, { disabled: saving })
 
   if (!isOpen) return null
 

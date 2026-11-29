@@ -13,7 +13,14 @@
 
 import { Type, type Schema } from '@google/genai'
 import { getGeminiClient } from './geminiClient'
+import { globalGeminiApiQueue } from './globalGeminiApiQueue'
 import { calculateGeminiCost } from './geminiPricingTable'
+import {
+  sharedGeminiCostLedgerService,
+  estimateConservativeGeminiRequestCostUsd,
+  buildLedgerEntryFromProviderCall
+} from './geminiCostLedgerService'
+import { recordApiTraceFromLedgerEntry } from '../trace/liveActivityTraceService'
 import { arePackConfigsStrictlyCompatible } from '../../shared/utils/sizeCompatibility'
 import { evaluateIdentitySufficiency } from '../db/productIdentityPolicy'
 import {
@@ -127,6 +134,17 @@ export interface GeminiMatchingBatchRequest {
   flexTimeoutMs?: number
   maxOutputTokens?: number
   abortSignal?: AbortSignal
+  batchId?: string
+  overallCapUsd?: number | null
+  explicitLedgerPath?: string
+  preReservedAttempt1Id?: string | null
+  requestKey?: string
+  runId?: string
+  leafletId?: string | null
+  pageNumber?: number | null
+  sourceOfferId?: string | null
+  sourceAnchor?: string | null
+  overallEstCostUsd?: number | null
 }
 
 export interface ClassifiedMatchingError {
@@ -249,10 +267,12 @@ export interface MatchingEvaluationResult {
     rawUsageMetadata?: Record<string, any> | null
     finishReason?: string | null
     modelId?: string
+    apiProvider?: 'vertex_ai' | 'gemini_developer' | 'mock'
   }
   rawModelResponseText?: string
   rawParsedResponse?: GeminiMinimalMatchingResponse
   latencyMs?: number
+  recordedAttemptRequestIds?: string[]
   sourcePromptMapping?: Array<{ sourceId: string; identityKey: string; titleEn: string | null }>
   requestDiagnostics?: string[]
   unrecognizedEntries?: UnrecognizedSourceEntry[]
@@ -410,7 +430,20 @@ ${serializedItems.join('\n')}`
         validSourceIds,
         flexTimeoutMs: req.flexTimeoutMs,
         maxOutputTokens: req.maxOutputTokens,
-        abortSignal: req.abortSignal
+        abortSignal: req.abortSignal,
+        batchId: req.batchId,
+        overallCapUsd: req.overallCapUsd,
+        explicitLedgerPath: req.explicitLedgerPath,
+        preReservedAttempt1Id: req.preReservedAttempt1Id,
+        candidateCount: req.candidates.length,
+        itemCount: req.items.length,
+        requestKey: req.requestKey,
+        runId: req.runId,
+        leafletId: req.leafletId,
+        pageNumber: req.pageNumber,
+        sourceOfferId: req.sourceOfferId,
+        sourceAnchor: req.sourceAnchor,
+        overallEstCostUsd: req.overallEstCostUsd
       })
     }
 
@@ -428,6 +461,9 @@ ${serializedItems.join('\n')}`
         err.usage = err.usage || usageMeta
         err.latencyMs = err.latencyMs ?? telemetry.latencyMs
         err.rawModelResponseText = err.rawModelResponseText ?? telemetry.rawText
+        if ((usageMeta as any).recordedAttemptRequestIds) {
+          err.recordedAttemptRequestIds = (usageMeta as any).recordedAttemptRequestIds
+        }
       }
       throw err
     }
@@ -444,6 +480,7 @@ ${serializedItems.join('\n')}`
       rawModelResponseText: telemetry.rawText,
       rawParsedResponse: rawResponse,
       latencyMs: telemetry.latencyMs,
+      recordedAttemptRequestIds: (usageMeta as any).recordedAttemptRequestIds,
       sourcePromptMapping,
       requestDiagnostics: reconciliation.requestDiagnostics,
       unrecognizedEntries: reconciliation.unrecognizedEntries
@@ -454,6 +491,7 @@ ${serializedItems.join('\n')}`
     validSourceIds?: string[]
     flexTimeoutMs?: number
     maxOutputTokens?: number
+    isVertex?: boolean
   }): any {
     const validSourceIds = options?.validSourceIds || []
     const timeoutMs =
@@ -470,6 +508,9 @@ ${serializedItems.join('\n')}`
       validSourceIds.length > 0 && validSourceIds.length <= 100
         ? { type: Type.STRING, enum: validSourceIds }
         : { type: Type.STRING }
+
+    const isExplicitDev = options?.isVertex === false
+    const isVertex = options?.isVertex === true || (!isExplicitDev && (options?.isVertex === undefined || process.env.GEMINI_API_BACKEND === 'vertex'))
 
     return {
       thinkingConfig: { thinkingLevel: 'MEDIUM' },
@@ -495,10 +536,15 @@ ${serializedItems.join('\n')}`
       httpOptions: {
         timeout: timeoutMs,
         headers: {
-          'X-Vertex-AI-LLM-Request-Type': 'shared',
-          'X-Vertex-AI-LLM-Shared-Request-Type': 'flex'
+          ...(isVertex
+            ? {
+                'X-Vertex-AI-LLM-Request-Type': 'shared',
+                'X-Vertex-AI-LLM-Shared-Request-Type': 'flex'
+              }
+            : {})
         }
-      }
+      },
+      ...(!isVertex ? { serviceTier: 'flex' } : {})
     }
   }
 
@@ -546,6 +592,20 @@ ${serializedItems.join('\n')}`
       flexTimeoutMs?: number
       maxOutputTokens?: number
       abortSignal?: AbortSignal
+      model?: string
+      batchId?: string
+      overallCapUsd?: number | null
+      explicitLedgerPath?: string
+      preReservedAttempt1Id?: string | null
+      candidateCount?: number
+      itemCount?: number
+      requestKey?: string
+      runId?: string
+      leafletId?: string | null
+      pageNumber?: number | null
+      sourceOfferId?: string | null
+      sourceAnchor?: string | null
+      overallEstCostUsd?: number | null
     }
   ): Promise<GeminiMinimalMatchingResponse> {
     if (options?.abortSignal?.aborted) {
@@ -553,16 +613,24 @@ ${serializedItems.join('\n')}`
     }
 
     const ai = getGeminiClient()
-    const model = 'gemini-3.8-flash'
-    const location = process.env.GCP_LOCATION || 'global'
+    const isVertex = Boolean((ai as any).vertexai)
+    const apiProvider: 'vertex_ai' | 'gemini_developer' = isVertex ? 'vertex_ai' : 'gemini_developer'
+    const model = options?.model || process.env.GEMINI_MATCHING_MODEL || 'gemini-4-hydrogen'
 
-    if (location !== 'global') {
-      throw new Error(
-        `FLEX_REQUIRES_GLOBAL_LOCATION: Vertex AI Flex PayGo requires location="global", but resolved "${location}". Refusing silent fallback.`
-      )
+    usageMeta.modelId = model
+    usageMeta.apiProvider = apiProvider
+    usageMeta.executionTier = 'flex'
+
+    if (isVertex) {
+      const location = process.env.GCP_LOCATION || 'global'
+      if (location !== 'global') {
+        throw new Error(
+          `FLEX_REQUIRES_GLOBAL_LOCATION: Vertex AI Flex PayGo requires location="global", but resolved "${location}". Refusing silent fallback.`
+        )
+      }
     }
 
-    const requestConfig = this.buildRequestConfig(options)
+    const requestConfig = this.buildRequestConfig({ ...options, isVertex })
     const timeoutMs = requestConfig.httpOptions.timeout as number
     const abortController = new AbortController()
     requestConfig.abortSignal = abortController.signal
@@ -585,38 +653,297 @@ ${serializedItems.join('\n')}`
 
     const startMs = Date.now()
     let response: any
-    try {
-      response = await ai.models.generateContent({
-        model,
-        contents: [
-          { role: 'user', parts: [{ text: `${systemPrompt}\n\n${userContent}` }] }
-        ],
-        config: requestConfig
+    const maxAttempts = 3
+    let lastTransientError: any = null
+    const recordedAttemptRequestIds: string[] = []
+    const runTag = options?.runId || String(startMs)
+    const defaultAttemptEstUsd = estimateConservativeGeminiRequestCostUsd({
+      modelId: model,
+      stageCategory: 'catalog_matching',
+      requestPurpose: 'catalog_matching_chunk',
+      thinkingLevel: 'MEDIUM',
+      maxOutputTokens: requestConfig.maxOutputTokens,
+      promptCharLength: systemPrompt.length + userContent.length,
+      candidateCount: options?.candidateCount ?? 0,
+      itemCount: options?.itemCount ?? 1,
+      tierConfirmedAsFlex: false
+    })
+
+    const settleAttemptLedger = (params: {
+      attemptNum: number
+      startedIso: string
+      completedIso: string
+      durationMs: number
+      resp?: any
+      error?: any
+      outcomeOverride?: 'outcome_unknown' | 'cancelled' | 'failed'
+      reserveId: string | null
+      estUsd: number
+    }) => {
+      const reqId = options?.requestKey
+        ? `${options?.batchId || 'standalone'}:match:${options.requestKey}:a${params.attemptNum}:${runTag}`
+        : `${options?.batchId || 'standalone'}:match:a${params.attemptNum}:${runTag}`
+      recordedAttemptRequestIds.push(reqId)
+      ;(usageMeta as any).recordedAttemptRequestIds = recordedAttemptRequestIds
+      if (!options?.batchId && !options?.explicitLedgerPath) return
+
+      const meta = params.resp?.usageMetadata ?? params.error?.usageMetadata ?? params.error?.rawUsageMetadata ?? null
+      const uReported = Boolean(
+        meta &&
+          (meta.promptTokenCount !== undefined ||
+            meta.candidatesTokenCount !== undefined ||
+            meta.responseTokenCount !== undefined ||
+            meta.thoughtsTokenCount !== undefined ||
+            meta.totalTokenCount !== undefined)
+      )
+      const promptTok = meta?.promptTokenCount ?? 0
+      const candTok = meta?.candidatesTokenCount ?? meta?.responseTokenCount ?? 0
+      const thoughtTok = meta?.thoughtsTokenCount ?? meta?.thinkingTokenCount ?? 0
+      const cachedTok = meta?.cachedContentTokenCount ?? 0
+      const totalTok = meta?.totalTokenCount ?? (promptTok + candTok + thoughtTok)
+      const finReason: string | null =
+        params.resp?.candidates?.[0]?.finishReason ?? params.error?.finishReason ?? null
+
+      const entry = buildLedgerEntryFromProviderCall({
+        requestId: reqId,
+        batchId: options?.batchId || 'standalone',
+        runId: runTag,
+        leafletId: options?.leafletId || 'batch',
+        pageNumber: options?.pageNumber ?? null,
+        sourceOfferId: options?.sourceOfferId ?? null,
+        sourceAnchor: options?.sourceAnchor || 'matching:chunk',
+        stageCategory: 'catalog_matching',
+        requestPurpose: 'catalog_matching_chunk',
+        modelId: model,
+        apiProvider,
+        requestedTier: 'flex',
+        startedAt: params.startedIso,
+        completedAt: params.completedIso,
+        durationMs: params.durationMs,
+        outcome: params.resp ? 'success' : params.outcomeOverride || 'failed',
+        finishReason: finReason,
+        cacheHit: false,
+        usageReported: uReported,
+        usage: uReported
+          ? {
+              promptTokenCount: promptTok,
+              candidatesTokenCount: candTok,
+              thoughtsTokenCount: thoughtTok,
+              cachedContentTokenCount: cachedTok,
+              totalTokenCount: totalTok
+            }
+          : undefined,
+        rawUsageMetadata: meta,
+        retryOfRequestId: params.attemptNum > 1 ? recordedAttemptRequestIds[params.attemptNum - 2] ?? null : null,
+        attemptNumber: params.attemptNum,
+        errorMessage: params.error ? (params.error?.message || String(params.error)) : null
       })
-    } catch (err: any) {
-      usageMeta.modelId = model
-      usageMeta.metadataMissing = true
-      if (cancelledByParent || options?.abortSignal?.aborted) {
-        const e: any = new Error(
-          'MATCHING_CANCELLED_IN_FLIGHT: Operator cancelled while Flex matching request was in flight (outcome uncertain; Vertex AI backend execution/billing cannot be guaranteed stopped).'
+
+      try {
+        sharedGeminiCostLedgerService.recordEntry(entry, options?.explicitLedgerPath, {
+          resolveReservationId: params.reserveId,
+          reservedEstimatedCostUsd: params.estUsd
+        })
+      } catch (settlementErr: any) {
+        sharedGeminiCostLedgerService.activateFinancialIntegrityHold(
+          entry.batchId,
+          `Catalog matching settlement persistence failed for ${entry.requestId}: ${settlementErr?.message || String(settlementErr)}`,
+          options?.explicitLedgerPath,
+          [entry.requestId]
         )
-        e.usage = usageMeta
-        e.latencyMs = Date.now() - startMs
-        throw e
+        if (settlementErr && typeof settlementErr === 'object') {
+          settlementErr.settlementFailed = true
+          settlementErr.physicalAttemptDispatched = true
+        }
+        throw settlementErr
       }
-      if (timedOut || abortController.signal.aborted) {
-        const e: any = new Error(
-          `FLEX_MATCHING_TIMEOUT: Gemini Flex matching request timed out after ${timeoutMs}ms (uncertain execution state; zero automatic retry or Standard fallback performed to prevent duplicate billing).`
-        )
-        e.usage = usageMeta
-        e.latencyMs = Date.now() - startMs
-        throw e
+      recordApiTraceFromLedgerEntry({
+        entry,
+        category: 'matching',
+        thinkingLevel: 'MEDIUM',
+        requestedMaxOutputTokens: requestConfig.maxOutputTokens,
+        effectiveMaxOutputTokens: requestConfig.maxOutputTokens,
+        timeoutMs,
+        retryReason: params.attemptNum > 1 ? 'retry_after_transient_error' : null,
+        apiCompleted: Boolean(params.resp),
+        validationOutcome: params.resp ? 'valid' : 'api_error'
+      })
+    }
+
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (timedOut || abortController.signal.aborted || options?.abortSignal?.aborted) {
+          break
+        }
+        const needFreshReserve =
+          Boolean(options?.batchId || options?.explicitLedgerPath) &&
+          (attempt > 1 || !options?.preReservedAttempt1Id)
+        let attemptReserveId: string | null = null
+        let thisAttemptEstUsd = options?.overallEstCostUsd ?? defaultAttemptEstUsd
+        if (needFreshReserve && options?.batchId) {
+          thisAttemptEstUsd = estimateConservativeGeminiRequestCostUsd({
+            modelId: model,
+            stageCategory: 'catalog_matching',
+            requestPurpose: 'catalog_matching_chunk',
+            thinkingLevel: 'MEDIUM',
+            maxOutputTokens: requestConfig.maxOutputTokens,
+            promptCharLength: systemPrompt.length + userContent.length,
+            candidateCount: options.candidateCount ?? 0,
+            itemCount: options.itemCount ?? 1,
+            tierConfirmedAsFlex: false
+          })
+          const attRes = sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+            batchId: options.batchId,
+            estimatedCostUsd: thisAttemptEstUsd,
+            operationName: `catalog_matching:att${attempt}`,
+            isPrimaryB1: false,
+            budgetCategory: 'matching',
+            overallCapUsd: options.overallCapUsd ?? null,
+            explicitLedgerPath: options.explicitLedgerPath
+          })
+          if (!attRes.allowed) {
+            const capErr: any = new Error(
+              attRes.reason || `AUXILIARY_AI_CAP_EXCEEDED: Stopped before matching attempt ${attempt}.`
+            )
+            capErr.usage = usageMeta
+            capErr.latencyMs = Date.now() - startMs
+            capErr.recordedAttemptRequestIds = recordedAttemptRequestIds
+            throw capErr
+          }
+          attemptReserveId = attRes.reservationId ?? null
+        }
+
+        const activeResId = attempt === 1 ? (attemptReserveId ?? options?.preReservedAttempt1Id ?? null) : attemptReserveId
+        const attStartMs = Date.now()
+        const attStartIso = new Date(attStartMs).toISOString()
+        let dispatched = false
+
+        try {
+          response = await globalGeminiApiQueue.enqueue(
+            `CATALOG_MATCHING:att${attempt}`,
+            () => {
+              dispatched = true
+              return ai.models.generateContent({
+                model,
+                contents: [
+                  { role: 'user', parts: [{ text: `${systemPrompt}\n\n${userContent}` }] }
+                ],
+                config: requestConfig
+              })
+            },
+            abortController.signal
+          )
+          settleAttemptLedger({
+            attemptNum: attempt,
+            startedIso: attStartIso,
+            completedIso: new Date().toISOString(),
+            durationMs: Math.max(1, Date.now() - attStartMs),
+            resp: response,
+            reserveId: activeResId,
+            estUsd: thisAttemptEstUsd
+          })
+          lastTransientError = null
+          break
+        } catch (err: any) {
+          if (err?.settlementFailed) {
+            err.recordedAttemptRequestIds = recordedAttemptRequestIds
+            throw err
+          }
+
+          const msg = String(err?.message || '')
+          const status = err?.status || err?.code
+          const isTimeoutOrAbort =
+            timedOut ||
+            cancelledByParent ||
+            abortController.signal.aborted ||
+            Boolean(options?.abortSignal?.aborted) ||
+            status === 504 ||
+            /DEADLINE_EXCEEDED|timeout|timed out|ECONNRESET|socket hang up/i.test(msg)
+
+          if (dispatched) {
+            settleAttemptLedger({
+              attemptNum: attempt,
+              startedIso: attStartIso,
+              completedIso: new Date().toISOString(),
+              durationMs: Math.max(1, Date.now() - attStartMs),
+              error: err,
+              outcomeOverride: cancelledByParent || options?.abortSignal?.aborted
+                ? 'cancelled'
+                : isTimeoutOrAbort
+                  ? 'outcome_unknown'
+                  : 'failed',
+              reserveId: activeResId,
+              estUsd: thisAttemptEstUsd
+            })
+          } else if (activeResId && options?.batchId) {
+            sharedGeminiCostLedgerService.releaseAuxiliaryReservation(
+              options.batchId,
+              activeResId,
+              options.explicitLedgerPath
+            )
+          }
+
+          const isTransient =
+            status === 503 ||
+            status === 429 ||
+            msg.includes('503') ||
+            msg.includes('429') ||
+            msg.includes('high demand') ||
+            msg.includes('UNAVAILABLE') ||
+            msg.includes('RESOURCE_EXHAUSTED')
+
+          if (
+            isTransient &&
+            attempt < maxAttempts &&
+            !timedOut &&
+            !abortController.signal.aborted &&
+            !options?.abortSignal?.aborted
+          ) {
+            lastTransientError = err
+            const delayMs = attempt * 2000
+            await new Promise((resolve) => setTimeout(resolve, delayMs))
+            continue
+          }
+
+          usageMeta.modelId = model
+          usageMeta.metadataMissing = true
+          if (cancelledByParent || options?.abortSignal?.aborted) {
+            const e: any = new Error(
+              'MATCHING_CANCELLED_IN_FLIGHT: Operator cancelled while Flex matching request was in flight (outcome uncertain; Vertex AI backend execution/billing cannot be guaranteed stopped).'
+            )
+            e.usage = usageMeta
+            e.latencyMs = Date.now() - startMs
+            e.recordedAttemptRequestIds = recordedAttemptRequestIds
+            throw e
+          }
+          if (timedOut || abortController.signal.aborted) {
+            const e: any = new Error(
+              `FLEX_MATCHING_TIMEOUT: Gemini Flex matching request timed out after ${timeoutMs}ms (uncertain execution state; zero automatic retry or Standard fallback performed to prevent duplicate billing).`
+            )
+            e.usage = usageMeta
+            e.latencyMs = Date.now() - startMs
+            e.recordedAttemptRequestIds = recordedAttemptRequestIds
+            throw e
+          }
+          if (err && typeof err === 'object') {
+            err.usage = err.usage || usageMeta
+            err.latencyMs = err.latencyMs ?? (Date.now() - startMs)
+            err.recordedAttemptRequestIds = recordedAttemptRequestIds
+          }
+          throw err
+        }
       }
-      if (err && typeof err === 'object') {
-        err.usage = err.usage || usageMeta
-        err.latencyMs = err.latencyMs ?? (Date.now() - startMs)
+
+      if (!response && lastTransientError) {
+        usageMeta.modelId = model
+        usageMeta.metadataMissing = true
+        if (lastTransientError && typeof lastTransientError === 'object') {
+          lastTransientError.usage = lastTransientError.usage || usageMeta
+          lastTransientError.latencyMs = lastTransientError.latencyMs ?? (Date.now() - startMs)
+          lastTransientError.recordedAttemptRequestIds = recordedAttemptRequestIds
+        }
+        throw lastTransientError
       }
-      throw err
     } finally {
       clearTimeout(timer)
       if (options?.abortSignal) {

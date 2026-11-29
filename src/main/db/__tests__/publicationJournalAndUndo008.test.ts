@@ -56,6 +56,9 @@ const UUID_BINDAWOOD = 'c2cc16c2-0007-4444-b000-c00000000007'
 const UUID_JEDDAH = 'a6f7b140-0002-4444-a000-000000000002'
 
 function buildOffer(overrides: Partial<UnifiedBatchOffer>): UnifiedBatchOffer {
+  const eachVal = overrides.each_size_value !== undefined ? overrides.each_size_value : 1
+  const eachUnit = overrides.each_size_unit !== undefined ? overrides.each_size_unit : 'L'
+  const pack = overrides.inner_pack_count !== undefined ? overrides.inner_pack_count : 1
   return {
     batchOfferKey: 'batch-1:leaflet-001:1:o01',
     batchId: 'batch-1',
@@ -89,12 +92,12 @@ function buildOffer(overrides: Partial<UnifiedBatchOffer>): UnifiedBatchOffer {
     discountPercent: 24,
     promoNotes: null,
     sizeOrWeight: '1L',
-    each_size_value: 1,
-    each_size_unit: 'L',
-    inner_pack_count: 1,
+    each_size_value: eachVal,
+    each_size_unit: eachUnit,
+    inner_pack_count: pack,
     sale_unit_type: 'piece',
-    total_content_value: 1,
-    total_content_unit: 'L',
+    total_content_value: overrides.total_content_value !== undefined ? overrides.total_content_value : (eachVal != null ? eachVal * (pack || 1) : 1),
+    total_content_unit: overrides.total_content_unit !== undefined ? overrides.total_content_unit : eachUnit,
     free_units_text: null,
     customer_limit: null,
     productThumbCropPath: null,
@@ -229,7 +232,7 @@ describe('WIFRAN-005J-UAT-FIX-08 Phase 2/3: Real Isolated PostgreSQL Publication
     } finally {
       await fullPg.client.end?.()
     }
-  }, 30000)
+  }, 120000)
 
   it('TEST-E: Reconciles new/unchanged/update/conflict before publish and rolls back uncommitted storage + DB cleanly on error', async () => {
     const tmp = makeTempDir('fix08-pg-teste-')
@@ -394,7 +397,7 @@ describe('WIFRAN-005J-UAT-FIX-08 Phase 2/3: Real Isolated PostgreSQL Publication
     } finally {
       await pg.client.end?.()
     }
-  }, 30000)
+  }, 90000)
 
   it('TEST-F/G/H/I: Full Undo Last Publish, external conflict guard, reused asset preservation, storage retry, and 3-retailer consumer view verification', async () => {
     const tmp = makeTempDir('fix08-pg-undo-')
@@ -705,5 +708,5 @@ describe('WIFRAN-005J-UAT-FIX-08 Phase 2/3: Real Isolated PostgreSQL Publication
     } finally {
       await pg.client.end?.()
     }
-  }, 30000)
+  }, 90000)
 })

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import type {
   BatchManifest,
   BatchProcessingStages,
@@ -8,6 +8,7 @@ import type {
 import { estimateBatchApiCost } from '../../../../shared/utils/geminiPricingAndCostEstimator';
 import { BatchWorkflowStepper } from './BatchWorkflowStepper';
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard';
+import { LiveActivityTraceDrawer } from './LiveActivityTraceDrawer';
 
 interface RefItem {
   id: string;
@@ -23,6 +24,8 @@ interface BatchProgressDashboardProps {
   catalogSupermarkets?: RefItem[];
   catalogRegions?: RefItem[];
   catalogCities?: RefItem[];
+  autoAdvanceToStep3OnReady?: boolean;
+  onAutoAdvanceToStep3?: () => void;
   onOpenUnifiedPreview: () => void;
   onBackToSelector: () => void;
   onSwitchBatch?: (batchId: string) => void;
@@ -33,6 +36,8 @@ export function BatchProgressDashboard({
   catalogSupermarkets: _catalogSupermarkets = [],
   catalogRegions: _catalogRegions = [],
   catalogCities: _catalogCities = [],
+  autoAdvanceToStep3OnReady = false,
+  onAutoAdvanceToStep3,
   onOpenUnifiedPreview,
   onBackToSelector,
   onSwitchBatch
@@ -50,21 +55,50 @@ export function BatchProgressDashboard({
   const [authHybridFeature, setAuthHybridFeature] = useState(false);
   const [authHybridLive, setAuthHybridLive] = useState(false);
   const [authResumeExpandedScope, setAuthResumeExpandedScope] = useState(false);
+  const [isTraceOpen, setIsTraceOpen] = useState(false);
+  const [activeExtractionSeconds, setActiveExtractionSeconds] = useState(0);
+
+  // Tracks the batch ID for which initial default selection has been established
+  const initializedBatchIdRef = useRef<string | null>(null);
+  // Fires at most once per newly authorized batch when extraction finishes or auto-matching begins
+  const autoAdvancedBatchIdRef = useRef<string | null>(null);
+
+  const isRunning = Boolean(manifest && (manifest.status === 'extracting' || manifest.status === 'validating'));
+
+  // Active extraction elapsed timer ticker (unconditionally declared at top level to satisfy Rules of Hooks)
+  useEffect(() => {
+    if (!isRunning) {
+      setActiveExtractionSeconds(0);
+      return;
+    }
+    const startMs = Date.now();
+    const interval = setInterval(() => {
+      setActiveExtractionSeconds(Math.floor((Date.now() - startMs) / 1000));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [isRunning]);
 
   const loadManifest = async () => {
     try {
       const data = await window.wifranExtractor.batch.getManifest(batchId);
       if (data) {
         setManifest(data);
-        setSelectedLeafletIds((prev) => {
-          if (prev.length > 0) {
-            const valid = new Set(data.leaflets.map((l) => l.leafletId));
+        const selectableLeafletIds = data.leaflets
+          .filter((l) => l.transferStatus !== 'transferred' && l.publicationStatus !== 'published')
+          .map((l) => l.leafletId);
+
+        if (initializedBatchIdRef.current !== batchId) {
+          // Intentional initial default ONLY when first opening a different batch
+          setSelectedLeafletIds(selectableLeafletIds);
+          initializedBatchIdRef.current = batchId;
+        } else {
+          // Subsequent background refreshes (polling, progress events, rerenders) NEVER re-select deselects!
+          // Only prune IDs that are no longer selectable (e.g. transferred or published)
+          setSelectedLeafletIds((prev) => {
+            const valid = new Set(selectableLeafletIds);
             return prev.filter((id) => valid.has(id));
-          }
-          return data.leaflets
-            .filter((l) => l.transferStatus !== 'transferred' && l.publicationStatus !== 'published')
-            .map((l) => l.leafletId);
-        });
+          });
+        }
       }
     } catch (err: any) {
       setError(err.message);
@@ -136,6 +170,26 @@ export function BatchProgressDashboard({
     }
   };
 
+  // Auto-advance newly authorized batches once into Step 3 when extraction finishes or auto-matching begins
+  useEffect(() => {
+    if (!autoAdvanceToStep3OnReady || !onAutoAdvanceToStep3 || !manifest) return;
+    if (manifest.batchId !== batchId) return;
+    if (autoAdvancedBatchIdRef.current === batchId) return;
+
+    const stageMatching = liveProcessingStages?.matching ?? manifest.processingStages?.matching ?? manifest.matchingSummary?.status;
+    const extractionFinished =
+      manifest.status === 'completed' ||
+      manifest.status === 'completed_with_errors' ||
+      stageMatching === 'running' ||
+      stageMatching === 'completed' ||
+      stageMatching === 'failed';
+
+    if (extractionFinished && (manifest.totals.completedPdfs > 0 || manifest.totals.totalOffers > 0)) {
+      autoAdvancedBatchIdRef.current = batchId;
+      onAutoAdvanceToStep3();
+    }
+  }, [autoAdvanceToStep3OnReady, onAutoAdvanceToStep3, manifest, batchId, liveProcessingStages]);
+
   if (loading && !manifest) {
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-400">
@@ -161,14 +215,14 @@ export function BatchProgressDashboard({
   }
 
   const { totals } = manifest;
-  const isRunning = manifest.status === 'extracting' || manifest.status === 'validating';
+
   const progressPercent = totals.totalPages > 0
     ? Math.min(100, Math.round((totals.pagesProcessed / totals.totalPages) * 100))
     : totals.totalPdfs > 0
       ? Math.round((totals.completedPdfs / totals.totalPdfs) * 100)
       : 0;
 
-  const canPreview = totals.completedPdfs > 0;
+  const canPreview = totals.completedPdfs > 0 || totals.totalOffers > 0;
   const canResume = manifest.status === 'cancelled' || manifest.status === 'completed_with_errors' || manifest.status === 'failed';
   const isPreStart = manifest.status === 'created';
   const isHybridV3 = manifest.extractionPipelineMode === 'hybrid_v3';
@@ -253,7 +307,17 @@ export function BatchProgressDashboard({
       matching: (manifest.matchingSummary?.status || 'pending') as ProcessingStageStatus
     };
 
-  const renderStagePill = (label: string, st: ProcessingStageStatus) => {
+  const formatDuration = (ms?: number): string | null => {
+    if (ms == null || ms <= 0) return null;
+    if (ms < 1000) return `${ms}ms`;
+    const sec = ms / 1000;
+    if (sec < 60) return `${sec.toFixed(1)}s`;
+    const min = Math.floor(sec / 60);
+    const remSec = Math.floor(sec % 60);
+    return `${min}m ${remSec}s`;
+  };
+
+  const renderStagePill = (label: string, st: ProcessingStageStatus, durationMs?: number) => {
     const style =
       st === 'completed'
         ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800'
@@ -264,10 +328,19 @@ export function BatchProgressDashboard({
             : st === 'skipped'
               ? 'bg-amber-950/50 text-amber-300 border-amber-800/70'
               : 'bg-slate-900 text-slate-400 border-slate-800';
+    const durationLabel =
+      st === 'running'
+        ? activeExtractionSeconds > 0
+          ? `${activeExtractionSeconds}s`
+          : '...'
+        : formatDuration(durationMs);
     return (
       <div className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${style}`}>
         <span className="font-semibold">{label}</span>
-        <span className="uppercase font-mono text-[10px]">{st}</span>
+        <div className="flex items-center gap-1.5">
+          {durationLabel && <span className="font-mono text-[10px] text-slate-300">{durationLabel}</span>}
+          <span className="uppercase font-mono text-[10px]">{st}</span>
+        </div>
       </div>
     );
   };
@@ -332,6 +405,32 @@ export function BatchProgressDashboard({
     }
   };
 
+  const b1Sel = manifest?.b1ModelSelection;
+  const rawModel = manifest?.model || '';
+  const executionMode = manifest?.executionMode || 'flex';
+  const effectiveModel = b1Sel?.model || rawModel || 'gemini-3.8-flash';
+  const effectiveThinking = b1Sel?.thinkingLevel || (effectiveModel.includes('hydrogen') ? 'MEDIUM' : 'HIGH');
+  const engineLabel = b1Sel
+    ? b1Sel.fallbackProvider
+      ? `${b1Sel.label} (Vertex AI Flex Primary • Dev API Fallback)`
+      : `${b1Sel.label} (${b1Sel.provider === 'vertex_ai' ? 'Vertex AI' : 'Developer API'} ${executionMode.toUpperCase()})`
+    : effectiveModel.includes('flash')
+      ? `Gemini 3.8 Flash ${effectiveThinking} (Vertex AI Flex Primary • Dev API Fallback)`
+      : `Gemini 4 Hydrogen ${effectiveThinking} (Developer API ${executionMode.toUpperCase()})`;
+  const effectiveDpi = manifest.renderDpi || 200;
+  const dimensions = manifest.transmittedImageDimensions ||
+    (manifest.leaflets?.[0]?.renderedPageDimensions
+      ? {
+          width: manifest.leaflets[0].renderedPageDimensions.width,
+          height: manifest.leaflets[0].renderedPageDimensions.height
+        }
+      : null);
+  const dimensionsLabel = dimensions
+    ? `${dimensions.width} × ${dimensions.height} px`
+    : effectiveDpi === 400
+      ? '~3305 × 4677 px (A4 @ 400 DPI)'
+      : '~1654 × 2339 px (A4 @ 200 DPI)';
+
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl space-y-6">
       <BatchWorkflowStepper
@@ -353,11 +452,14 @@ export function BatchProgressDashboard({
             </span>
             {getStatusBadge(manifest.status)}
           </div>
-          <p className="text-xs text-slate-400 mt-1">
-            Engine: Gemini 3.8 Flash (Vertex AI Flex PayGo) • Pipeline:{' '}
-            <span className="text-indigo-300 font-mono">
-              Hybrid V3
-            </span>
+          <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>Engine: <strong className="text-indigo-300 font-semibold">{engineLabel}</strong></span>
+            <span>•</span>
+            <span>Resolution: <strong className="text-cyan-300 font-mono">{effectiveDpi} DPI ({effectiveDpi === 400 ? 'High-Res' : 'Standard'})</strong></span>
+            <span>•</span>
+            <span>Dimensions: <strong className="text-amber-200 font-mono">{dimensionsLabel}</strong></span>
+            <span>•</span>
+            <span>Pipeline: <strong className="text-slate-300 font-mono">{manifest.extractionPipelineMode === 'hybrid_v3' ? 'Hybrid V3' : 'Legacy PageFirst'}</strong></span>
           </p>
         </div>
 
@@ -393,6 +495,20 @@ export function BatchProgressDashboard({
               <span>📝</span> Step 3: Consolidated Review ({totals.totalOffers} Offers)
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setIsTraceOpen(!isTraceOpen)}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-semibold rounded-lg border border-slate-700 transition-all flex items-center gap-1.5 shadow-sm"
+          >
+            <span className="relative flex h-2 w-2">
+              {isRunning && (
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75" />
+              )}
+              <span className={`relative inline-flex rounded-full h-2 w-2 ${isRunning ? 'bg-cyan-500' : 'bg-slate-500'}`} />
+            </span>
+            <span>Live Activity Trace</span>
+          </button>
 
           <button
             type="button"
@@ -539,10 +655,10 @@ export function BatchProgressDashboard({
 
         {/* Sub-stage pipeline indicators (Extraction -> Metadata -> Crops -> Catalog Matching) */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2 pt-2">
-          {renderStagePill('1. Extraction', effectiveStages.extraction)}
-          {renderStagePill('2. Metadata Discovery', effectiveStages.metadata)}
-          {renderStagePill('3. Offer & Product Crops', effectiveStages.crops)}
-          {renderStagePill('4. Cross-Leaflet Matching', effectiveStages.matching)}
+          {renderStagePill('1. Extraction', effectiveStages.extraction, manifest.stageDurationsMs?.b1Extraction)}
+          {renderStagePill('2. Metadata Discovery', effectiveStages.metadata, manifest.stageDurationsMs?.metadata)}
+          {renderStagePill('3. Offer & Product Crops', effectiveStages.crops, manifest.stageDurationsMs?.crops)}
+          {renderStagePill('4. Cross-Leaflet Matching', effectiveStages.matching, manifest.stageDurationsMs?.matching)}
         </div>
 
         {manifest.matchingSummary?.status === 'failed' && manifest.matchingSummary?.error && (
@@ -606,6 +722,7 @@ export function BatchProgressDashboard({
         <ExtractionCostSummaryCard
           costSummary={manifest.costSummary}
           batchStatus={manifest.status}
+          manifest={manifest}
         />
       )}
 
@@ -746,6 +863,11 @@ export function BatchProgressDashboard({
                           Selected: [{leaflet.pagesToProcess.join(', ')}]
                         </div>
                       )}
+                      {leaflet.failedPageNumbers && leaflet.failedPageNumbers.length > 0 && (
+                        <div className="text-[10px] text-rose-400 mt-0.5 font-semibold">
+                          Failed (retryable): [{leaflet.failedPageNumbers.join(', ')}]
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 font-bold text-amber-300 font-mono">
                       {leaflet.offersCount}
@@ -796,6 +918,13 @@ export function BatchProgressDashboard({
           </table>
         </div>
       </div>
+
+      <LiveActivityTraceDrawer
+        isOpen={isTraceOpen}
+        onClose={() => setIsTraceOpen(false)}
+        batchId={batchId}
+        isRunning={isRunning}
+      />
     </div>
   );
 }

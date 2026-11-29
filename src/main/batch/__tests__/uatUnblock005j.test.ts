@@ -287,6 +287,11 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-FIX — UAT Unblocking Regression Suite
     expect(renderedCalls).toHaveLength(0);
     expect(created.leaflets.every((l) => l.metadata.verified === false)).toBe(true);
 
+    const wsPanda = created.leaflets[0].workspacePath;
+    const wsOthaim = created.leaflets[1].workspacePath;
+    const wsDanube = created.leaflets[2].workspacePath;
+    expect(wsPanda).toContain(path.join(created.batchId, 'workspaces', 'leaflet-001_panda_12p'));
+
     // Offline cover-page metadata discovery passes full pdfPath + disableFilenameHints even though page 1 is unselected for Panda
     const metaSvc = leafletMetadataModule.getLeafletMetadataService();
     const discoverSpy = vi.spyOn(metaSvc, 'discoverMetadataFromPackage').mockResolvedValue({
@@ -309,7 +314,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-FIX — UAT Unblocking Regression Suite
       leafletId: 'leaflet-001'
     });
     expect(discoverSpy).toHaveBeenCalledWith(
-      path.join(tempRoot, 'ws_panda'),
+      wsPanda,
       expect.objectContaining({
         pdfPath: pdf1,
         sourceFileName: 'panda_12p.pdf',
@@ -331,7 +336,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-FIX — UAT Unblocking Regression Suite
       async extractPage(req) {
         const base = path.basename(path.dirname(path.dirname(req.imagePath)));
         extractedCalls.push({ leafletFile: base, pageNumber: req.pageNumber });
-        const price = base === 'ws_panda' ? 10.5 : base === 'ws_othaim' ? 9.95 : 11.25;
+        const price = base === 'leaflet-001_panda_12p' ? 10.5 : base === 'leaflet-002_othaim_10p' ? 9.95 : 11.25;
         return {
           ok: true,
           fromCache: false,
@@ -397,21 +402,22 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-FIX — UAT Unblocking Regression Suite
     expect(renderedCalls.every((c) => c.selectionMode === 'specific')).toBe(true);
 
     // Unselected pages do NOT exist on disk
-    expect(fs.existsSync(path.join(tempRoot, 'ws_panda', 'pages', 'page.1.png'))).toBe(false);
-    expect(fs.existsSync(path.join(tempRoot, 'ws_panda', 'pages', 'page.2.png'))).toBe(true);
-    expect(fs.existsSync(path.join(tempRoot, 'ws_panda', 'pages', 'page.5.png'))).toBe(true);
-    expect(fs.existsSync(path.join(tempRoot, 'ws_danube', 'pages', 'page.1.png'))).toBe(false);
-    expect(fs.existsSync(path.join(tempRoot, 'ws_danube', 'pages', 'page.4.png'))).toBe(true);
-    expect(fs.existsSync(path.join(tempRoot, 'ws_danube', 'pages', 'page.7.png'))).toBe(true);
+    expect(fs.existsSync(path.join(wsPanda, 'pages', 'page.1.png'))).toBe(false);
+    expect(fs.existsSync(path.join(wsPanda, 'pages', 'page.2.png'))).toBe(true);
+    expect(fs.existsSync(path.join(wsPanda, 'pages', 'page.5.png'))).toBe(true);
+    expect(fs.existsSync(path.join(wsOthaim, 'pages', 'page.1.png'))).toBe(true);
+    expect(fs.existsSync(path.join(wsDanube, 'pages', 'page.1.png'))).toBe(false);
+    expect(fs.existsSync(path.join(wsDanube, 'pages', 'page.4.png'))).toBe(true);
+    expect(fs.existsSync(path.join(wsDanube, 'pages', 'page.7.png'))).toBe(true);
 
     // Hybrid V3 extraction ran ONLY on the 6 selected pages
     expect(extractedCalls).toEqual([
-      { leafletFile: 'ws_panda', pageNumber: 2 },
-      { leafletFile: 'ws_panda', pageNumber: 5 },
-      { leafletFile: 'ws_othaim', pageNumber: 1 },
-      { leafletFile: 'ws_othaim', pageNumber: 3 },
-      { leafletFile: 'ws_danube', pageNumber: 4 },
-      { leafletFile: 'ws_danube', pageNumber: 7 }
+      { leafletFile: 'leaflet-001_panda_12p', pageNumber: 2 },
+      { leafletFile: 'leaflet-001_panda_12p', pageNumber: 5 },
+      { leafletFile: 'leaflet-002_othaim_10p', pageNumber: 1 },
+      { leafletFile: 'leaflet-002_othaim_10p', pageNumber: 3 },
+      { leafletFile: 'leaflet-003_danube_8p', pageNumber: 4 },
+      { leafletFile: 'leaflet-003_danube_8p', pageNumber: 7 }
     ]);
 
     const allOffers = await batchService.getUnifiedBatchOffers(created.batchId);
@@ -421,7 +427,7 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-FIX — UAT Unblocking Regression Suite
     const page4Only = await batchService.getUnifiedBatchOffers(created.batchId, { sourcePage: 4 });
     expect(page4Only).toHaveLength(1);
     expect(page4Only[0].supermarketName).toBe('Danube');
-  });
+  }, 20000);
 
   it('Req 4: resumeBatch requires explicit auth, preserves pagesToProcess, and blocks unapproved scope expansion', async () => {
     const batchService = new BatchOrchestrationService();

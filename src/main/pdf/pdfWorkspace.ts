@@ -19,7 +19,10 @@ export type PdfWorkspacePaths = {
 export async function createPdfWorkspace(originalFilePath: string, originalFileName: string): Promise<PdfWorkspacePaths> {
   const workspaceId = `import-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`
   const pdfNameWithoutExt = originalFileName.replace(/\.[^/.]+$/, '')
-  const workspaceFolder = process.env.WIFRAN_OFFLINE_UAT === '1' ? 'workspaces_uat' : 'Extracts'
+  const workspaceFolder =
+    process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+      ? 'workspaces_uat'
+      : 'Extracts'
   const basePath = join(process.cwd(), workspaceFolder, pdfNameWithoutExt)
   
   try {
