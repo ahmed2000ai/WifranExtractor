@@ -776,9 +776,17 @@ export function evaluateIdentitySufficiency(
   ])
   const v3DomainRaw = String(v3NonGrocerySpecs?.domain || '').toLowerCase().trim()
   const offerCatRaw = String(attrs.category || offer?.category || '').toLowerCase().trim()
-  const canonicalDomainRaw = String(attrs.itemDomain || (offer as any)?.item_domain || (offer?.canonical as any)?.item_domain || '').toLowerCase().trim()
+  const canonicalDomainRaw = String(
+    attrs.itemDomain ||
+      (offer as any)?.item_domain ||
+      (offer?.canonical as any)?.item_domain ||
+      (offer?.canonical as any)?.product?.item_domain ||
+      ''
+  )
+    .toLowerCase()
+    .trim()
   const nonGroceryTitleRx =
-    /\b(?:smart\s*tv|qled|oled|uhd|led\s*tv|television|microwave|air\s*fryer|vacuum|blender|food\s*processor|kettle(?!\s*(?:cooked|chips?|crisps?))|iron|steam\s*iron|heater|washing\s*machine|refrigerator|freezer|air\s*conditioner|laptop|tablet|smartphone|mobile\s*phone|printer|router|headphone|earbud|speaker|camera|drill|suitcase|luggage|blanket|comforter|pillow|bedsheet|towel|frying\s*pan|cookware|pressure\s*cooker|watch|strap\s*watch|wrist\s*watch|water\s*colou?rs?|sketchbook|crayon|stationery|cloth(?:es)?\s*dryer|drying\s*rack|clothes\s*rack|bicycle|scooter|toy|doll)\b|تلفزيون|شاشة|ميكروويف|قلاية\s*هوائية|مكنسة|خلاط|غلاية|مكواة|غسالة|ثلاجة|فريزر|مكيف|لابتوب|جوال|سماعة|حقيبة\s*سفر|بطانية|لحاف|وسادة|مخدة|منشفة|مقلاة|أواني|طنجرة\s*ضغط|ساعة\s*(?:يد|للرجال|نسائية|رجالية)?|ألوان\s*مائية|منشر\s*غسيل|مبشر\s*ملابس/i
+    /\b(?:smart\s*tv|qled|oled|uhd|led\s*tv|television|microwave|air\s*fryer|vacuum|blender|food\s*processor|kettle(?!\s*(?:cooked|chips?|crisps?))|iron|steam\s*iron|heater|washing\s*machine|refrigerator|freezer|air\s*conditioner|laptop|tablet|smartphone|mobile\s*phone|printer|router|headphone|earbud|speaker|camera|drill|suitcase|luggage|trolley|spinner|blanket|comforter|pillow|bedsheet|towel|frying\s*pan|cookware|pressure\s*cooker|watch|strap\s*watch|wrist\s*watch|water\s*colou?rs?|sketchbook|crayon|stationery|cloth(?:es)?\s*dryer|drying\s*rack|clothes\s*rack|bicycle|scooter|toy|doll)\b|تلفزيون|شاشة|ميكروويف|قلاية\s*هوائية|مكنسة|خلاط|غلاية|مكواة|غسالة|ثلاجة|فريزر|مكيف|لابتوب|جوال|سماعة|حقيبة\s*سفر|بطانية|لحاف|وسادة|مخدة|منشفة|مقلاة|أواني|طنجرة\s*ضغط|ساعة\s*(?:يد|للرجال|نسائية|رجالية)?|ألوان\s*مائية|منشر\s*غسيل|مبشر\s*ملابس/i
   const detectedNonGroceryDomain =
     (v3DomainRaw && explicitNonGroceryDomains.has(v3DomainRaw) && v3DomainRaw) ||
     (canonicalDomainRaw && explicitNonGroceryDomains.has(canonicalDomainRaw) && canonicalDomainRaw) ||

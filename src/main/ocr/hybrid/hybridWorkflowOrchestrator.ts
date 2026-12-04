@@ -105,6 +105,8 @@ export interface RunHybridPageExtractionInput {
    */
   enableDiagnosticB2CropVerification?: boolean;
   leafletId: string;
+  documentId?: string | null;
+  fileFingerprint?: string | null;
   pageNumber: number;
   retailer: string;
   retailerId?: string | null;
@@ -682,6 +684,8 @@ export async function runHybridPageWorkflow(
       batchId: effectiveBatchId,
       runId: effectiveSessionRunId,
       leafletId: input.leafletId,
+      documentId: input.documentId ?? null,
+      fileFingerprint: input.fileFingerprint ?? null,
       pageNumber: input.pageNumber,
       sourceOfferId: params.sourceOfferId ?? null,
       sourceAnchor: params.sourceAnchor ?? `page:${input.pageNumber}`,
@@ -950,18 +954,17 @@ export async function runHybridPageWorkflow(
       }
     }
     if (input.batchId || input.explicitLedgerPath) {
-      const preStatus = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(effectiveBatchId, {
-        overallCapUsd: input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null,
+      const preStatus = sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+        batchId: effectiveBatchId,
+        leafletId: input.leafletId,
+        documentId: input.documentId ?? null,
+        fileFingerprint: input.fileFingerprint ?? null,
         explicitLedgerPath: input.explicitLedgerPath
       });
-      const remAux =
-        preStatus.overallRemainingUsd !== null
-          ? Math.min(preStatus.auxiliaryRemainingUsd, preStatus.overallRemainingUsd)
-          : preStatus.auxiliaryRemainingUsd;
       const retryFitCheck = computeBudgetFittedMaxOutputTokens({
         desiredMaxOutputTokens: 65536,
         minSafeOutputTokens: MIN_SAFE_B1_FULL_OR_RETRY_OUTPUT_TOKENS,
-        remainingBudgetUsd: remAux,
+        remainingBudgetUsd: preStatus.remainingUsd,
         modelId: input.provider.model || 'gemini-3.8-flash',
         stageCategory: 'b1_full_page',
         requestPurpose: 'b1_retry',
@@ -1068,10 +1071,12 @@ export async function runHybridPageWorkflow(
     let b1EstUsd = 0;
     if (!(!isB1Aux && input.provider.isOfflineOrMock === true)) {
       const modelIdForEst = input.provider.model || 'gemini-3.8-flash';
-      const overallCapForB1 = input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null;
       if (input.batchId || input.explicitLedgerPath) {
-        const preStatus = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(effectiveBatchId, {
-          overallCapUsd: overallCapForB1,
+        const preStatus = sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+          batchId: effectiveBatchId,
+          leafletId: input.leafletId,
+          documentId: input.documentId ?? null,
+          fileFingerprint: input.fileFingerprint ?? null,
           explicitLedgerPath: input.explicitLedgerPath
         });
         if (!preStatus.ledgerIntegrityValid) {
@@ -1108,16 +1113,10 @@ export async function runHybridPageWorkflow(
             summary: computeSummaryMetrics([])
           };
         }
-        // Primary B1 is governed by overall batch authorization only (auxiliary budget exhaustion never blocks first B1 on another page)
-        const remainingForThisB1 = isB1Aux
-          ? preStatus.overallRemainingUsd !== null
-            ? Math.min(preStatus.auxiliaryRemainingUsd, preStatus.overallRemainingUsd)
-            : preStatus.auxiliaryRemainingUsd
-          : preStatus.overallRemainingUsd;
         const b1Fit = computeBudgetFittedMaxOutputTokens({
           desiredMaxOutputTokens: 65536,
           minSafeOutputTokens: MIN_SAFE_B1_FULL_OR_RETRY_OUTPUT_TOKENS,
-          remainingBudgetUsd: remainingForThisB1,
+          remainingBudgetUsd: preStatus.remainingUsd,
           modelId: modelIdForEst,
           stageCategory: 'b1_full_page',
           requestPurpose: isB1Aux ? 'b1_retry' : 'b1_full_page',
@@ -1127,14 +1126,11 @@ export async function runHybridPageWorkflow(
           tierConfirmedAsFlex: false
         });
         if (!b1Fit.allowed) {
-          const deferByOverall =
-            preStatus.overallRemainingUsd !== null &&
-            (!isB1Aux || preStatus.overallRemainingUsd <= preStatus.auxiliaryRemainingUsd);
-          const deferReason = `${deferByOverall ? 'OVERALL_BUDGET_CAP_REACHED' : 'AUXILIARY_AI_CAP_EXCEEDED'}: ${b1Fit.reason || 'Insufficient remaining authorized budget for safe B1 extraction.'}`;
+          const deferReason = `LEAFLET_AI_CAP_EXCEEDED: ${b1Fit.reason || 'Insufficient remaining per-leaflet $2.50 budget for safe B1 extraction.'}`;
           sharedGeminiCostLedgerService.recordAuxiliaryPreventedRequest(
             effectiveBatchId,
             input.explicitLedgerPath,
-            deferByOverall ? 'overall_cap' : 'auxiliary_cap',
+            'leaflet_cap',
             deferReason
           );
           return {
@@ -1184,14 +1180,15 @@ export async function runHybridPageWorkflow(
     }
     const b1Reserve =
       input.batchId || input.explicitLedgerPath
-        ? sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+        ? sharedGeminiCostLedgerService.reserveLeafletBudget({
             batchId: effectiveBatchId,
             estimatedCostUsd: b1EstUsd,
             operationName: isB1Aux ? `b1_retry:p${input.pageNumber}` : `b1_primary:p${input.pageNumber}`,
             leafletId: input.leafletId,
+            documentId: input.documentId ?? null,
+            fileFingerprint: input.fileFingerprint ?? null,
             pageNumber: input.pageNumber,
             isPrimaryB1: !isB1Aux,
-            overallCapUsd: input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null,
             explicitLedgerPath: input.explicitLedgerPath
           })
         : { allowed: true as const, reservationId: undefined };
@@ -1199,7 +1196,7 @@ export async function runHybridPageWorkflow(
     if (!b1Reserve.allowed) {
       return {
         ok: false,
-        abortedReason: b1Reserve.reason || 'BUDGET_CAP_EXCEEDED: Cannot dispatch repeated B1 extraction.',
+        abortedReason: b1Reserve.reason || 'LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $2.50 budget limit reached.',
         featureEnabled: true,
         databaseWritesEnabled: false,
         leafletId: input.leafletId,
@@ -1240,13 +1237,14 @@ export async function runHybridPageWorkflow(
         maxOutputTokensOverride: b1MaxOutputTokens,
         cacheKey: pageCacheKey,
         leafletId: input.leafletId,
+        documentId: input.documentId ?? null,
+        fileFingerprint: input.fileFingerprint ?? null,
         pageNumber: input.pageNumber,
         retailer: input.retailer,
         imagePath: input.pageAssetPath,
         promptText: pagePrompt,
         explicitLedgerPath: input.explicitLedgerPath,
-        preReservedAuxiliaryId: b1Reserve.reservationId ?? null,
-        overallCapUsd: input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null
+        preReservedAuxiliaryId: b1Reserve.reservationId ?? null
       });
     } catch (err: any) {
       if (b1Reserve.reservationId && !err?.settlementFailed && !err?.physicalAttemptDispatched) {
@@ -1281,8 +1279,7 @@ export async function runHybridPageWorkflow(
   ) {
       // Bounded MAX_TOKENS recovery: NEVER retry the exact same oversized request; split once into 2 overlapping halves
       const pagePrefixForSplit = `${input.leafletId}_p${String(input.pageNumber).padStart(3, '0')}`;
-      const telemetryBeforeSplit = governor.getTelemetry();
-      if (telemetryBeforeSplit.totalEstimatedCostUsd < effectivePolicy.maxSpendUsdPerJob) {
+      if (true) {
         // Bounded MAX_TOKENS recovery split regions in Gemini [ymin, xmin, ymax, xmax] 0..1000 normalized space:
         // top: [0, 0, 540, 1000] -> horizontal top 54% height, full width x=0..1000
         // bottom: [460, 0, 1000, 1000] -> horizontal bottom 54% height, full width x=0..1000
@@ -1468,12 +1465,14 @@ export async function runHybridPageWorkflow(
               recoveryParentRequestId: priorB1ParentRequestId ?? b1LedgerEntry?.requestId ?? null
             });
           } else {
-            const overallCapForHalf = input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null;
             let halfMaxOutputTokens = 65536;
             let halfEstUsd = 0;
             if (input.batchId || input.explicitLedgerPath) {
-              const halfStatus = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(effectiveBatchId, {
-                overallCapUsd: overallCapForHalf,
+              const halfStatus = sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+                batchId: effectiveBatchId,
+                leafletId: input.leafletId,
+                documentId: input.documentId ?? null,
+                fileFingerprint: input.fileFingerprint ?? null,
                 explicitLedgerPath: input.explicitLedgerPath
               });
               if (!halfStatus.ledgerIntegrityValid) {
@@ -1482,14 +1481,10 @@ export async function runHybridPageWorkflow(
                   `FINANCIAL_INTEGRITY_HOLD: Cannot dispatch split-half recovery (${half.name}) while integrity hold is active.`;
                 break;
               }
-              const halfLimitingBudgetUsd =
-                halfStatus.overallRemainingUsd !== null
-                  ? Math.min(halfStatus.auxiliaryRemainingUsd, halfStatus.overallRemainingUsd)
-                  : halfStatus.auxiliaryRemainingUsd;
               const halfFit = computeBudgetFittedMaxOutputTokens({
                 desiredMaxOutputTokens: 65536,
                 minSafeOutputTokens: MIN_SAFE_B1_SPLIT_HALF_OUTPUT_TOKENS,
-                remainingBudgetUsd: halfLimitingBudgetUsd,
+                remainingBudgetUsd: halfStatus.remainingUsd,
                 modelId: input.provider.model || 'gemini-3.8-flash',
                 stageCategory: 'b1_full_page',
                 requestPurpose: 'b1_max_tokens_split_half',
@@ -1499,14 +1494,11 @@ export async function runHybridPageWorkflow(
                 tierConfirmedAsFlex: false
               });
               if (!halfFit.allowed) {
-                const deferByOverall =
-                  halfStatus.overallRemainingUsd !== null &&
-                  halfStatus.overallRemainingUsd <= halfStatus.auxiliaryRemainingUsd;
-                splitFailureMsg = `${deferByOverall ? 'OVERALL_BUDGET_CAP_REACHED' : 'AUXILIARY_AI_CAP_EXCEEDED'}: Split-half recovery (${half.name}) deferred — ${halfFit.reason || 'insufficient remaining auxiliary budget.'}`;
+                splitFailureMsg = `LEAFLET_AI_CAP_EXCEEDED: Split-half recovery (${half.name}) deferred — ${halfFit.reason || 'insufficient remaining per-leaflet $2.50 budget.'}`;
                 sharedGeminiCostLedgerService.recordAuxiliaryPreventedRequest(
                   effectiveBatchId,
                   input.explicitLedgerPath,
-                  deferByOverall ? 'overall_cap' : 'auxiliary_cap',
+                  'leaflet_cap',
                   splitFailureMsg
                 );
                 break;
@@ -1527,14 +1519,15 @@ export async function runHybridPageWorkflow(
             }
             const splitAuxReserve =
               input.batchId || input.explicitLedgerPath
-                ? sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+                ? sharedGeminiCostLedgerService.reserveLeafletBudget({
                     batchId: effectiveBatchId,
                     estimatedCostUsd: halfEstUsd,
                     operationName: `b1_max_tokens_split_half:p${input.pageNumber}:${half.name}`,
                     leafletId: input.leafletId,
+                    documentId: input.documentId ?? null,
+                    fileFingerprint: input.fileFingerprint ?? null,
                     pageNumber: input.pageNumber,
                     isPrimaryB1: false,
-                    overallCapUsd: overallCapForHalf,
                     explicitLedgerPath: input.explicitLedgerPath
                   })
                 : { allowed: true as const, reservationId: undefined };
@@ -1542,7 +1535,7 @@ export async function runHybridPageWorkflow(
             if (!splitAuxReserve.allowed) {
               splitFailureMsg =
                 splitAuxReserve.reason ||
-                `AUXILIARY_AI_CAP_EXCEEDED: Cannot dispatch MAX_TOKENS split-half recovery (${half.name}).`;
+                `LEAFLET_AI_CAP_EXCEEDED: Cannot dispatch MAX_TOKENS split-half recovery (${half.name}).`;
               break;
             }
 
@@ -1561,13 +1554,14 @@ export async function runHybridPageWorkflow(
                 maxOutputTokensOverride: halfMaxOutputTokens,
                 cacheKey: halfCacheKey,
                 leafletId: input.leafletId,
+                documentId: input.documentId ?? null,
+                fileFingerprint: input.fileFingerprint ?? null,
                 pageNumber: input.pageNumber,
                 retailer: input.retailer,
                 imagePath: halfImagePath,
                 promptText: halfPrompt,
                 explicitLedgerPath: input.explicitLedgerPath,
-                preReservedAuxiliaryId: splitAuxReserve.reservationId ?? null,
-                overallCapUsd: overallCapForHalf
+                preReservedAuxiliaryId: splitAuxReserve.reservationId ?? null
               });
             } catch (halfErr: any) {
               if (splitAuxReserve.reservationId && !halfErr?.settlementFailed && !halfErr?.physicalAttemptDispatched) {
@@ -1858,14 +1852,15 @@ export async function runHybridPageWorkflow(
     });
     const ctxAuxReserve =
       !cachedCtx?.ok && budgetOk.allowed && (input.batchId || input.explicitLedgerPath)
-        ? sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+        ? sharedGeminiCostLedgerService.reserveLeafletBudget({
             batchId: effectiveBatchId,
             estimatedCostUsd: ctxEstUsd,
             operationName: `page_context_verify:p${input.pageNumber}`,
             leafletId: input.leafletId,
+            documentId: input.documentId ?? null,
+            fileFingerprint: input.fileFingerprint ?? null,
             pageNumber: input.pageNumber,
             isPrimaryB1: false,
-            overallCapUsd: input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null,
             explicitLedgerPath: input.explicitLedgerPath
           })
         : { allowed: true as const, reservationId: undefined };
@@ -1898,6 +1893,8 @@ export async function runHybridPageWorkflow(
             requestPurpose: 'page_context_verify',
             cacheKey: ctxCacheKey,
             leafletId: input.leafletId,
+            documentId: input.documentId ?? null,
+            fileFingerprint: input.fileFingerprint ?? null,
             pageNumber: input.pageNumber,
             retailer: input.retailer,
             regionKind: 'page_header',
@@ -1905,8 +1902,7 @@ export async function runHybridPageWorkflow(
             pixelBox: contextCrop.pixelBox,
             promptText: 'Inspect header/footer banners for printed validity dates and explicit regional/branch scope.',
             explicitLedgerPath: input.explicitLedgerPath,
-            preReservedAuxiliaryId: ctxAuxReserve.reservationId ?? null,
-            overallCapUsd: input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null
+            preReservedAuxiliaryId: ctxAuxReserve.reservationId ?? null
           });
         } catch (ctxErr: any) {
           if (ctxAuxReserve.reservationId && !ctxErr?.settlementFailed && !ctxErr?.physicalAttemptDispatched) {
@@ -2170,14 +2166,15 @@ export async function runHybridPageWorkflow(
     });
     const auxBudgetReserve =
       !cachedCrop?.ok && budgetCheck.allowed && (input.batchId || input.explicitLedgerPath)
-        ? sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+        ? sharedGeminiCostLedgerService.reserveLeafletBudget({
             batchId: effectiveBatchId,
             estimatedCostUsd: cropEstUsd,
             operationName: isP2AuditCard ? 'b2_p2_audit_crop' : 'b2_selective_crop',
             leafletId: input.leafletId,
+            documentId: input.documentId ?? null,
+            fileFingerprint: input.fileFingerprint ?? null,
             pageNumber: input.pageNumber,
             isPrimaryB1: false,
-            overallCapUsd: input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null,
             explicitLedgerPath: input.explicitLedgerPath
           })
         : { allowed: true as const, reservationId: undefined };
@@ -2223,6 +2220,8 @@ export async function runHybridPageWorkflow(
         requestPurpose: isP2AuditCard ? 'b2_p2_audit_crop' : 'b2_selective_crop',
         cacheKey: cropCacheKey,
         leafletId: input.leafletId,
+        documentId: input.documentId ?? null,
+        fileFingerprint: input.fileFingerprint ?? null,
         pageNumber: input.pageNumber,
         retailer: input.retailer,
         sourceOfferId: offerId,
@@ -2231,8 +2230,7 @@ export async function runHybridPageWorkflow(
         pixelBox: lineage.pixelBox,
         promptText: cropPrompt,
         explicitLedgerPath: input.explicitLedgerPath,
-        preReservedAuxiliaryId: auxBudgetReserve.reservationId ?? null,
-        overallCapUsd: input.overallCapUsd ?? effectivePolicy.maxSpendUsdPerJob ?? null
+        preReservedAuxiliaryId: auxBudgetReserve.reservationId ?? null
       });
       const cEndIso = new Date().toISOString();
       const isMissingOfflineArchive =

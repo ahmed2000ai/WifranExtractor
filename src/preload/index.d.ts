@@ -305,6 +305,42 @@ declare global {
           manifest: import('../shared/types/batchExtraction').BatchManifest
           transferredLeafletCount: number
         }>
+        reconcileSplitPair: (input: {
+          parentBatchId: string
+          childBatchId: string
+          transferredLeafletIds?: string[]
+        }) => Promise<{
+          parentManifest: import('../shared/types/batchExtraction').BatchManifest
+          childManifest: import('../shared/types/batchExtraction').BatchManifest
+          ledgerReconciliation: any
+          familyOriginalOverallBudgetUsd: number | null
+        }>
+        runDeterministicBatchRecovery: (input: {
+          batchId: string
+          targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+        }) => Promise<{
+          manifest: import('../shared/types/batchExtraction').BatchManifest
+          deterministicRepairsCount: number
+          clearedStaleBlockingErrorsCount: number
+          triageSummary: {
+            total: number
+            readyCount: number
+            needsReviewCount: number
+            blockedCount: number
+            deferredCount: number
+            publishedCount: number
+          }
+          matchingRequirement: {
+            unresolvedOffersRequiringAiCount: number
+            estimatedRequestCount: number
+            estimatedCostMinUsd: number
+            estimatedCostMaxUsd: number
+            availableMatchingBudgetUsd: number
+            additionalAuthorizationRequiredMinUsd: number
+            additionalAuthorizationRequiredMaxUsd: number
+          }
+          paidRequestsDispatched: 0
+        }>
         getTrace: (batchId: string, limit?: number) => Promise<any[]>
         exportTrace: (batchId: string, format?: 'json' | 'jsonl') => Promise<string>
         onTraceEvent: (callback: (event: any) => void) => () => void

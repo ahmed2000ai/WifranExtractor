@@ -18,7 +18,10 @@ import { calculateGeminiCost } from './geminiPricingTable'
 import {
   sharedGeminiCostLedgerService,
   estimateConservativeGeminiRequestCostUsd,
-  buildLedgerEntryFromProviderCall
+  buildLedgerEntryFromProviderCall,
+  allocateProportionalUsd,
+  allocateProportionalInt,
+  type ProportionalParticipantWeight
 } from './geminiCostLedgerService'
 import { recordApiTraceFromLedgerEntry } from '../trace/liveActivityTraceService'
 import { arePackConfigsStrictlyCompatible } from '../../shared/utils/sizeCompatibility'
@@ -138,6 +141,8 @@ export interface GeminiMatchingBatchRequest {
   overallCapUsd?: number | null
   explicitLedgerPath?: string
   preReservedAttempt1Id?: string | null
+  participants?: ProportionalParticipantWeight[]
+  preReservedAllocations?: Array<ProportionalParticipantWeight & { allocatedUsd: number; reservationId?: string }>
   requestKey?: string
   runId?: string
   leafletId?: string | null
@@ -435,6 +440,8 @@ ${serializedItems.join('\n')}`
         overallCapUsd: req.overallCapUsd,
         explicitLedgerPath: req.explicitLedgerPath,
         preReservedAttempt1Id: req.preReservedAttempt1Id,
+        participants: req.participants,
+        preReservedAllocations: req.preReservedAllocations,
         candidateCount: req.candidates.length,
         itemCount: req.items.length,
         requestKey: req.requestKey,
@@ -597,6 +604,8 @@ ${serializedItems.join('\n')}`
       overallCapUsd?: number | null
       explicitLedgerPath?: string
       preReservedAttempt1Id?: string | null
+      participants?: ProportionalParticipantWeight[]
+      preReservedAllocations?: Array<ProportionalParticipantWeight & { allocatedUsd: number; reservationId?: string }>
       candidateCount?: number
       itemCount?: number
       requestKey?: string
@@ -678,7 +687,9 @@ ${serializedItems.join('\n')}`
       error?: any
       outcomeOverride?: 'outcome_unknown' | 'cancelled' | 'failed'
       reserveId: string | null
+      reservationIds?: string[]
       estUsd: number
+      estAllocations?: Array<ProportionalParticipantWeight & { allocatedUsd: number; reservationId?: string }>
     }) => {
       const reqId = options?.requestKey
         ? `${options?.batchId || 'standalone'}:match:${options.requestKey}:a${params.attemptNum}:${runTag}`
@@ -704,11 +715,15 @@ ${serializedItems.join('\n')}`
       const finReason: string | null =
         params.resp?.candidates?.[0]?.finishReason ?? params.error?.finishReason ?? null
 
+      const participants = options?.participants && options.participants.length > 0 ? options.participants : null
+      const singleParticipant = participants && participants.length === 1 ? participants[0] : null
       const entry = buildLedgerEntryFromProviderCall({
         requestId: reqId,
         batchId: options?.batchId || 'standalone',
         runId: runTag,
-        leafletId: options?.leafletId || 'batch',
+        leafletId: singleParticipant?.leafletId || options?.leafletId || 'batch',
+        documentId: singleParticipant?.documentId ?? null,
+        fileFingerprint: singleParticipant?.fileFingerprint ?? null,
         pageNumber: options?.pageNumber ?? null,
         sourceOfferId: options?.sourceOfferId ?? null,
         sourceAnchor: options?.sourceAnchor || 'matching:chunk',
@@ -739,11 +754,64 @@ ${serializedItems.join('\n')}`
         errorMessage: params.error ? (params.error?.message || String(params.error)) : null
       })
 
+      const reservationIds = (params.reservationIds && params.reservationIds.length > 0
+        ? params.reservationIds
+        : params.reserveId
+          ? [params.reserveId]
+          : []
+      ).filter(Boolean)
+
       try {
-        sharedGeminiCostLedgerService.recordEntry(entry, options?.explicitLedgerPath, {
-          resolveReservationId: params.reserveId,
-          reservedEstimatedCostUsd: params.estUsd
-        })
+        if (participants && participants.length > 1) {
+          const totalOffers = participants.reduce((acc, p) => acc + Math.max(1, Math.round(p.offerCount)), 0)
+          const weights = participants.map((p) => Math.max(1, Math.round(p.offerCount)))
+          const measuredShares =
+            typeof entry.measuredCostUsd === 'number'
+              ? allocateProportionalUsd(entry.measuredCostUsd, participants)
+              : null
+          const reservedEstShares = allocateProportionalUsd(params.estUsd, participants)
+          const promptTokShares = allocateProportionalInt(entry.promptTokens ?? 0, weights)
+          const respTokShares = allocateProportionalInt(entry.responseTokens ?? 0, weights)
+          const thinkTokShares = allocateProportionalInt(entry.thinkingTokens ?? 0, weights)
+          const cachedTokShares = allocateProportionalInt(entry.cachedInputTokens ?? 0, weights)
+          const allocatedEntries = participants.map((p, idx) => ({
+            ...entry,
+            requestId: `${reqId}:alloc:${p.leafletId}`,
+            leafletId: p.leafletId,
+            documentId: p.documentId ?? null,
+            fileFingerprint: p.fileFingerprint ?? null,
+            allocatedFromRequestId: reqId,
+            allocationRepresentedOffers: Math.max(1, Math.round(p.offerCount)),
+            allocationTotalOffers: totalOffers,
+            promptTokens: promptTokShares[idx],
+            responseTokens: respTokShares[idx],
+            thinkingTokens: thinkTokShares[idx],
+            cachedInputTokens: cachedTokShares[idx],
+            totalTokens: promptTokShares[idx] + respTokShares[idx] + thinkTokShares[idx],
+            measuredCostUsd: measuredShares ? measuredShares[idx].allocatedUsd : null,
+            reservedEstimatedCostUsd: reservedEstShares[idx].allocatedUsd
+          }))
+          sharedGeminiCostLedgerService.recordEntries(allocatedEntries, options?.explicitLedgerPath)
+          if (reservationIds.length > 0 && options?.batchId) {
+            sharedGeminiCostLedgerService.releaseMultiLeafletReservations(
+              options.batchId,
+              reservationIds,
+              options?.explicitLedgerPath
+            )
+          }
+        } else {
+          if (reservationIds.length > 1 && options?.batchId) {
+            sharedGeminiCostLedgerService.releaseMultiLeafletReservations(
+              options.batchId,
+              reservationIds.slice(1),
+              options?.explicitLedgerPath
+            )
+          }
+          sharedGeminiCostLedgerService.recordEntry(entry, options?.explicitLedgerPath, {
+            resolveReservationId: reservationIds[0] ?? params.reserveId,
+            reservedEstimatedCostUsd: params.estUsd
+          })
+        }
       } catch (settlementErr: any) {
         sharedGeminiCostLedgerService.activateFinancialIntegrityHold(
           entry.batchId,
@@ -775,10 +843,14 @@ ${serializedItems.join('\n')}`
         if (timedOut || abortController.signal.aborted || options?.abortSignal?.aborted) {
           break
         }
+        const preAllocIds =
+          options?.preReservedAllocations?.map((a) => a.reservationId).filter((id): id is string => Boolean(id)) || []
+        const hasPreReservedAtt1 = Boolean(options?.preReservedAttempt1Id || preAllocIds.length > 0)
         const needFreshReserve =
-          Boolean(options?.batchId || options?.explicitLedgerPath) &&
-          (attempt > 1 || !options?.preReservedAttempt1Id)
+          Boolean(options?.batchId || options?.explicitLedgerPath) && (attempt > 1 || !hasPreReservedAtt1)
         let attemptReserveId: string | null = null
+        let attemptReservationIds: string[] = []
+        let attemptAllocations = attempt === 1 ? options?.preReservedAllocations : undefined
         let thisAttemptEstUsd = options?.overallEstCostUsd ?? defaultAttemptEstUsd
         if (needFreshReserve && options?.batchId) {
           thisAttemptEstUsd = estimateConservativeGeminiRequestCostUsd({
@@ -792,28 +864,66 @@ ${serializedItems.join('\n')}`
             itemCount: options.itemCount ?? 1,
             tierConfirmedAsFlex: false
           })
-          const attRes = sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
-            batchId: options.batchId,
-            estimatedCostUsd: thisAttemptEstUsd,
-            operationName: `catalog_matching:att${attempt}`,
-            isPrimaryB1: false,
-            budgetCategory: 'matching',
-            overallCapUsd: options.overallCapUsd ?? null,
-            explicitLedgerPath: options.explicitLedgerPath
-          })
-          if (!attRes.allowed) {
-            const capErr: any = new Error(
-              attRes.reason || `AUXILIARY_AI_CAP_EXCEEDED: Stopped before matching attempt ${attempt}.`
-            )
-            capErr.usage = usageMeta
-            capErr.latencyMs = Date.now() - startMs
-            capErr.recordedAttemptRequestIds = recordedAttemptRequestIds
-            throw capErr
+          if (options?.participants && options.participants.length > 0) {
+            const multiRes = sharedGeminiCostLedgerService.reserveMultiLeafletBudget({
+              batchId: options.batchId,
+              totalEstimatedCostUsd: thisAttemptEstUsd,
+              operationName: `catalog_matching:att${attempt}`,
+              participants: options.participants,
+              allocatedFromRequestId: options.requestKey ?? null,
+              explicitLedgerPath: options.explicitLedgerPath
+            })
+            if (!multiRes.allowed) {
+              const capErr: any = new Error(
+                Object.values(multiRes.blockedReasons).join(' | ') ||
+                  `LEAFLET_AI_CAP_EXCEEDED: Stopped before matching attempt ${attempt}.`
+              )
+              capErr.unaffordableLeafletIds = multiRes.unaffordableLeafletIds
+              capErr.usage = usageMeta
+              capErr.latencyMs = Date.now() - startMs
+              capErr.recordedAttemptRequestIds = recordedAttemptRequestIds
+              throw capErr
+            }
+            attemptAllocations = multiRes.allocations
+            attemptReservationIds = multiRes.allocations
+              .map((a) => a.reservationId)
+              .filter((id): id is string => Boolean(id))
+            attemptReserveId = attemptReservationIds[0] ?? null
+          } else {
+            const attRes = sharedGeminiCostLedgerService.reserveLeafletBudget({
+              batchId: options.batchId,
+              leafletId: options.leafletId || 'batch',
+              estimatedCostUsd: thisAttemptEstUsd,
+              operationName: `catalog_matching:att${attempt}`,
+              isPrimaryB1: false,
+              budgetCategory: 'matching',
+              explicitLedgerPath: options.explicitLedgerPath
+            })
+            if (!attRes.allowed) {
+              const capErr: any = new Error(
+                attRes.reason || `LEAFLET_AI_CAP_EXCEEDED: Stopped before matching attempt ${attempt}.`
+              )
+              capErr.usage = usageMeta
+              capErr.latencyMs = Date.now() - startMs
+              capErr.recordedAttemptRequestIds = recordedAttemptRequestIds
+              throw capErr
+            }
+            attemptReserveId = attRes.reservationId ?? null
+            if (attemptReserveId) attemptReservationIds = [attemptReserveId]
           }
-          attemptReserveId = attRes.reservationId ?? null
         }
 
-        const activeResId = attempt === 1 ? (attemptReserveId ?? options?.preReservedAttempt1Id ?? null) : attemptReserveId
+        const activeReservationIds =
+          attempt === 1
+            ? attemptReservationIds.length > 0
+              ? attemptReservationIds
+              : preAllocIds.length > 0
+                ? preAllocIds
+                : options?.preReservedAttempt1Id
+                  ? [options.preReservedAttempt1Id]
+                  : []
+            : attemptReservationIds
+        const activeResId = activeReservationIds[0] ?? null
         const attStartMs = Date.now()
         const attStartIso = new Date(attStartMs).toISOString()
         let dispatched = false
@@ -840,7 +950,9 @@ ${serializedItems.join('\n')}`
             durationMs: Math.max(1, Date.now() - attStartMs),
             resp: response,
             reserveId: activeResId,
-            estUsd: thisAttemptEstUsd
+            reservationIds: activeReservationIds,
+            estUsd: thisAttemptEstUsd,
+            estAllocations: attemptAllocations
           })
           lastTransientError = null
           break
@@ -873,12 +985,14 @@ ${serializedItems.join('\n')}`
                   ? 'outcome_unknown'
                   : 'failed',
               reserveId: activeResId,
-              estUsd: thisAttemptEstUsd
+              reservationIds: activeReservationIds,
+              estUsd: thisAttemptEstUsd,
+              estAllocations: attemptAllocations
             })
-          } else if (activeResId && options?.batchId) {
-            sharedGeminiCostLedgerService.releaseAuxiliaryReservation(
+          } else if (activeReservationIds.length > 0 && options?.batchId) {
+            sharedGeminiCostLedgerService.releaseMultiLeafletReservations(
               options.batchId,
-              activeResId,
+              activeReservationIds,
               options.explicitLedgerPath
             )
           }

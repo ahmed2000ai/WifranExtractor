@@ -242,12 +242,27 @@ export interface LeafletBatchItem {
   error?: string | null;
 }
 
+export interface BatchBudgetAdjustmentEntry {
+  adjustedAt: string;
+  operatorId?: string | null;
+  reason?: string | null;
+  previousAuxiliaryUsd: number;
+  newAuxiliaryUsd: number;
+  previousMatchingUsd: number;
+  newMatchingUsd: number;
+  overallCapUsd: number | null;
+}
+
 export interface BatchApprovedScope {
   hybridV3Authorized: boolean;
   hybridV3LiveAuthorized: boolean;
   totalTargetPages: number;
   pagesByLeafletId: Record<string, number[]>;
   approvedMaxBudgetUsd?: number | null;
+  reconciledFamilyOverallBudgetUsd?: number | null;
+  authorizedAuxiliaryBudgetUsd?: number | null;
+  authorizedMatchingBudgetUsd?: number | null;
+  budgetAdjustments?: BatchBudgetAdjustmentEntry[];
   autoRunCatalogMatching?: boolean;
   targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
   authorizedAt: string;

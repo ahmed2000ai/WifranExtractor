@@ -43,7 +43,11 @@ export const canonicalExtractionUnitSchema = z.enum([
   'l',
   'pcs',
   'roll',
-  'sheet'
+  'sheet',
+  'm',
+  'cm',
+  'mm',
+  'inch'
 ]).nullable();
 
 export type CanonicalExtractionUnitZod = z.infer<typeof canonicalExtractionUnitSchema>;
@@ -222,7 +226,7 @@ export function getLegacyLeafletPageGenAiSchema(): Record<string, unknown> {
             },
             each_size_unit: {
               type: 'string',
-              enum: ['g', 'kg', 'ml', 'l', 'pcs', 'roll', 'sheet'],
+              enum: ['g', 'kg', 'ml', 'l', 'pcs', 'roll', 'sheet', 'm', 'cm', 'mm', 'inch'],
               nullable: true,
               description: 'Canonical unit for each item: g, kg, ml, l, pcs, roll, or sheet.'
             },
@@ -323,7 +327,7 @@ export function getOptimizedLeafletPageGenAiSchema(): Record<string, unknown> {
             },
             eu: {
               type: 'string',
-              enum: ['g', 'kg', 'ml', 'l', 'pcs', 'roll', 'sheet'],
+              enum: ['g', 'kg', 'ml', 'l', 'pcs', 'roll', 'sheet', 'm', 'cm', 'mm', 'inch'],
               nullable: true,
               description: 'Canonical unit for single item'
             },
@@ -548,7 +552,7 @@ export function getCompactSingleLetterLeafletPageGenAiSchema(): Record<string, u
             q: {
               type: 'string',
               nullable: true,
-              enum: ['g', 'kg', 'ml', 'l', 'pcs', 'roll', 'sheet'],
+              enum: ['g', 'kg', 'ml', 'l', 'pcs', 'roll', 'sheet', 'm', 'cm', 'mm', 'inch'],
               description: 'each_size_unit'
             },
             r: { type: 'boolean', description: 'is_uniform_size_across_variants' },

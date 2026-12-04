@@ -364,6 +364,8 @@ export interface HybridExtractionRequestPayload {
   explicitLedgerPath?: string;
   preReservedAuxiliaryId?: string | null;
   overallCapUsd?: number | null;
+  documentId?: string | null;
+  fileFingerprint?: string | null;
 }
 
 export interface HybridExtractionProviderResponse {

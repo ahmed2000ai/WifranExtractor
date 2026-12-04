@@ -157,7 +157,19 @@ function extractExplicitCaptionAlternatives(card: OfferContractV3Record): string
 
 function isCatalogSafeSizeUnit(unit: V3CanonicalOrExtendedUnit | null): boolean {
   if (!unit) return false;
-  return unit === 'g' || unit === 'kg' || unit === 'ml' || unit === 'l' || unit === 'pcs' || unit === 'roll' || unit === 'sheet';
+  return (
+    unit === 'g' ||
+    unit === 'kg' ||
+    unit === 'ml' ||
+    unit === 'l' ||
+    unit === 'pcs' ||
+    unit === 'roll' ||
+    unit === 'sheet' ||
+    unit === 'm' ||
+    unit === 'cm' ||
+    unit === 'mm' ||
+    unit === 'inch'
+  );
 }
 
 function resolveEffectiveFieldValue(
@@ -1182,7 +1194,10 @@ export function decomposeV3OfferCard(rawCard: OfferContractV3Record): V3Decompos
     };
   }
 
-  if (NON_DECOMPOSABLE_COMMODITY_DOMAINS.has(domain) || normalizedCard.quantity_and_promo.is_per_weight_pricing) {
+  if (
+    (NON_DECOMPOSABLE_COMMODITY_DOMAINS.has(domain) && !isCompoundIndependentlyPriced) ||
+    normalizedCard.quantity_and_promo.is_per_weight_pricing
+  ) {
     rejectionReasons.push(`Domain "${domain}" / per-weight pricing does not decompose into branded catalog SKUs.`);
     return {
       parent_source_offer_id: parentId,

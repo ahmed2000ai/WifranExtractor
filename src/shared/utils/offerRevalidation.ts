@@ -6,6 +6,8 @@ import {
   isFragmentedOrInvalidTitle,
   isValidCalendarDateIso
 } from './nonCatalogPublicationPolicy'
+import { parseAdditiveBonusExpression } from './unitEquivalence'
+import { applyAuthoritativeOfferNormalization } from './sharedOfferNormalization'
 
 export interface NormalizedUnitMeasurement {
   rawText: string
@@ -268,9 +270,16 @@ export function normalizeOfferQuantityAndSize<T extends Record<string, any>>(ite
   }
 
   // 2. Multi-size assortments: e.g. "50/60ml", "260/300/325gm", "44s/60s/68s/80s"
-  const multiSizeMatch = titleCombined.match(
-    /\b(\d+(?:\.\d+)?(?:\s*[\/\\,]\s*\d+(?:\.\d+)?)+)\s*(ml|l|ltr|g|gm|gms|kg|s|pcs|حبة|مل|جم|غ|كجم)?\b/i
-  )
+  // Exclude cookware / tool sets whose sub-item dimensions or piece counts represent components of ONE set.
+  const isCookwareOrToolSet =
+    /\b(?:cookware\s*set|pot\s*set|pan\s*set|cass?erole\s*set|luggage\s*set|\d+\s*(?:pcs?|pieces?)\s*set)\b|طقم\s*(?:قدور|أواني|أوان|مقالي|سكاكين|حقائب)/i.test(
+      titleCombined
+    )
+  const multiSizeMatch = isCookwareOrToolSet
+    ? null
+    : titleCombined.match(
+        /\b(\d+(?:\.\d+)?(?:\s*[\/\\,]\s*\d+(?:\.\d+)?)+)\s*(ml|l|ltr|g|gm|gms|kg|s|pcs|حبة|مل|جم|غ|كجم)\b/i
+      )
   if (multiSizeMatch) {
     const rawMultiStr = multiSizeMatch[0].trim()
     out.assortment_status = 'unsplit_assortment'
@@ -309,11 +318,11 @@ export function normalizeOfferQuantityAndSize<T extends Record<string, any>>(ite
     }
   }
 
-  // 4. Multipack reconciliation (N x Size): e.g. "12x34g", "6x540g", "3x350g", "2x100pcs"
+  // 4. Multipack reconciliation (N x Size): e.g. "12x34g", "6x540g", "3x350g", "2x100pcs", "3x30m"
   const nxMatch = titleCombined.match(
-    /\b(\d+)\s*x\s*(\d+(?:\.\d+)?)\s*(g|gm|gms|gram|grams|kg|ml|l|ltr|pcs|جم|جرام|كجم|مل|لتر|حبة)\b/i
+    /\b(\d+)\s*x\s*(\d+(?:\.\d+)?)\s*(g|gm|gms|gram|grams|kg|ml|l|ltr|pcs|m|meter|meters|cm|mm|inch|inches|جم|جرام|كجم|مل|لتر|حبة|متر|سم|ملمتر|ملم|بوصة)\b/i
   )
-  if (nxMatch) {
+  if (nxMatch && !parseAdditiveBonusExpression(`${titleCombined} ${out.sizeOrWeight || ''}`)) {
     const packCount = Number(nxMatch[1])
     const sizeVal = Number(nxMatch[2])
     const rawUnit = nxMatch[3].toLowerCase()
@@ -323,14 +332,26 @@ export function normalizeOfferQuantityAndSize<T extends Record<string, any>>(ite
     else if (['ml', 'مل'].includes(rawUnit)) normUnit = 'ml'
     else if (['l', 'ltr', 'لتر'].includes(rawUnit)) normUnit = 'l'
     else if (['pcs', 'حبة'].includes(rawUnit)) normUnit = 'pcs'
+    else if (['m', 'meter', 'meters', 'متر'].includes(rawUnit)) normUnit = 'm'
+    else if (['cm', 'سم'].includes(rawUnit)) normUnit = 'cm'
+    else if (['mm', 'ملم', 'ملمتر'].includes(rawUnit)) normUnit = 'mm'
+    else if (['inch', 'inches', 'بوصة'].includes(rawUnit)) normUnit = 'inch'
 
-    if (Number.isFinite(packCount) && packCount > 0 && Number.isFinite(sizeVal) && sizeVal > 0) {
+    if (
+      Number.isFinite(packCount) &&
+      packCount > 0 &&
+      Number.isFinite(sizeVal) &&
+      sizeVal > 0 &&
+      !(packCount === sizeVal && normUnit === 'pcs')
+    ) {
       out.inner_pack_count = packCount
       out.each_size_value = sizeVal
       out.each_size_unit = normUnit
       out.total_content_value = packCount * sizeVal
       out.total_content_unit = normUnit
-      out.sale_unit_type = 'pack'
+      if (out.sale_unit_type !== 'box') {
+        out.sale_unit_type = 'pack'
+      }
       if (Array.isArray(out.conflictCodes)) {
         out.conflictCodes = out.conflictCodes.filter((c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT')
       }
@@ -343,7 +364,7 @@ export function normalizeOfferQuantityAndSize<T extends Record<string, any>>(ite
   // 5. Explicit single size in title if size is missing (missing unit size recovery)
   if ((!out.each_size_value || Number(out.each_size_value) <= 0) && !multiSizeMatch && !countMatch) {
     const singleSizeMatch = titleCombined.match(
-      /\b(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|gram|grams|l|ltr|litre|liter|ml|كجم|جم|جرام|لتر|مل)\b/i
+      /\b(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|gram|grams|l|ltr|litre|liter|ml|m|meter|meters|cm|mm|inch|inches|كجم|جم|جرام|لتر|مل|متر|سم|ملمتر|ملم|بوصة)\b/i
     )
     if (singleSizeMatch) {
       const val = Number(singleSizeMatch[1])
@@ -353,6 +374,10 @@ export function normalizeOfferQuantityAndSize<T extends Record<string, any>>(ite
       else if (['kg', 'كجم'].includes(rawUnit)) normUnit = 'kg'
       else if (['ml', 'مل'].includes(rawUnit)) normUnit = 'ml'
       else if (['l', 'ltr', 'litre', 'liter', 'لتر'].includes(rawUnit)) normUnit = 'l'
+      else if (['m', 'meter', 'meters', 'متر'].includes(rawUnit)) normUnit = 'm'
+      else if (['cm', 'سم'].includes(rawUnit)) normUnit = 'cm'
+      else if (['mm', 'ملم', 'ملمتر'].includes(rawUnit)) normUnit = 'mm'
+      else if (['inch', 'inches', 'بوصة'].includes(rawUnit)) normUnit = 'inch'
 
       if (Number.isFinite(val) && val > 0) {
         out.each_size_value = val
@@ -367,7 +392,7 @@ export function normalizeOfferQuantityAndSize<T extends Record<string, any>>(ite
     }
   }
 
-  return out as T
+  return applyAuthoritativeOfferNormalization(out as T).normalizedOffer
 }
 
 export function revalidateOfferItem(params: {
@@ -428,7 +453,12 @@ export function revalidateOfferItem(params: {
   // Size / weight sufficiency (weighted loose items allowed without fixed unit size;
   // item-priced merchandise, non-grocery goods, and packaged items with established sale unit 'piece' / 'pack' and valid price are size-optional for non-catalog publication)
   const saleUnit = String(item.sale_unit_type || '').toLowerCase()
-  const isWeighted = saleUnit === 'kg' || saleUnit === 'weighted'
+  const isWeighted =
+    saleUnit === 'kg' ||
+    saleUnit === 'weighted' ||
+    item.price_basis === 'per_kg' ||
+    Boolean(item.is_per_weight_pricing) ||
+    item.promotion_mechanic === 'weighed_per_kg'
   const domainStr = String(domain || '')
   const isNonGroceryMerchandise =
     domainStr === 'electronics' ||
@@ -504,7 +534,7 @@ export function revalidateOfferItem(params: {
     }
   } else if (existingConflicts.includes('PROMO_QTY_VS_MFG_PACK_CONFLICT')) {
     const packCountNum = item.inner_pack_count != null ? Number(item.inner_pack_count) : null
-    const combinedText = normalizeArabicDigits(`${titleEn} ${titleAr} ${item.sizeText || ''} ${item.promoNotes || ''}`)
+    const combinedText = normalizeArabicDigits(`${titleEn} ${titleAr} ${item.sizeText || ''} ${item.sizeOrWeight || ''} ${item.promoNotes || ''}`)
     const hasMultipackToken =
       /\b\d+\s*x\s*\d+|\d+(?:\.\d+)?\s*(?:ml|l|ltr|litre|liter|g|gm|gms|gram|kg|pcs|مل|لتر|جم|جرام|كجم)?\s*x\s*\d+|\b(?:pack\s+of\s+\d+|multipack|carton)\b|شد|كرتون/i.test(
         combinedText

@@ -76,7 +76,7 @@ function buildMinimalCostSummary(): BatchExtractionCostSummary {
 }
 
 describe('WIFRAN — Final Streamlined Workflow & 3-Tier Budget UI Acceptance (§10.1 & §10.2)', () => {
-  it('MultiPdfSelector discloses 3-tier caps under single Overall Cap without silently adding $0.60', () => {
+  it('MultiPdfSelector shows fixed $2.50 per-leaflet maximum without legacy sub-cap or spending cap inputs', () => {
     const onStart = vi.fn()
     render(
       <MultiPdfSelector
@@ -98,25 +98,22 @@ describe('WIFRAN — Final Streamlined Workflow & 3-Tier Budget UI Acceptance (�
       />
     )
 
-    expect(screen.getByText(/\$0\.10 aux sub-cap/i)).toBeInTheDocument()
-    expect(screen.getByText(/\$0\.50 matching sub-cap/i)).toBeInTheDocument()
-    expect(screen.getByText(/never added on top/i)).toBeInTheDocument()
-
-    const budgetInput = screen.getByLabelText(/Maximum Authorized Spending Cap/i) as HTMLInputElement
-    expect(Number(budgetInput.value)).toBeLessThan(0.6)
+    expect(screen.getByText(/\$2\.50 USD/i)).toBeInTheDocument()
+    expect(screen.getByText(/\$2\.50 \/ leaflet/i)).toBeInTheDocument()
+    expect(screen.queryByLabelText(/Maximum Authorized Spending Cap/i)).toBeNull()
+    expect(screen.queryByText(/\$0\.10 aux sub-cap/i)).toBeNull()
+    expect(screen.queryByText(/\$0\.50 matching sub-cap/i)).toBeNull()
   })
 
-  it('ExtractionCostSummaryCard shows Overall, Auxiliary ($0.10), Product Matching ($0.50), and stop reason cleanly', () => {
+  it('ExtractionCostSummaryCard shows per-leaflet $2.50 allowance and informational total cleanly', () => {
     render(<ExtractionCostSummaryCard costSummary={buildMinimalCostSummary()} batchStatus="completed" />)
 
-    expect(screen.getByText(/Overall Batch Spending Cap/i)).toBeInTheDocument()
-    expect(screen.getAllByText(/\$0\.2567 USD/).length).toBeGreaterThanOrEqual(1)
-    expect(screen.getByText(/\$0\.2168 USD/)).toBeInTheDocument()
-    expect(screen.getByText(/Auxiliary AI Budget \(Subset of Total API Cost\)/i)).toBeInTheDocument()
-    expect(screen.getByText(/\$0\.0916 USD/)).toBeInTheDocument()
-    expect(screen.getByText(/Product Matching Budget \(Separate \$0\.50 Sub-Cap\)/i)).toBeInTheDocument()
-    expect(screen.getByText(/\$0\.4940 USD/)).toBeInTheDocument()
-    expect(screen.getByText(/Latest Cap Stop Reason: OVERALL_BUDGET_CAP_REACHED/i)).toBeInTheDocument()
+    expect(screen.getByText(/Per-Leaflet AI Allowance \(All Stages Combined\)/i)).toBeInTheDocument()
+    expect(screen.getAllByText(/\$2\.50/).length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText(/\$0\.0399 USD/).length).toBeGreaterThanOrEqual(1)
+    expect(screen.queryByText(/Overall Batch Spending Cap/i)).toBeNull()
+    expect(screen.queryByText(/Auxiliary AI Budget/i)).toBeNull()
+    expect(screen.queryByText(/Product Matching Budget/i)).toBeNull()
   })
 
   it('Step 3 UnifiedBatchPreview houses Matching controls ($0 deterministic refresh + one-click resume) while Step 4 is pure pre-publication with zero matching controls/dialogs', async () => {

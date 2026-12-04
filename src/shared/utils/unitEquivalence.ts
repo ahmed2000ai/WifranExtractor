@@ -66,7 +66,7 @@ const UNIT_LOOKUP: Record<string, UnitSpec> = {
   مل: { canonicalUnit: 'ml', dimension: 'volume', multiplierToBase: 1, baseUnit: 'ml' },
   ملي: { canonicalUnit: 'ml', dimension: 'volume', multiplierToBase: 1, baseUnit: 'ml' },
   ملل: { canonicalUnit: 'ml', dimension: 'volume', multiplierToBase: 1, baseUnit: 'ml' },
-  ملم: { canonicalUnit: 'ml', dimension: 'volume', multiplierToBase: 1, baseUnit: 'ml' },
+  مليلتر: { canonicalUnit: 'ml', dimension: 'volume', multiplierToBase: 1, baseUnit: 'ml' },
 
   cl: { canonicalUnit: 'cl', dimension: 'volume', multiplierToBase: 10, baseUnit: 'ml' },
   cls: { canonicalUnit: 'cl', dimension: 'volume', multiplierToBase: 10, baseUnit: 'ml' },
@@ -159,7 +159,13 @@ const UNIT_LOOKUP: Record<string, UnitSpec> = {
   سنتيمتر: { canonicalUnit: 'cm', dimension: 'length', multiplierToBase: 0.01, baseUnit: 'm' },
   mm: { canonicalUnit: 'mm', dimension: 'length', multiplierToBase: 0.001, baseUnit: 'm' },
   millimeter: { canonicalUnit: 'mm', dimension: 'length', multiplierToBase: 0.001, baseUnit: 'm' },
-  ملمتر: { canonicalUnit: 'mm', dimension: 'length', multiplierToBase: 0.001, baseUnit: 'm' }
+  millimeters: { canonicalUnit: 'mm', dimension: 'length', multiplierToBase: 0.001, baseUnit: 'm' },
+  ملم: { canonicalUnit: 'mm', dimension: 'length', multiplierToBase: 0.001, baseUnit: 'm' },
+  ملمتر: { canonicalUnit: 'mm', dimension: 'length', multiplierToBase: 0.001, baseUnit: 'm' },
+  in: { canonicalUnit: 'inch', dimension: 'length', multiplierToBase: 0.0254, baseUnit: 'm' },
+  inch: { canonicalUnit: 'inch', dimension: 'length', multiplierToBase: 0.0254, baseUnit: 'm' },
+  inches: { canonicalUnit: 'inch', dimension: 'length', multiplierToBase: 0.0254, baseUnit: 'm' },
+  بوصة: { canonicalUnit: 'inch', dimension: 'length', multiplierToBase: 0.0254, baseUnit: 'm' }
 }
 
 /**
@@ -386,6 +392,7 @@ export function getEquivalentMeasurements(
   return results
 }
 
+
 /**
  * Detects measurement quantities inside a title string (e.g. "1000ml", "1.5L", "500g", "1kg", "١ لتر")
  * and generates candidate title variants with mathematically equivalent representations.
@@ -464,5 +471,55 @@ export function getEquivalentCanonicalKeys(key: string): string[] {
 
   return results
 }
+
+export interface ParsedAdditiveBonus {
+  packCount: number
+  eachValue: number
+  eachUnit: string
+  bonusValue: number
+  bonusUnit: string
+  bonusBaseValue: number
+  totalInEachUnit: number
+  dimension: MeasurementDimension
+}
+
+/**
+ * Parses unambiguous same-dimension additive bundle expressions such as "2x1.5L+500ml"
+ * (2 * 1.5L + 0.5L = 3.5L) or "400m+100m" (1 * 400m + 100m = 500m).
+ * Returns null if evidence is missing, ambiguous, or spans different physical dimensions.
+ */
+export function parseAdditiveBonusExpression(text: string | null | undefined): ParsedAdditiveBonus | null {
+  if (!text || typeof text !== 'string') return null
+  const clean = normalizeArabicNumerals(text).trim()
+  // Match optional NxM(unit) + Bonus(unit)
+  const m = clean.match(
+    /(?:^|\b)(?:(\d+)\s*[x×*]\s*)?(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|gram|grams|l|lt|ltr|liter|litre|ml|m|cm|mm|pcs|pc|sheets?|rolls?|كجم|كيلو|جم|جرام|غ|لتر|مل|متر|سم)\s*\+\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|gram|grams|l|lt|ltr|liter|litre|ml|m|cm|mm|pcs|pc|sheets?|rolls?|كجم|كيلو|جم|جرام|غ|لتر|مل|متر|سم)(?:\s*(?:free|bonus|مجانا|مجاناً|هدية))?(?:$|\b)/i
+  )
+  if (!m) return null
+  const packCount = m[1] ? parseInt(m[1], 10) : 1
+  const eachVal = parseFloat(m[2])
+  const eachM = normalizeMeasurement(eachVal, m[3])
+  const bonusVal = parseFloat(m[4])
+  const bonusM = normalizeMeasurement(bonusVal, m[5])
+  if (!eachM || !bonusM || !eachM.isRecognized || !bonusM.isRecognized) return null
+  if (eachM.dimension !== bonusM.dimension || packCount <= 0) return null
+
+  const totalBase = eachM.baseValue * packCount + bonusM.baseValue
+  const mult = eachM.baseValue / eachM.rawValue
+  const totalInEachUnit = mult > 0 ? Number((totalBase / mult).toFixed(4)) : eachVal * packCount
+  const bonusInEachUnit = mult > 0 ? Number((bonusM.baseValue / mult).toFixed(4)) : bonusVal
+
+  return {
+    packCount,
+    eachValue: eachVal,
+    eachUnit: eachM.canonicalUnit,
+    bonusValue: bonusInEachUnit,
+    bonusUnit: eachM.canonicalUnit,
+    bonusBaseValue: bonusM.baseValue,
+    totalInEachUnit,
+    dimension: eachM.dimension
+  }
+}
+
 
 

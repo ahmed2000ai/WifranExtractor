@@ -21,6 +21,7 @@ import {
   isMeaningfulText
 } from '../../shared/utils/textNormalization'
 import { canonicalizeUnit } from '../../shared/utils/priceAndUnitNormalizer'
+import { resolveAuthoritativeEachUnit } from '../../shared/utils/sharedOfferNormalization'
 import { getCanonicalBrandId } from '../../shared/utils/bilingualTokenNormalizer'
 import { areSizesStrictlyCompatible, arePackConfigsStrictlyCompatible } from '../../shared/utils/sizeCompatibility'
 import { resolveQuantityAndPromoSemantics, evaluateIdentitySufficiency } from './productIdentityPolicy'
@@ -272,6 +273,13 @@ function hasChoiceOrMultiBrandSeparator(titleEn?: string | null, titleAr?: strin
 
 export class BrandGroupingService {
   private evidenceOverlay?: MatchingEvidenceOverlayService
+  private prefetchedCatalog: {
+    rows: any[]
+    imageUrlByProductId: Map<string, string>
+    isComplete: boolean
+    totalCatalogCount: number | null
+    databaseContext?: string | null
+  } | null = null
 
   constructor(evidenceOverlay?: MatchingEvidenceOverlayService) {
     this.evidenceOverlay = evidenceOverlay
@@ -279,6 +287,225 @@ export class BrandGroupingService {
 
   public setEvidenceOverlay(overlay?: MatchingEvidenceOverlayService): void {
     this.evidenceOverlay = overlay
+  }
+
+  public clearPrefetchedCatalogIndex(): void {
+    this.prefetchedCatalog = null
+  }
+
+  /**
+   * Prefetches all active catalog products and approved primary image URLs once per matching run
+   * so candidate retrieval and exhaustive absence checks avoid N+1 per-brand Supabase round-trips.
+   * Uses deterministic ordering, handles server page limits smaller than PAGE_SIZE via offset += data.length,
+   * and never interprets partial/truncated/failed fetches as verified product absence.
+   */
+  public async prefetchCatalogIndex(
+    supabase: SupabaseClient | null | undefined,
+    options?: { pageSize?: number; maxRows?: number; databaseContext?: string | null }
+  ): Promise<{
+    prefetched: boolean
+    isComplete: boolean
+    productsCount: number
+    totalCatalogCount: number | null
+    imagesCount: number
+    durationMs: number
+  }> {
+    const t0 = Date.now()
+    this.prefetchedCatalog = null
+    if (!supabase || typeof (supabase as any).from !== 'function') {
+      return {
+        prefetched: false,
+        isComplete: false,
+        productsCount: 0,
+        totalCatalogCount: null,
+        imagesCount: 0,
+        durationMs: Date.now() - t0
+      }
+    }
+
+    try {
+      const PAGE_SIZE = Math.max(1, options?.pageSize ?? 1000)
+      const MAX_ROWS = Math.max(PAGE_SIZE, options?.maxRows ?? 500000)
+      const rowMap = new Map<string, any>()
+      let offset = 0
+      let exactTotalCount: number | null = null
+      let hadError = false
+      let hitCap = false
+      let sawEmptyTerminator = false
+
+      while (offset < MAX_ROWS) {
+        let builder: any = supabase
+          .from('products')
+          .select(
+            `
+            id,
+            name_ar,
+            name_en,
+            brand_name,
+            variant_or_flavor,
+            each_size_value,
+            each_size_unit,
+            inner_pack_count,
+            approved_primary_image_id
+          `,
+            { count: 'exact' }
+          )
+        if (typeof builder.order === 'function') {
+          builder = builder.order('id', { ascending: true })
+        }
+        if (typeof builder.range !== 'function') {
+          return {
+            prefetched: false,
+            isComplete: false,
+            productsCount: 0,
+            totalCatalogCount: null,
+            imagesCount: 0,
+            durationMs: Date.now() - t0
+          }
+        }
+        const { data, error, count } = await builder.range(offset, offset + PAGE_SIZE - 1)
+        if (error || !Array.isArray(data)) {
+          hadError = true
+          break
+        }
+        if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+          exactTotalCount = count
+        }
+
+        if (data.length === 0) {
+          sawEmptyTerminator = true
+          if (exactTotalCount !== null && rowMap.size < exactTotalCount) {
+            hadError = true
+          }
+          break
+        }
+
+        const sizeBefore = rowMap.size
+        for (const r of data) {
+          const rid = r?.id != null ? String(r.id) : `idx_${offset}_${rowMap.size}`
+          if (!rowMap.has(rid)) rowMap.set(rid, r)
+        }
+        const uniqueAdded = rowMap.size - sizeBefore
+        if (uniqueAdded === 0) {
+          // Server/mock returned duplicate page instead of progressing -> cannot prove completeness
+          hadError = true
+          break
+        }
+
+        offset += data.length
+
+        if (exactTotalCount !== null && rowMap.size >= exactTotalCount) {
+          break
+        }
+      }
+
+      if (offset >= MAX_ROWS && (exactTotalCount === null ? !sawEmptyTerminator : rowMap.size < exactTotalCount)) {
+        hitCap = true
+      }
+
+      const allRows = Array.from(rowMap.values())
+      if (hadError && allRows.length === 0) {
+        return {
+          prefetched: false,
+          isComplete: false,
+          productsCount: 0,
+          totalCatalogCount: exactTotalCount,
+          imagesCount: 0,
+          durationMs: Date.now() - t0
+        }
+      }
+
+      const isComplete =
+        !hadError &&
+        !hitCap &&
+        (exactTotalCount !== null ? allRows.length >= exactTotalCount : sawEmptyTerminator)
+
+      const imageUrlByProductId = new Map<string, string>()
+      const prefIdByPid = new Map<string, string>()
+      const productIds: number[] = []
+      for (const r of allRows) {
+        const pidNum = Number(r.id)
+        if (Number.isFinite(pidNum) && pidNum > 0) productIds.push(pidNum)
+        if (r.approved_primary_image_id != null && String(r.approved_primary_image_id).trim() !== '') {
+          prefIdByPid.set(String(r.id), String(r.approved_primary_image_id).trim())
+        }
+      }
+
+      const IMG_CHUNK = 250
+      const allImageRows: any[] = []
+      for (let idx = 0; idx < productIds.length; idx += IMG_CHUNK) {
+        const slice = productIds.slice(idx, idx + IMG_CHUNK)
+        let imgOffset = 0
+        while (imgOffset < 50000) {
+          const piBuilder: any = supabase
+            .from('product_images')
+            .select('id, product_id, public_url, role, approval_status, created_at')
+            .in('product_id', slice)
+            .eq('approval_status', 'approved')
+          const piRes =
+            typeof piBuilder.range === 'function'
+              ? await piBuilder.range(imgOffset, imgOffset + 999)
+              : await piBuilder
+          const piErr = piRes?.error
+          const piRows = piRes?.data
+          if (piErr || !Array.isArray(piRows) || piRows.length === 0) break
+          allImageRows.push(...piRows)
+          if (typeof piBuilder.range !== 'function' || piRows.length < 1000) break
+          imgOffset += piRows.length
+        }
+      }
+
+      if (allImageRows.length > 0) {
+        const sorted = allImageRows
+          .filter((row: any) => typeof row.public_url === 'string' && row.public_url.trim().length > 0)
+          .slice()
+          .sort((a: any, b: any) => {
+            const pidA = String(a.product_id || '')
+            const pidB = String(b.product_id || '')
+            if (pidA !== pidB) return pidA.localeCompare(pidB)
+            const prefId = prefIdByPid.get(pidA) || null
+            const aPref = prefId !== null && String(a.id || '') === prefId ? 1 : 0
+            const bPref = prefId !== null && String(b.id || '') === prefId ? 1 : 0
+            if (aPref !== bPref) return bPref - aPref
+            const aPrim = a.role === 'primary' || a.is_primary === true ? 1 : 0
+            const bPrim = b.role === 'primary' || b.is_primary === true ? 1 : 0
+            if (aPrim !== bPrim) return bPrim - aPrim
+            return (Date.parse(String(b.created_at || '')) || 0) - (Date.parse(String(a.created_at || '')) || 0)
+          })
+        for (const row of sorted) {
+          const pid = String(row.product_id || '')
+          if (pid && !imageUrlByProductId.has(pid)) {
+            imageUrlByProductId.set(pid, String(row.public_url).trim())
+          }
+        }
+      }
+
+      this.prefetchedCatalog = {
+        rows: allRows,
+        imageUrlByProductId,
+        isComplete,
+        totalCatalogCount: exactTotalCount,
+        databaseContext: options?.databaseContext ?? null
+      }
+      return {
+        prefetched: true,
+        isComplete,
+        productsCount: allRows.length,
+        totalCatalogCount: exactTotalCount,
+        imagesCount: imageUrlByProductId.size,
+        durationMs: Date.now() - t0
+      }
+    } catch {
+      this.prefetchedCatalog = null
+      return {
+        prefetched: false,
+        isComplete: false,
+        productsCount: 0,
+        totalCatalogCount: null,
+        imagesCount: 0,
+        durationMs: Date.now() - t0
+      }
+    }
   }
 
   /**
@@ -383,7 +610,7 @@ export class BrandGroupingService {
     }
 
     // 2. Check explicitly multi-brand / assortment indications
-    // Preserve legitimate single brands containing '&' (e.g. M&M's, Qoot & Root, Head & Shoulders)
+    // Preserve legitimate single brands containing '&' (e.g. M&M's, Qoot & Root, Head & Shoulders, Fair & Lovely, Glow & Lovely)
     const SINGLE_BRANDS_WITH_AMPERSAND = new Set([
       "m&m's",
       'm&ms',
@@ -392,14 +619,24 @@ export class BrandGroupingService {
       'qoot&root',
       'head & shoulders',
       'johnson & johnson',
-      'arm & hammer'
+      'arm & hammer',
+      'fair & lovely',
+      'fair&lovely',
+      'glow & lovely',
+      'glow&lovely',
+      'procter & gamble',
+      'baskin & robbins',
+      "ben & jerry's",
+      'ben & jerrys',
+      'marks & spencer',
+      'dolce & gabbana'
     ])
     const isMultiBrandAmpersand =
       rawBrandText.includes('&') &&
       !SINGLE_BRANDS_WITH_AMPERSAND.has(rawBrandText) &&
       /\s+&\s+/.test(rawBrandText)
 
-    // Distinguish true multi-brand slashes ("Al Arabi / Shams") from bilingual labels of ONE brand ("كادبري / Cadbury")
+    // Distinguish true multi-brand slashes ("Al Arabi / Shams") from bilingual labels or same-brand rebrands ("كادبري / Cadbury", "Fair & Lovely / Glow & Lovely")
     let isMultiBrandSlash = false
     const bilingualParts: string[] = []
     if (rawBrandText.includes('/')) {
@@ -409,10 +646,16 @@ export class BrandGroupingService {
         .filter(Boolean)
       const hasArabic = (s: string) => /[\u0600-\u06FF]/.test(s)
       const hasLatin = (s: string) => /[a-z]/i.test(s)
+      const partMetas = parts.map((p) => resolveKnownBrandMeta(p))
+      const allPartsShareBrand =
+        parts.length >= 2 &&
+        partMetas.every((m) => m !== null) &&
+        new Set(partMetas.map((m) => m!.brandKey)).size === 1
       if (
-        parts.length === 2 &&
-        ((hasArabic(parts[0]) && !hasLatin(parts[0]) && hasLatin(parts[1]) && !hasArabic(parts[1])) ||
-          (hasArabic(parts[1]) && !hasLatin(parts[1]) && hasLatin(parts[0]) && !hasArabic(parts[0])))
+        allPartsShareBrand ||
+        (parts.length === 2 &&
+          ((hasArabic(parts[0]) && !hasLatin(parts[0]) && hasLatin(parts[1]) && !hasArabic(parts[1])) ||
+            (hasArabic(parts[1]) && !hasLatin(parts[1]) && hasLatin(parts[0]) && !hasArabic(parts[0]))))
       ) {
         bilingualParts.push(...parts)
       } else if (rawBrandText.includes(' / ') || parts.length > 1) {
@@ -558,20 +801,13 @@ export class BrandGroupingService {
       evidence?.assortment_status ||
       null
 
-    let resolvedUnit = offer.each_size_unit ? canonicalizeUnit(offer.each_size_unit) : null
-    if (
-      !resolvedUnit &&
-      (!offer.each_size_unit || offer.each_size_unit === 'other') &&
-      offer.each_size_value !== null &&
-      offer.each_size_value !== undefined
-    ) {
-      const hintText = `${offer.sizeOrWeight || ''} ${offer.titleEn || ''} ${offer.titleAr || ''}`
-      if (/\b(?:sheet|sheets)\b|منديل|مناديل/i.test(hintText)) {
-        resolvedUnit = 'sheet'
-      } else if (/\b(?:roll|rolls)\b|رول/i.test(hintText)) {
-        resolvedUnit = 'roll'
-      }
-    }
+    const resolvedUnit = resolveAuthoritativeEachUnit({
+      eachSizeValue: offer.each_size_value,
+      eachSizeUnit: offer.each_size_unit,
+      sizeOrWeight: offer.sizeOrWeight,
+      titleEn: offer.titleEn,
+      titleAr: offer.titleAr
+    }) ?? (offer.each_size_unit ? canonicalizeUnit(offer.each_size_unit) : null)
 
     const baseAttrs: NormalizedIdentityAttributes = {
       brandKey: brandInfo.brandKey,
@@ -828,7 +1064,7 @@ export class BrandGroupingService {
     return scored.map((s) => s.candidate)
   }
 
-  private buildBrandFilterClause(brandGroup: BrandGroup): string {
+  private getBrandSearchTerms(brandGroup: BrandGroup): string[] {
     const knownAliases = Array.from(BRAND_KEY_SEARCH_ALIASES.get(brandGroup.brandKey) || [])
     const rawTerms = [
       brandGroup.brandNameEn || brandGroup.brandKey,
@@ -846,9 +1082,32 @@ export class BrandGroupingService {
       if (baseEn.includes('ee')) rawTerms.push(baseEn.replace(/ee/g, 'i'))
     }
     const sanitize = (s: string) => s.replace(/[(),.%*]/g, ' ').trim()
-    const terms = Array.from(new Set(rawTerms.map(sanitize).filter((t) => t.length >= 2)))
+    return Array.from(new Set(rawTerms.map(sanitize).filter((t) => t.length >= 2)))
+  }
+
+  private buildBrandFilterClause(brandGroup: BrandGroup): string {
+    const sanitize = (s: string) => s.replace(/[(),.%*]/g, ' ').trim()
+    const terms = this.getBrandSearchTerms(brandGroup)
     if (terms.length === 0) return `brand_name.ilike.%${sanitize(brandGroup.brandKey)}%`
     return terms.map((t) => `brand_name.ilike.%${t}%`).join(',')
+  }
+
+  private filterRowsByBrandTerms(rows: any[], terms: string[]): any[] {
+    const lowerTerms = terms.map((t) => t.toLowerCase())
+    return rows.filter((row) => {
+      const bn = String(row.brand_name || '').toLowerCase()
+      return lowerTerms.some((term) => bn.includes(term))
+    })
+  }
+
+  private attachPrefetchedImageUrl(cand: CompactCatalogCandidate): CompactCatalogCandidate {
+    if (!cand.imageUrl && this.prefetchedCatalog) {
+      const prefUrl = this.prefetchedCatalog.imageUrlByProductId.get(String(cand.id))
+      if (prefUrl) {
+        return { ...cand, imageUrl: prefUrl }
+      }
+    }
+    return cand
   }
 
   private getEquivalentSizeValues(sizeValue: number, sizeUnit: string | null): number[] {
@@ -875,7 +1134,8 @@ export class BrandGroupingService {
   public async retrieveBrandCandidates(
     supabase: SupabaseClient,
     brandGroup: BrandGroup,
-    candidateLimit: number = 50
+    candidateLimit: number = 50,
+    databaseContext?: string | null
   ): Promise<{
     candidates: CompactCatalogCandidate[]
     totalBrandProducts: number
@@ -888,6 +1148,119 @@ export class BrandGroupingService {
     const isKnownBrand = brandGroup.brandStatus === 'known'
 
     try {
+      const cacheEnvMatches =
+        !databaseContext ||
+        !this.prefetchedCatalog?.databaseContext ||
+        this.prefetchedCatalog.databaseContext === databaseContext
+      if (this.prefetchedCatalog && cacheEnvMatches) {
+        const allCatalogRows = this.prefetchedCatalog.rows
+        const prefetchComplete = this.prefetchedCatalog.isComplete
+        let totalBrandProducts = 0
+
+        if (!prefetchComplete) {
+          fallbackActions.push('Catalog prefetch coverage is incomplete; product absence cannot be verified.')
+        }
+
+        if (isKnownBrand) {
+          const brandTerms = this.getBrandSearchTerms(brandGroup)
+          const brandRows = this.filterRowsByBrandTerms(allCatalogRows, brandTerms)
+          totalBrandProducts = brandRows.length
+
+          if (totalBrandProducts > 0 && totalBrandProducts <= candidateLimit) {
+            for (const row of brandRows) {
+              candidatesMap.set(String(row.id), this.attachPrefetchedImageUrl(this.mapRowToCandidate(row, brandGroup)))
+            }
+            const smallBrandCandidates = this.rankCandidatesForIdentities(
+              Array.from(candidatesMap.values()),
+              brandGroup.uniqueIdentities
+            )
+            return {
+              candidates: smallBrandCandidates,
+              totalBrandProducts,
+              retrievalCompleteness: prefetchComplete ? 'complete' : 'insufficient',
+              fallbackActions
+            }
+          }
+
+          if (totalBrandProducts > candidateLimit) {
+            fallbackActions.push(`Large brand catalog detected (${totalBrandProducts} products). Executing targeted token retrieval.`)
+            for (const item of brandGroup.uniqueIdentities) {
+              const attrs = item.normalizedAttrs
+              const tokens = this.extractSearchTokens(attrs.productNameEn, attrs.productNameAr)
+              for (const token of tokens.slice(0, 4)) {
+                if (token.length < 3) continue
+                const tLower = token.toLowerCase()
+                let hits = 0
+                for (const row of brandRows) {
+                  if (
+                    String(row.name_en || '').toLowerCase().includes(tLower) ||
+                    String(row.name_ar || '').toLowerCase().includes(tLower)
+                  ) {
+                    candidatesMap.set(String(row.id), this.attachPrefetchedImageUrl(this.mapRowToCandidate(row, brandGroup)))
+                    if (++hits >= 25) break
+                  }
+                }
+              }
+              if (attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
+                const equivSizes = new Set(this.getEquivalentSizeValues(attrs.eachSizeValue, attrs.eachSizeUnit))
+                let hits = 0
+                for (const row of brandRows) {
+                  if (row.each_size_value != null && equivSizes.has(Number(row.each_size_value))) {
+                    candidatesMap.set(String(row.id), this.attachPrefetchedImageUrl(this.mapRowToCandidate(row, brandGroup)))
+                    if (++hits >= 20) break
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (candidatesMap.size === 0 && !isKnownBrand) {
+          fallbackActions.push('Unbranded/unknown brand. Triggering cross-catalog fallback search.')
+          for (const item of brandGroup.uniqueIdentities.slice(0, 5)) {
+            const tokens = this.extractSearchTokens(item.normalizedAttrs.productNameEn, item.normalizedAttrs.productNameAr)
+            for (const token of tokens.slice(0, 3)) {
+              if (token.length < 3) continue
+              const tLower = token.toLowerCase()
+              let hits = 0
+              for (const row of allCatalogRows) {
+                if (
+                  String(row.name_en || '').toLowerCase().includes(tLower) ||
+                  String(row.name_ar || '').toLowerCase().includes(tLower)
+                ) {
+                  candidatesMap.set(String(row.id), this.attachPrefetchedImageUrl(this.mapRowToCandidate(row, brandGroup)))
+                  if (++hits >= 15) break
+                }
+              }
+            }
+          }
+        }
+
+        const rankedCandidates = this.rankCandidatesForIdentities(
+          Array.from(candidatesMap.values()),
+          brandGroup.uniqueIdentities
+        ).slice(0, candidateLimit)
+        const isShortlist = totalBrandProducts > candidateLimit
+        const retrievalCompleteness = !prefetchComplete
+          ? 'insufficient'
+          : rankedCandidates.length > 0
+            ? isShortlist
+              ? 'shortlist_ranked'
+              : fallbackActions.some((f) => f.includes('fallback search'))
+                ? 'fallback_used'
+                : 'complete'
+            : isKnownBrand && totalBrandProducts === 0
+              ? 'complete'
+              : 'insufficient'
+
+        return {
+          candidates: rankedCandidates,
+          totalBrandProducts,
+          retrievalCompleteness,
+          fallbackActions
+        }
+      }
+
       let totalBrandProducts = 0
       let hadQueryFailure = false
 
@@ -1187,19 +1560,191 @@ export class BrandGroupingService {
     const searchDiagnostics: string[] = []
     const attrs = item.normalizedAttrs
 
-    // 1. If brand catalog was small and completely retrieved into candidates:
+    // 1. If brand catalog was completely retrieved into candidates (including verified 0-product known brands):
     const groupCompleteness = (brandGroup as any).retrievalCompleteness
     if (
       groupCompleteness !== 'insufficient' &&
       groupCompleteness !== 'partial' &&
       brandGroup.candidates.length >= (brandGroup as any).totalBrandProducts &&
-      (brandGroup as any).totalBrandProducts > 0
+      (brandGroup.brandStatus === 'known' || (brandGroup as any).totalBrandProducts > 0)
     ) {
       return {
         isExhaustivelyAbsent: true,
         foundCandidate: null,
         coverage: 'complete',
         searchDiagnostics: ['Entire brand catalog was evaluated; item is exhaustively absent.']
+      }
+    }
+
+    if (this.prefetchedCatalog) {
+      const allCatalogRows = this.prefetchedCatalog.rows
+      if (attrs.brandStatus === 'unknown') {
+        const tokens = this.extractSearchTokens(attrs.productNameEn, attrs.productNameAr)
+        if (tokens.length > 0 && attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
+          const tLower = tokens[0].toLowerCase()
+          const crossRows = allCatalogRows.filter(
+            (r) =>
+              Number(r.each_size_value) === Number(attrs.eachSizeValue) &&
+              (String(r.name_en || '').toLowerCase().includes(tLower) ||
+                String(r.name_ar || '').toLowerCase().includes(tLower))
+          ).slice(0, 20)
+          for (const row of crossRows) {
+            const cand = this.attachPrefetchedImageUrl(this.mapRowToCandidate(row, brandGroup))
+            const packCompat = arePackConfigsStrictlyCompatible({
+              sizeValue1: attrs.eachSizeValue,
+              sizeUnit1: attrs.eachSizeUnit,
+              packCount1: attrs.innerPackCount,
+              sizeValue2: cand.sizeValue,
+              sizeUnit2: cand.sizeUnit,
+              packCount2: cand.packCount
+            })
+            if (packCompat.isCompatible) {
+              return {
+                isExhaustivelyAbsent: false,
+                foundCandidate: cand,
+                coverage: 'complete',
+                searchDiagnostics: [`Discovered matching candidate ${cand.id} via cross-catalog search`]
+              }
+            }
+          }
+        }
+        return {
+          isExhaustivelyAbsent: false,
+          foundCandidate: null,
+          coverage: 'inconclusive',
+          searchDiagnostics: ['Brand is unknown; candidate evaluation cannot exhaustively rule out existing catalog products']
+        }
+      }
+
+      const brandTerms = this.getBrandSearchTerms(brandGroup)
+      const brandRows = this.filterRowsByBrandTerms(allCatalogRows, brandTerms)
+      const brandExclude = [brandGroup.brandNameEn, brandGroup.brandNameAr, brandGroup.brandKey.replace(/_/g, ' ')]
+      const tokens = this.extractSearchTokens(attrs.productNameEn, attrs.productNameAr, brandExclude)
+      const equivSizes =
+        attrs.eachSizeValue !== null
+          ? this.getEquivalentSizeValues(attrs.eachSizeValue, attrs.eachSizeUnit)
+          : []
+      const equivSizeSet = new Set(equivSizes)
+
+      for (const token of tokens.slice(0, 3)) {
+        if (token.length < 3) continue
+        const tLower = token.toLowerCase()
+        const matchingRows = brandRows
+          .filter((r) => {
+            const nameMatch =
+              String(r.name_en || '').toLowerCase().includes(tLower) ||
+              String(r.name_ar || '').toLowerCase().includes(tLower)
+            if (!nameMatch) return false
+            if (equivSizeSet.size > 0 && (r.each_size_value == null || !equivSizeSet.has(Number(r.each_size_value)))) {
+              return false
+            }
+            return true
+          })
+          .slice(0, 15)
+        for (const row of matchingRows) {
+          const cand = this.attachPrefetchedImageUrl(this.mapRowToCandidate(row, brandGroup))
+          const packCompat = arePackConfigsStrictlyCompatible({
+            sizeValue1: attrs.eachSizeValue,
+            sizeUnit1: attrs.eachSizeUnit,
+            packCount1: attrs.innerPackCount,
+            sizeValue2: cand.sizeValue,
+            sizeUnit2: cand.sizeUnit,
+            packCount2: cand.packCount
+          })
+          if (!packCompat.isCompatible) continue
+          if (attrs.fatContent && cand.variant) {
+            const candFat = cand.variant.toLowerCase()
+            if (attrs.fatContent.toLowerCase().includes('full') && candFat.includes('low')) continue
+            if (attrs.fatContent.toLowerCase().includes('low') && candFat.includes('full')) continue
+          }
+          if (attrs.variantOrFlavor && cand.variant) {
+            const vOffer = attrs.variantOrFlavor.toLowerCase()
+            const vCand = cand.variant.toLowerCase()
+            if (!vOffer.includes(vCand) && !vCand.includes(vOffer)) continue
+          }
+          return {
+            isExhaustivelyAbsent: false,
+            foundCandidate: cand,
+            coverage: 'complete',
+            searchDiagnostics: [`Targeted secondary search discovered compatible product ${cand.id}`]
+          }
+        }
+      }
+
+      if (attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
+        const allSizeRows = brandRows.filter(
+          (r) => r.each_size_value != null && equivSizeSet.has(Number(r.each_size_value))
+        )
+        if (allSizeRows.length === 0) {
+          if (!this.prefetchedCatalog.isComplete) {
+            return {
+              isExhaustivelyAbsent: false,
+              foundCandidate: null,
+              coverage: 'inconclusive',
+              searchDiagnostics: ['Prefetched catalog coverage is incomplete; 0-match slice cannot confirm product absence.']
+            }
+          }
+          return {
+            isExhaustivelyAbsent: true,
+            foundCandidate: null,
+            coverage: 'complete',
+            searchDiagnostics: [`Brand has 0 products with size ${attrs.eachSizeValue} ${attrs.eachSizeUnit}`]
+          }
+        }
+        if (allSizeRows.length <= 25) {
+          for (const row of allSizeRows) {
+            const cand = this.attachPrefetchedImageUrl(this.mapRowToCandidate(row, brandGroup))
+            const packCompat = arePackConfigsStrictlyCompatible({
+              sizeValue1: attrs.eachSizeValue,
+              sizeUnit1: attrs.eachSizeUnit,
+              packCount1: attrs.innerPackCount,
+              sizeValue2: cand.sizeValue,
+              sizeUnit2: cand.sizeUnit,
+              packCount2: cand.packCount
+            })
+            if (packCompat.isCompatible) {
+              const candTokens = this.extractSearchTokens(cand.nameEn, cand.nameAr, brandExclude)
+              if (tokens.some((t) => candTokens.includes(t))) {
+                return {
+                  isExhaustivelyAbsent: false,
+                  foundCandidate: cand,
+                  coverage: this.prefetchedCatalog.isComplete ? 'complete' : 'partial',
+                  searchDiagnostics: [`Matched product ${cand.id} among all brand products of this size`]
+                }
+              }
+            }
+          }
+          if (!this.prefetchedCatalog.isComplete) {
+            return {
+              isExhaustivelyAbsent: false,
+              foundCandidate: null,
+              coverage: 'inconclusive',
+              searchDiagnostics: ['Prefetched catalog coverage is incomplete; absence cannot be confirmed from partial rows.']
+            }
+          }
+          return {
+            isExhaustivelyAbsent: true,
+            foundCandidate: null,
+            coverage: 'complete',
+            searchDiagnostics: [`All ${allSizeRows.length} brand products of size ${attrs.eachSizeValue} ${attrs.eachSizeUnit} inspected; none match.`]
+          }
+        }
+      }
+
+      if (!this.prefetchedCatalog.isComplete) {
+        return {
+          isExhaustivelyAbsent: false,
+          foundCandidate: null,
+          coverage: 'inconclusive',
+          searchDiagnostics: ['Prefetched catalog coverage is incomplete (pagination limit or fetch shortfall); product absence cannot be exhaustively verified.']
+        }
+      }
+
+      return {
+        isExhaustivelyAbsent: false,
+        foundCandidate: null,
+        coverage: 'partial',
+        searchDiagnostics: ['Brand catalog contains uninspected candidates outside shortlist; absence cannot be confirmed']
       }
     }
 

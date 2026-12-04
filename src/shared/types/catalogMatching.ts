@@ -281,6 +281,7 @@ export type MatchingRunStatus =
   | 'running'
   | 'paused'
   | 'completed'
+  | 'completed_deterministic_only'
   | 'completed_with_warnings'
   | 'completed_with_failures'
   | 'stopped_budget_cap'
@@ -497,6 +498,26 @@ export interface PersistentVerifiedMatchRecord {
   catalogVersion?: string
 }
 
+export interface FinalizedPublicationPlanEntry {
+  batchOfferKey: string
+  decision: 'existing_product' | 'new_product_group' | 'non_catalog' | 'already_published' | 'deferred'
+  matchedProductId: string | null
+  temporaryId: string | null
+  fallbackFromTemporaryGroup: boolean
+  compatibilityReason: string | null
+}
+
+export interface FinalizedPublicationPlan {
+  planFingerprint: string
+  generatedAt: string
+  eligibleOfferKeys: string[]
+  plannedProductCreationsCount: number
+  reusedExistingProductIds: string[]
+  nonCatalogFallbackCount: number
+  deferredIncompatibleCount: number
+  entriesByOfferKey: Record<string, FinalizedPublicationPlanEntry>
+}
+
 export interface CatalogPublicationPreflightResult {
   ready: boolean
   databaseContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
@@ -520,6 +541,7 @@ export interface CatalogPublicationPreflightResult {
   schemaDependenciesMet: boolean
   schemaWarnings: string[]
   blockingReasons: string[]
+  finalizedPublicationPlan?: FinalizedPublicationPlan | null
   schemaReport?: Record<string, unknown>
   reconciliationSummary?: {
     checkedAt: string
@@ -546,23 +568,64 @@ export interface PublicationPerformanceSummary {
   dbTransactionDurationMs: number
   finalizationDurationMs: number
   totalDurationMs: number
+  productPrepDurationMs?: number
+  offerTxDurationMs?: number
+  commitFinalizationDurationMs?: number
   bucketValidationCount: number
   storageUploadCount: number
   storageDedupReuseCount: number
   storageObjectExistsCount: number
+  imagesUploaded?: number
+  imagesReused?: number
+  totalSqlRoundTrips?: number
+  sqlDurationMs?: number
+  avgMsPerOffer?: number
+  offersPerMinute?: number
+  examinedOffersCount?: number
+  authorizedOffersCount?: number
+  adaptiveMaxConcurrencyReached?: number
+  totalUniqueBytesStaged?: number
   dbReconciliationCallsCount: number
   preflightReused: boolean
 }
 
 export interface PublicationProgressEvent {
   batchId: string
-  stage: 'preflight' | 'storage_staging' | 'db_transaction' | 'finalization' | 'completed'
+  stage:
+    | 'preflight'
+    | 'storage_staging'
+    | 'db_transaction'
+    | 'creating_products'
+    | 'publishing_offers'
+    | 'finalization'
+    | 'completed'
+    | 'failed'
+    | 'unknown_outcome'
   statusText: string
   percent: number
   completedCount?: number
   totalCount?: number
   elapsedMs?: number
+  stageElapsedMs?: number
+  currentItemLabel?: string | null
+  currentPageNumber?: number | null
+  backendConfirmedAt?: string | null
+  outcomeClassification?: 'confirmed_commit' | 'confirmed_rollback' | 'confirmed_not_started' | 'unknown_outcome' | 'in_progress' | null
+  cleanupStatus?: string | null
 }
+
+export interface UnresolvedStorageCleanupObligation {
+  bucket: string
+  objectPaths: string[]
+  error: string
+  recordedAt: string
+}
+
+export type PublicationTransactionOutcome =
+  | 'confirmed_commit'
+  | 'confirmed_rollback'
+  | 'unknown_outcome'
+  | 'confirmed_not_started'
 
 export interface CatalogPublicationResult {
   success: boolean
@@ -570,6 +633,10 @@ export interface CatalogPublicationResult {
   publishOperationId?: string | null
   idempotencyKey?: string | null
   idempotentReplay?: boolean
+  reconciledAfterLostAck?: boolean
+  transactionOutcome?: PublicationTransactionOutcome
+  cleanupStatus?: 'not_needed' | 'cleaned' | 'partial_failed' | 'cleanup_failed' | 'preserved_unknown_outcome' | 'preserved_committed'
+  unresolvedCleanupObligations?: UnresolvedStorageCleanupObligation[]
   noop?: boolean
   createdProductsCount: number
   reusedProductsCount?: number

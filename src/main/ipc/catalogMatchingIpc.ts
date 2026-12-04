@@ -10,6 +10,8 @@
  * - Safe catalog publication (matching:publishApproved)
  */
 
+import fs from 'fs'
+import path from 'path'
 import { ipcMain, BrowserWindow } from 'electron'
 import { sharedBatchOrchestrationService } from '../batch/batchOrchestrationService'
 import { CatalogMatchingOrchestrator } from '../batch/catalogMatchingOrchestrator'
@@ -97,14 +99,8 @@ export function registerCatalogMatchingIpcHandlers(): void {
           ? input.approvedMaxBudgetUsd
           : null
 
-      // Use original batch-level authorization; only require explicit preflight confirmation
-      // when starting standalone without a pre-authorized batch scope.
+      // Fixed $2.50 per-leaflet AI spending policy governs matching automatically without manual cap prompts.
       const effectiveOverallCapUsd = batchOverallCap ?? (input?.approvedByOperator ? explicitCap : null)
-      if (!effectiveOverallCapUsd || effectiveOverallCapUsd <= 0) {
-        throw new Error(
-          'MATCHING_PREFLIGHT_CONFIRMATION_REQUIRED: Batch overall spending authorization is required before dispatching Gemini matching.'
-        )
-      }
 
       const onProgress = buildProgressEmitter(event.sender, input.batchId)
       const databaseContext: DatabaseContext =
@@ -230,7 +226,7 @@ export function registerCatalogMatchingIpcHandlers(): void {
           ? input.approvedMaxBudgetUsd
           : null
       const effectiveCap = batchOverallCap ?? (input.approvedByOperator ? explicitCap : null)
-      const effectiveApproved = Boolean(input.approvedByOperator || batchOverallCap)
+      const effectiveApproved = Boolean(input.approvedByOperator)
       const databaseContext: DatabaseContext =
         process.env.WIFRAN_DEV_UAT_HARNESS === '1'
           ? 'DEVELOPMENT_TEST'
@@ -393,6 +389,11 @@ export function registerCatalogMatchingIpcHandlers(): void {
           }
         }
 
+        const ipcBatchDir = path.join(sharedBatchOrchestrationService.getBatchesBaseDir(), input.batchId)
+        const ipcAttemptJournalPath = fs.existsSync(ipcBatchDir)
+          ? path.join(ipcBatchDir, 'publication-attempt-journal.json')
+          : null
+
         // Read-only preflight inspection: never mutates DB, storage, or journal,
         // and never requires or grants write authorization simply to inspect readiness.
         const preflight = await sharedCatalogPublicationService.assessPublicationPreflight({
@@ -406,7 +407,10 @@ export function registerCatalogMatchingIpcHandlers(): void {
           bucketChecker: storageBucketChecker,
           runDatabaseReconciliation: true,
           readOnlyInspection: true,
-          selectedOfferKeys: input.selectedOfferKeys
+          selectedOfferKeys: input.selectedOfferKeys,
+          approvedUpdateSourceIds: input.approvedUpdateSourceIds,
+          overrideConflictSourceIds: input.overrideConflictSourceIds,
+          attemptJournalPath: ipcAttemptJournalPath
         })
 
         let targetProjectRef = String((preflight.schemaReport as any)?.projectRef || '')
@@ -498,6 +502,7 @@ export function registerCatalogMatchingIpcHandlers(): void {
           overrideConflictSourceIds: input.overrideConflictSourceIds,
           selectedOfferKeys: input.selectedOfferKeys,
           precomputedPreflight: preflight,
+          attemptJournalPath: ipcAttemptJournalPath,
           onProgress: (pubProgress) => {
             try {
               const win = BrowserWindow.fromWebContents(event.sender)

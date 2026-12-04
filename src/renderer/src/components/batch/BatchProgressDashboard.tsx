@@ -57,6 +57,9 @@ export function BatchProgressDashboard({
   const [authResumeExpandedScope, setAuthResumeExpandedScope] = useState(false);
   const [isTraceOpen, setIsTraceOpen] = useState(false);
   const [activeExtractionSeconds, setActiveExtractionSeconds] = useState(0);
+  const [isRecoveringDeterministic, setIsRecoveringDeterministic] = useState(false);
+  const [isReconcilingSplit, setIsReconcilingSplit] = useState(false);
+  const [deterministicRecoveryReport, setDeterministicRecoveryReport] = useState<string | null>(null);
 
   // Tracks the batch ID for which initial default selection has been established
   const initializedBatchIdRef = useRef<string | null>(null);
@@ -533,7 +536,7 @@ export function BatchProgressDashboard({
             <div className="font-bold text-white flex items-center gap-2">
               <span>⚡</span>
               <span>
-                Step 2 — Authorized Scope ({manifest.leaflets.length} Leaflet(s) • {totals.totalPages} Page(s) • Cap ${maxAuthorizedCapUsd} USD)
+                Step 2 — Authorized Scope ({manifest.leaflets.length} Leaflet(s) • {totals.totalPages} Page(s) • Fixed max $2.50 / leaflet)
               </span>
             </div>
             <p className="text-slate-400 text-[11px] mt-0.5">
@@ -708,10 +711,7 @@ export function BatchProgressDashboard({
           <p className="text-base font-bold text-cyan-400 mt-0.5 font-mono">${totals.totalCostUsd.toFixed(4)}</p>
           {typeof manifest.costSummary?.totalApiCalls === 'number' && (
             <p className="text-[10px] text-slate-400 mt-0.5 font-mono">
-              {manifest.costSummary.totalApiCalls} call(s)
-              {isRunning
-                ? ` • Rem cap $${Math.max(0, Number(maxAuthorizedCapUsd) - totals.totalCostUsd).toFixed(4)}`
-                : ''}
+              {manifest.costSummary.totalApiCalls} call(s) · Fixed max $2.50 / leaflet
             </p>
           )}
         </div>
@@ -719,11 +719,84 @@ export function BatchProgressDashboard({
 
       {/* Prominent Post-Run / Reopened Extraction Cost Summary */}
       {!isPreStart && manifest.costSummary && (
-        <ExtractionCostSummaryCard
-          costSummary={manifest.costSummary}
-          batchStatus={manifest.status}
-          manifest={manifest}
-        />
+        <div className="space-y-3">
+          <ExtractionCostSummaryCard
+            costSummary={manifest.costSummary}
+            batchStatus={manifest.status}
+            manifest={manifest}
+          />
+          {!isRunning && (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 text-xs space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-slate-300">
+                  <strong>Per-Leaflet AI Limit:</strong>{' '}
+                  <span className="font-mono text-emerald-300">Fixed maximum $2.50 / leaflet</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(manifest.parentBatchId || (manifest.splitHistory && manifest.splitHistory.length > 0)) && (
+                    <button
+                      type="button"
+                      disabled={isReconcilingSplit || !window.wifranExtractor?.batch?.reconcileSplitPair}
+                      onClick={async () => {
+                        setIsReconcilingSplit(true);
+                        setError(null);
+                        try {
+                          const targetParent = manifest.parentBatchId || batchId;
+                          const targetChild = manifest.parentBatchId
+                            ? batchId
+                            : manifest.splitHistory?.[manifest.splitHistory.length - 1]?.splitBatchId;
+                          if (!targetChild) return;
+                          const recRes = await window.wifranExtractor.batch.reconcileSplitPair({
+                            parentBatchId: targetParent,
+                            childBatchId: targetChild
+                          });
+                          setManifest(manifest.parentBatchId ? recRes.childManifest : recRes.parentManifest);
+                          setDeterministicRecoveryReport(
+                            `Split pair reconciled ($0 paid API): deduped ${recRes.ledgerReconciliation.dedupedArchiveMirrorsCount} archive mirror(s), parent $${recRes.parentManifest.totals.totalCostUsd.toFixed(4)} / child $${recRes.childManifest.totals.totalCostUsd.toFixed(4)}.`
+                          );
+                        } catch (err: any) {
+                          setError(err.message);
+                        } finally {
+                          setIsReconcilingSplit(false);
+                        }
+                      }}
+                      className="px-2.5 py-1 bg-cyan-900/60 hover:bg-cyan-800/70 border border-cyan-700 text-cyan-200 rounded text-[11px] font-semibold disabled:opacity-40"
+                    >
+                      {isReconcilingSplit ? 'Reconciling...' : 'Reconcile Split Ledger ($0)'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isRecoveringDeterministic || !window.wifranExtractor?.batch?.runDeterministicBatchRecovery}
+                    onClick={async () => {
+                      setIsRecoveringDeterministic(true);
+                      setError(null);
+                      try {
+                        const res = await window.wifranExtractor.batch.runDeterministicBatchRecovery({ batchId });
+                        setManifest(res.manifest);
+                        setDeterministicRecoveryReport(
+                          `Deterministic Recovery ($0 paid API): ${res.triageSummary.readyCount} Ready, ${res.triageSummary.needsReviewCount} Needs Review, ${res.triageSummary.blockedCount} Blocked, ${res.triageSummary.deferredCount} Deferred (cleared ${res.clearedStaleBlockingErrorsCount} stale blockers). Est. paid AI matching: $${res.matchingRequirement.estimatedCostMaxUsd.toFixed(4)} (${res.matchingRequirement.unresolvedOffersRequiringAiCount} offers).`
+                        );
+                      } catch (err: any) {
+                        setError(err.message);
+                      } finally {
+                        setIsRecoveringDeterministic(false);
+                      }
+                    }}
+                    className="px-2.5 py-1 bg-emerald-900/60 hover:bg-emerald-800/70 border border-emerald-700 text-emerald-200 rounded text-[11px] font-semibold disabled:opacity-40"
+                  >
+                    {isRecoveringDeterministic ? 'Recovering...' : 'Deterministic Recovery ($0)'}
+                  </button>
+                </div>
+              </div>
+              {deterministicRecoveryReport && (
+                <div className="p-2 rounded bg-emerald-950/50 border border-emerald-800/60 text-emerald-200 text-[11px]">
+                  {deterministicRecoveryReport}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       {/* Per-Leaflet Selection and Queue Table */}

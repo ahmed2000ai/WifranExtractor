@@ -14,6 +14,8 @@
  * - Catches contradictory quantity/pack fields even on operator-modified offers.
  */
 
+import { parseAdditiveBonusExpression } from './unitEquivalence'
+
 export interface QuantityConsistencyResult {
   isValid: boolean
   code?: 'CONTRADICTORY_QUANTITY_FIELDS' | 'CONTRADICTORY_MULTIPACK_SEMANTICS'
@@ -125,11 +127,23 @@ export function validateOfferQuantityConsistency(offer: {
   }
 
   // 3. Arithmetic consistency check: inner_pack_count * eachBase must match totalBase (within 5% margin)
+  // Also allow explicit same-dimension additive bonus (e.g. "2x1.5L+500ml" => 2*1500 + 500 = 3500ml)
   const expectedTotal = innerPack * eachBase
   const diff = Math.abs(expectedTotal - totalBase)
   const maxVal = Math.max(expectedTotal, totalBase)
 
   if (maxVal > 0 && diff / maxVal > 0.05) {
+    const rawBonusText = [
+      offer.sizeOrWeight,
+      anyOffer.free_units_text,
+      anyOffer.canonical?.reconciled_v3?.source_card?.raw_text?.size_text
+    ]
+      .filter(Boolean)
+      .join(' ')
+    const additive = parseAdditiveBonusExpression(rawBonusText)
+    if (additive && Math.abs(expectedTotal + additive.bonusBaseValue - totalBase) / Math.max(totalBase, 1) <= 0.05) {
+      return { isValid: true }
+    }
     return {
       isValid: false,
       code: 'CONTRADICTORY_QUANTITY_FIELDS',

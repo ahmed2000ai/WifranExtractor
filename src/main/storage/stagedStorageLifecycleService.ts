@@ -23,7 +23,7 @@ export interface StorageLifecycleAdapter {
     objectPath: string
     buffer: Buffer
     contentType: string
-  }) => Promise<{ error?: string | null }>
+  }) => Promise<{ error?: string | null; alreadyExists?: boolean }>
   deleteObjects: (bucket: string, objectPaths: string[]) => Promise<{ error?: string | null }>
   getPublicUrl: (bucket: string, objectPath: string) => string
 }
@@ -75,8 +75,8 @@ export function createGuardedStorageAdapter(context: DatabaseContext): StorageLi
         contentType,
         upsert: false
       })
-      if (error && /already exists|duplicate/i.test(error.message || '')) {
-        return { error: null }
+      if (error && /already exists|duplicate|409/i.test(error.message || '')) {
+        return { error: null, alreadyExists: true }
       }
       return { error: error ? error.message : null }
     },
@@ -127,6 +127,9 @@ export function createInMemoryStorageAdapter(
       storedObjects.has(`${bucket}/${objectPath.replace(/^\/+/, '')}`),
     uploadObject: async ({ bucket, objectPath, buffer, contentType }) => {
       const key = `${bucket}/${objectPath.replace(/^\/+/, '')}`
+      if (storedObjects.has(key)) {
+        return { error: null, alreadyExists: true }
+      }
       storedObjects.set(key, { buffer: Buffer.from(buffer), contentType })
       return { error: null }
     },
@@ -158,6 +161,7 @@ export interface StorageRetryOptions {
   maxRetries?: number
   baseDelayMs?: number
   sleep?: (ms: number) => Promise<void>
+  onTransientError?: (err: unknown, attempt: number) => void
 }
 
 export function isTransientStorageError(errorOrMessage: unknown): boolean {
@@ -220,6 +224,7 @@ export async function withStorageTransientRetry<T>(
       if (!isTransientStorageError(err) || attempt >= maxRetries) {
         throw err
       }
+      options?.onTransientError?.(err, attempt)
       const delayMs = baseDelayMs * Math.pow(2, attempt)
       if (delayMs > 0) {
         await sleep(delayMs)
@@ -237,6 +242,8 @@ export async function stageContentAddressedUpload(params: {
   scopePrefix: 'offers' | 'products'
   extension?: string
   contentType?: string
+  precomputedSha256?: string
+  skipObjectExistsCheck?: boolean
   retryOptions?: StorageRetryOptions
 }): Promise<StagedUploadOutcome | null> {
   let buf: Buffer | null = params.buffer || null
@@ -246,7 +253,8 @@ export async function stageContentAddressedUpload(params: {
   }
   if (!buf || buf.length === 0) return null
 
-  const contentSha256 = crypto.createHash('sha256').update(buf).digest('hex')
+  const contentSha256 =
+    params.precomputedSha256 || crypto.createHash('sha256').update(buf).digest('hex')
   const ext = params.extension || (params.localFilePath?.split('.').pop() || 'webp')
   const objectPath = buildContentAddressedStoragePath({
     scopePrefix: params.scopePrefix,
@@ -272,12 +280,14 @@ export async function stageContentAddressedUpload(params: {
     contentType
   })
 
-  const alreadyExists = await withStorageTransientRetry(
-    () => params.adapter.objectExists(params.bucket, objectPath),
-    params.retryOptions
-  )
-  if (alreadyExists) {
-    return makeReusedOutcome()
+  if (!params.skipObjectExistsCheck) {
+    const alreadyExists = await withStorageTransientRetry(
+      () => params.adapter.objectExists(params.bucket, objectPath),
+      params.retryOptions
+    )
+    if (alreadyExists) {
+      return makeReusedOutcome()
+    }
   }
 
   const maxRetries = Math.min(
@@ -297,6 +307,9 @@ export async function stageContentAddressedUpload(params: {
         contentType
       })
       if (!uploadRes.error) {
+        if (uploadRes.alreadyExists) {
+          return makeReusedOutcome()
+        }
         return {
           bucket: params.bucket,
           objectPath,
@@ -309,6 +322,9 @@ export async function stageContentAddressedUpload(params: {
         }
       }
       errMsg = uploadRes.error
+      if (/already exists|resource already exists|duplicate|409/i.test(errMsg)) {
+        return makeReusedOutcome()
+      }
     } catch (uploadErr: unknown) {
       errMsg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr)
     }
@@ -316,6 +332,7 @@ export async function stageContentAddressedUpload(params: {
     if (!isTransientStorageError(errMsg) || attempt >= maxRetries) {
       throw new Error(`STORAGE_STAGED_UPLOAD_FAILED: ${errMsg}`)
     }
+    params.retryOptions?.onTransientError?.(errMsg, attempt)
 
     const delayMs = baseDelayMs * Math.pow(2, attempt)
     if (delayMs > 0) {

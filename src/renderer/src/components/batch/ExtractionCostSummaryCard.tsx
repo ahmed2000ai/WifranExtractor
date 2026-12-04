@@ -45,39 +45,14 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
     avgCostPerCompletedPageUsd,
     priorSessionsCostUsd,
     latestSessionCostUsd,
-    maxAuthorizedSpendingUsd,
-    overallBudgetRemainingUsd,
-    overallBudgetReservedOrUncertainUsd = 0,
-    overallPreventedRequestsCount = 0,
-    overallBudgetExhausted = false,
-    auxiliaryAiBudgetUsd = 0.10,
-    auxiliaryAiSpentUsd = 0,
-    auxiliaryAiReservedOrUncertainUsd = 0,
-    auxiliaryAiRemainingUsd = Math.max(0, 0.10 - (auxiliaryAiSpentUsd || 0) - (auxiliaryAiReservedOrUncertainUsd || 0)),
-    auxiliaryAiPreventedRequestsCount = 0,
-    auxiliaryAiBudgetExhausted = false,
+    leafletCapUsd = 2.5,
+    perLeafletBudgets = [],
     auxiliaryAiLedgerIntegrityValid = true,
-    matchingAiBudgetUsd = 0.50,
-    matchingAiSpentUsd = categoryBreakdown?.catalog_matching || 0,
-    matchingAiReservedOrUncertainUsd = 0,
-    matchingAiRemainingUsd = Math.max(0, 0.50 - (matchingAiSpentUsd || 0) - (matchingAiReservedOrUncertainUsd || 0)),
-    matchingAiPreventedRequestsCount = 0,
-    matchingAiBudgetExhausted = false,
-    lastCapStopReason = null,
     perLeaflet,
     perPage = [],
     measurementNote
   } = costSummary;
 
-  const overallBudgetUsd = maxAuthorizedSpendingUsd ?? null;
-  const overallMeasuredUsd = totalMeasuredCostUsd;
-  const overallReservedOrUncertainUsd = overallBudgetReservedOrUncertainUsd || 0;
-  const overallRemainingUsd =
-    overallBudgetRemainingUsd !== undefined
-      ? overallBudgetRemainingUsd
-      : overallBudgetUsd != null
-        ? Math.max(0, overallBudgetUsd - overallMeasuredUsd - overallReservedOrUncertainUsd)
-        : null;
   const isFailedOrCancelled =
     batchStatus === 'failed' || batchStatus === 'cancelled' || batchStatus === 'completed_with_errors';
 
@@ -311,11 +286,9 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
               <strong className="text-cyan-300">{formatUsd4(latestSessionCostUsd)}</strong>
             </span>
           )}
-          {typeof maxAuthorizedSpendingUsd === 'number' && maxAuthorizedSpendingUsd > 0 && (
-            <span>
-              Max Authorized Cap: <strong className="text-amber-300">{formatUsd4(maxAuthorizedSpendingUsd)}</strong>
-            </span>
-          )}
+          <span>
+            Per-Leaflet Fixed Maximum: <strong className="text-emerald-300">${leafletCapUsd.toFixed(2)} USD</strong>
+          </span>
         </div>
       </div>
 
@@ -486,158 +459,112 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
         </div>
       )}
 
-      {/* Three Independent Non-Additive Budget Cap Strips */}
-      <div className="space-y-2.5">
-        {/* Overall Batch Authorized Cap */}
+      {/* Fixed $2.50 Per-Leaflet AI Allowance Display */}
+      <div className="space-y-2">
         <div className="rounded-lg border border-indigo-800/70 bg-slate-900/80 px-3 py-2.5 text-[11px]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold uppercase tracking-wide text-indigo-200">
-                Overall Batch Spending Cap
-              </span>
-              <span
-                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                  overallBudgetExhausted
-                    ? 'bg-rose-950/80 text-rose-300 border border-rose-700/70'
-                    : overallBudgetUsd != null
-                      ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/60'
-                      : 'bg-slate-800 text-slate-300 border border-slate-700'
-                }`}
-              >
-                {overallBudgetUsd == null ? 'Uncapped / Legacy' : overallBudgetExhausted ? 'Cap Reached' : 'Within Overall Cap'}
-              </span>
-            </div>
-            <span className="text-[10px] text-slate-400">
-              Governs ALL stages combined (Primary B1 + Auxiliary AI + Product Matching)
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <span className="font-semibold uppercase tracking-wide text-indigo-200">
+              Per-Leaflet AI Allowance (All Stages Combined)
+            </span>
+            <span className="text-[10px] font-mono text-emerald-300 font-semibold">
+              Fixed maximum: ${leafletCapUsd.toFixed(2)} / leaflet
             </span>
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mt-2 font-mono">
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Authorized Cap</div>
-              <div className="font-bold text-slate-100">
-                {overallBudgetUsd != null ? formatUsd4(overallBudgetUsd) : '—'}
+          {(() => {
+            const rows =
+              perLeafletBudgets.length > 0
+                ? perLeafletBudgets.map((b, idx) => ({
+                    key: b.leafletId || b.documentId || `lf_${idx}`,
+                    label:
+                      perLeaflet.find((pl) => pl.leafletId === b.leafletId)?.fileName ||
+                      b.leafletId ||
+                      b.documentId ||
+                      'Leaflet',
+                    measuredUsd: b.measuredUsd,
+                    reservedOrUncertainUsd: b.reservedUsd + b.uncertainExposureUsd,
+                    remainingUsd: b.remainingUsd,
+                    capUsd: b.capUsd,
+                    exhausted: b.exhausted,
+                    integrityError: b.ledgerIntegrityValid ? null : b.ledgerIntegrityError
+                  }))
+                : perLeaflet.map((lf) => {
+                    const exp = (lf.reservedUsd ?? 0) + (lf.uncertainExposureUsd ?? 0);
+                    return {
+                      key: lf.leafletId,
+                      label: lf.fileName || lf.leafletId,
+                      measuredUsd: lf.measuredCostUsd,
+                      reservedOrUncertainUsd: exp,
+                      remainingUsd:
+                        lf.remainingUsd ?? Math.max(0, leafletCapUsd - lf.measuredCostUsd - exp),
+                      capUsd: lf.capUsd ?? leafletCapUsd,
+                      exhausted:
+                        lf.exhausted ?? leafletCapUsd - lf.measuredCostUsd - exp <= 1e-9,
+                      integrityError: null as string | null
+                    };
+                  });
+            if (rows.length === 0) {
+              return (
+                <div className="text-[11px] text-slate-400">
+                  Measured Batch Total: <strong className="text-cyan-300 font-mono">{formatUsd4(totalMeasuredCostUsd)}</strong> · Fixed maximum: ${leafletCapUsd.toFixed(2)} / leaflet
+                </div>
+              );
+            }
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {rows.map((row) => (
+                  <div
+                    key={row.key}
+                    className={`rounded-md border px-2.5 py-2 space-y-1.5 ${
+                      row.exhausted
+                        ? 'border-rose-700/70 bg-rose-950/25'
+                        : 'border-slate-800 bg-slate-950/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-200 truncate" title={row.label}>
+                        {row.label}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                          row.exhausted
+                            ? 'bg-rose-950/80 text-rose-300 border border-rose-700/70'
+                            : 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/60'
+                        }`}
+                      >
+                        {row.exhausted ? 'Limit Reached ($2.50)' : 'Within $2.50 Limit'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
+                      <div>
+                        <div className="text-[10px] font-sans text-slate-400">Measured AI cost</div>
+                        <div className="font-bold text-cyan-300">{formatUsd4(row.measuredUsd)}</div>
+                      </div>
+                      {row.reservedOrUncertainUsd > 0 && (
+                        <div>
+                          <div className="text-[10px] font-sans text-slate-400">Reserved / unconfirmed exposure</div>
+                          <div className="font-bold text-orange-300">{formatUsd4(row.reservedOrUncertainUsd)}</div>
+                        </div>
+                      )}
+                      <div>
+                        <div className="text-[10px] font-sans text-slate-400">Remaining allowance</div>
+                        <div className={`font-bold ${row.exhausted ? 'text-rose-300' : 'text-emerald-300'}`}>
+                          {formatUsd4(row.remainingUsd)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] font-sans text-slate-400">Fixed maximum</div>
+                        <div className="font-bold text-slate-200">${row.capUsd.toFixed(2)}</div>
+                      </div>
+                    </div>
+                    {row.integrityError && (
+                      <div className="text-[10px] text-rose-300 font-semibold">{row.integrityError}</div>
+                    )}
+                  </div>
+                ))}
               </div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Total Measured</div>
-              <div className="font-bold text-cyan-300">{formatUsd4(overallMeasuredUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Reserved / Uncertain</div>
-              <div className="font-bold text-orange-300">{formatUsd4(overallReservedOrUncertainUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Overall Remaining</div>
-              <div className={`font-bold ${overallBudgetExhausted ? 'text-rose-300' : 'text-emerald-300'}`}>
-                {overallRemainingUsd != null ? formatUsd4(overallRemainingUsd) : '—'}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Prevented by Cap</div>
-              <div className="font-bold text-slate-200">{overallPreventedRequestsCount} request(s)</div>
-            </div>
-          </div>
+            );
+          })()}
         </div>
-
-        {/* Auxiliary AI Budget Cap Strip (Subset of Total Gemini API Cost — Non-Additive) */}
-        <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2.5 text-[11px]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold uppercase tracking-wide text-slate-300">
-                Auxiliary AI Budget (Subset of Total API Cost)
-              </span>
-              <span
-                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                  auxiliaryAiBudgetExhausted
-                    ? 'bg-rose-950/80 text-rose-300 border border-rose-700/70'
-                    : 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/60'
-                }`}
-              >
-                {auxiliaryAiBudgetExhausted ? 'Exhausted' : 'Within Cap'}
-              </span>
-            </div>
-            <span className="text-[10px] text-slate-400">
-              Excludes primary B1 page extraction (attempt 1) &amp; product matching; includes retries, B2/recovery &amp; metadata vision
-            </span>
-          </div>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mt-2 font-mono">
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Auxiliary AI Budget</div>
-              <div className="font-bold text-slate-200">{formatUsd4(auxiliaryAiBudgetUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Measured Expenditure</div>
-              <div className="font-bold text-amber-300">{formatUsd4(auxiliaryAiSpentUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Reserved / Uncertain</div>
-              <div className="font-bold text-orange-300">{formatUsd4(auxiliaryAiReservedOrUncertainUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Remaining Allowance</div>
-              <div className={`font-bold ${auxiliaryAiBudgetExhausted ? 'text-rose-300' : 'text-emerald-300'}`}>
-                {formatUsd4(auxiliaryAiRemainingUsd)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Prevented by Cap</div>
-              <div className="font-bold text-slate-200">{auxiliaryAiPreventedRequestsCount} request(s)</div>
-            </div>
-          </div>
-        </div>
-
-        {/* Product Matching Budget Cap Strip (Independent Subset of Total API Cost — Non-Additive) */}
-        <div className="rounded-lg border border-cyan-900/60 bg-slate-900/70 px-3 py-2.5 text-[11px]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold uppercase tracking-wide text-cyan-200">
-                Product Matching Budget (Separate $0.50 Sub-Cap)
-              </span>
-              <span
-                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                  matchingAiBudgetExhausted
-                    ? 'bg-rose-950/80 text-rose-300 border border-rose-700/70'
-                    : 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/60'
-                }`}
-              >
-                {matchingAiBudgetExhausted ? 'Exhausted' : 'Within Cap'}
-              </span>
-            </div>
-            <span className="text-[10px] text-slate-400">
-              Covers AI product matching, retries &amp; fallbacks; independent from Auxiliary AI cap
-            </span>
-          </div>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 mt-2 font-mono">
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Product Matching Cap</div>
-              <div className="font-bold text-slate-200">{formatUsd4(matchingAiBudgetUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Measured Expenditure</div>
-              <div className="font-bold text-cyan-300">{formatUsd4(matchingAiSpentUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Reserved / Uncertain</div>
-              <div className="font-bold text-orange-300">{formatUsd4(matchingAiReservedOrUncertainUsd)}</div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Remaining Allowance</div>
-              <div className={`font-bold ${matchingAiBudgetExhausted ? 'text-rose-300' : 'text-emerald-300'}`}>
-                {formatUsd4(matchingAiRemainingUsd)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-400">Prevented by Cap</div>
-              <div className="font-bold text-slate-200">{matchingAiPreventedRequestsCount} request(s)</div>
-            </div>
-          </div>
-        </div>
-
-        {lastCapStopReason && (
-          <div className="px-3 py-2 rounded-lg bg-amber-950/50 border border-amber-700/70 text-[11px] text-amber-200 font-mono">
-            Latest Cap Stop Reason: {lastCapStopReason}
-          </div>
-        )}
         {!auxiliaryAiLedgerIntegrityValid && (
           <div className="mt-1 text-[10px] text-rose-300 font-semibold">
             ⚠ Cost ledger integrity check failed — supplementary AI dispatches are blocked to prevent uncounted spend.
@@ -671,28 +598,38 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
                 <th className="py-1.5 px-3 font-semibold text-right">Pages</th>
                 <th className="py-1.5 px-3 font-semibold text-right">Offers</th>
                 <th className="py-1.5 px-3 font-semibold text-right">Calls (Fail)</th>
-                <th className="py-1.5 px-3 font-semibold text-right">Measured Cost</th>
+                <th className="py-1.5 px-3 font-semibold text-right">Measured AI cost</th>
+                <th className="py-1.5 px-3 font-semibold text-right">Remaining ($2.50 max)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70 bg-slate-950/60 text-slate-300">
-              {perLeaflet.map((lf) => (
-                <tr key={lf.leafletId}>
-                  <td className="py-1.5 px-3 truncate max-w-xs" title={lf.fileName}>
-                    {lf.fileName || lf.leafletId}
-                  </td>
-                  <td className="py-1.5 px-3 text-right font-mono">
-                    {lf.pagesCompleted}/{lf.pagesAttempted}
-                  </td>
-                  <td className="py-1.5 px-3 text-right font-mono">{lf.offersExtracted}</td>
-                  <td className="py-1.5 px-3 text-right font-mono">
-                    {lf.apiCallsCount} ({lf.failedOrRetriedCallsCount})
-                  </td>
-                  <td className="py-1.5 px-3 text-right font-mono text-cyan-300">
-                    {formatUsd4(lf.measuredCostUsd)}
-                    {lf.unknownCostCallsCount > 0 ? ` (+${lf.unknownCostCallsCount} unconfirmed)` : ''}
-                  </td>
-                </tr>
-              ))}
+              {perLeaflet.map((lf) => {
+                const exp = (lf.reservedUsd ?? 0) + (lf.uncertainExposureUsd ?? 0);
+                const rem =
+                  lf.remainingUsd ??
+                  Math.max(0, leafletCapUsd - lf.measuredCostUsd - exp);
+                return (
+                  <tr key={lf.leafletId}>
+                    <td className="py-1.5 px-3 truncate max-w-xs" title={lf.fileName}>
+                      {lf.fileName || lf.leafletId}
+                    </td>
+                    <td className="py-1.5 px-3 text-right font-mono">
+                      {lf.pagesCompleted}/{lf.pagesAttempted}
+                    </td>
+                    <td className="py-1.5 px-3 text-right font-mono">{lf.offersExtracted}</td>
+                    <td className="py-1.5 px-3 text-right font-mono">
+                      {lf.apiCallsCount} ({lf.failedOrRetriedCallsCount})
+                    </td>
+                    <td className="py-1.5 px-3 text-right font-mono text-cyan-300">
+                      {formatUsd4(lf.measuredCostUsd)}
+                      {exp > 0 ? ` (+$${exp.toFixed(4)} exp)` : ''}
+                    </td>
+                    <td className={`py-1.5 px-3 text-right font-mono ${rem <= 1e-9 ? 'text-rose-300' : 'text-emerald-300'}`}>
+                      {formatUsd4(rem)}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

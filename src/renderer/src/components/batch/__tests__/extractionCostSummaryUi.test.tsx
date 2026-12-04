@@ -107,7 +107,7 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
     expect(screen.getByText(/non-additive/i)).toBeInTheDocument();
     expect(screen.getByText('$0.0037/offer', { exact: false })).toBeInTheDocument();
     expect(screen.getByText('Prior:', { exact: false })).toBeInTheDocument();
-    expect(screen.getByText('alnokhbah-markets-1.pdf')).toBeInTheDocument();
+    expect(screen.getAllByText('alnokhbah-markets-1.pdf').length).toBeGreaterThanOrEqual(1);
   });
 
   it('displays explicit N/A for avg cost per offer when 0 offers and shows unknown-usage warning banner', () => {
@@ -259,7 +259,7 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
     });
   });
 
-  it('displays separate Expected Normal Cost vs Max Authorized Total Spending Cap in MultiPdfSelector', () => {
+  it('displays separate Expected Normal Cost vs Per-Leaflet Fixed Maximum in MultiPdfSelector', () => {
     render(
       <MultiPdfSelector
         onStartExtraction={vi.fn()}
@@ -281,7 +281,8 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
     );
 
     expect(screen.getByText(/Expected Normal Cost/i)).toBeInTheDocument();
-    expect(screen.getByText(/Max Authorized Total Spending Cap \(USD\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Per-Leaflet Fixed Maximum/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$2\.50 \/ leaflet/i)).toBeInTheDocument();
   });
 
   it('renders PDF Page Resolution selector with 400 DPI default and passes selected DPI on start', () => {

@@ -108,38 +108,6 @@ export class HybridCostLatencyGovernor {
       return { allowed: false, reason: this.budgetStopReason };
     }
 
-    const estCost = PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd;
-    const p0Reserve =
-      options.priority === 'P1'
-        ? options.remainingPendingP0Count * estCost
-        : 0;
-    const unconfirmedReserve =
-      this.outcomeUnknownRequests * PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd;
-
-    const currentPageSpend =
-      this.pageCostUsd + this.cropCostUsd + this.pageContextCostUsd + this.p2AuditCostUsd;
-    if (currentPageSpend + estCost + p0Reserve + unconfirmedReserve > this.policy.maxSpendUsdPerPage) {
-      const reason =
-        options.priority === 'P1' && currentPageSpend + estCost <= this.policy.maxSpendUsdPerPage
-          ? 'P0_PRIORITY_RESERVE_ONLY'
-          : `PAGE_SPEND_CAP_REACHED (${currentPageSpend.toFixed(6)}/${this.policy.maxSpendUsdPerPage})`;
-      if (reason.startsWith('PAGE_SPEND_CAP')) {
-        this.markStopped(reason);
-      }
-      return { allowed: false, reason };
-    }
-
-    if (this.jobCostUsd + estCost + p0Reserve + unconfirmedReserve > this.policy.maxSpendUsdPerJob) {
-      const reason =
-        options.priority === 'P1' && this.jobCostUsd + estCost <= this.policy.maxSpendUsdPerJob
-          ? 'P0_PRIORITY_RESERVE_ONLY'
-          : `JOB_SPEND_CAP_REACHED (${this.jobCostUsd.toFixed(6)}/${this.policy.maxSpendUsdPerJob})`;
-      if (reason.startsWith('JOB_SPEND_CAP')) {
-        this.markStopped(reason);
-      }
-      return { allowed: false, reason };
-    }
-
     const totalMs =
       this.pageLatencyMs + this.cropLatencyMs + this.pageContextLatencyMs + this.p2AuditLatencyMs;
     if (totalMs + PILOT_005E_TELEMETRY_BASELINE.meanCropLatencyMs > this.policy.maxPagePlusCropLatencyMs) {
@@ -160,17 +128,6 @@ export class HybridCostLatencyGovernor {
     if (this.jobRequests + 1 > this.policy.maxRequestsPerJob) {
       return { allowed: false, reason: `MAX_REQUESTS_PER_JOB_REACHED (${this.policy.maxRequestsPerJob})` };
     }
-    const estCost = PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd;
-    const unconfirmedReserve =
-      this.outcomeUnknownRequests * PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd;
-    const currentPageSpend =
-      this.pageCostUsd + this.cropCostUsd + this.pageContextCostUsd + this.p2AuditCostUsd;
-    if (currentPageSpend + estCost + unconfirmedReserve > this.policy.maxSpendUsdPerPage) {
-      return { allowed: false, reason: 'PAGE_SPEND_CAP_REACHED_BEFORE_P2_AUDIT' };
-    }
-    if (this.jobCostUsd + estCost + unconfirmedReserve > this.policy.maxSpendUsdPerJob) {
-      return { allowed: false, reason: 'JOB_SPEND_CAP_REACHED_BEFORE_P2_AUDIT' };
-    }
     return { allowed: true, reason: null };
   }
 
@@ -178,18 +135,6 @@ export class HybridCostLatencyGovernor {
     if (isCached) return { allowed: true, reason: null };
     if (this.jobRequests + 1 > this.policy.maxRequestsPerJob) {
       this.markStopped(`MAX_REQUESTS_PER_JOB_REACHED (${this.policy.maxRequestsPerJob})`);
-      return { allowed: false, reason: this.budgetStopReason };
-    }
-    const unconfirmedReserve =
-      this.outcomeUnknownRequests * PILOT_005E_TELEMETRY_BASELINE.meanPageCostUsd;
-    const currentPageSpend =
-      this.pageCostUsd + this.cropCostUsd + this.pageContextCostUsd + this.p2AuditCostUsd;
-    if (currentPageSpend + PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd + unconfirmedReserve > this.policy.maxSpendUsdPerPage) {
-      this.markStopped('PAGE_SPEND_CAP_REACHED_BEFORE_CONTEXT');
-      return { allowed: false, reason: this.budgetStopReason };
-    }
-    if (this.jobCostUsd + PILOT_005E_TELEMETRY_BASELINE.meanCropCostUsd + unconfirmedReserve > this.policy.maxSpendUsdPerJob) {
-      this.markStopped('JOB_SPEND_CAP_REACHED_BEFORE_CONTEXT');
       return { allowed: false, reason: this.budgetStopReason };
     }
     return { allowed: true, reason: null };

@@ -302,9 +302,27 @@ export function classifyOfferReviewTriage(params: {
 
   // Proposal / identity state checks
   if (!proposal) {
-    reviewReasons.push('Catalog matching has not run or no proposal exists yet.')
+    const isAssortmentOutcome =
+      assessment.category === 'unsplit_assortment' || assessment.assortmentStatus === 'multiple_variants'
+    const isAutoApprovedPendingMatching =
+      metadataAccepted &&
+      assessment.isSafeForNonCatalogPublication &&
+      hardQuarantines.length === 0 &&
+      blockingReasons.length === 0
+    if (isAutoApprovedPendingMatching) {
+      informationalNotices.push(
+        isAssortmentOutcome
+          ? 'Assortment offer awaiting catalog matching; eligible for Ready non-catalog fallback.'
+          : 'Awaiting catalog matching; commercially valid for Ready non-catalog fallback or deterministic matching.'
+      )
+    } else if (approval?.decision !== 'approved') {
+      reviewReasons.push(
+        assessment.unresolvedReason || 'Catalog matching has not run or no proposal exists yet.'
+      )
+    }
   } else if (proposal.decision === 'unresolved') {
     const isAssortmentOutcome = assessment.category === 'unsplit_assortment' || assessment.assortmentStatus === 'multiple_variants'
+    const isNonGroceryDomain = assessment.itemDomain !== 'grocery'
     const hasBrandConflictIssue = Boolean(
       proposal.validationIssues?.some((i) => /CONFLICTING_BRAND|BRAND_CONFLICT/i.test(String(i.code)))
     )
@@ -312,7 +330,7 @@ export function classifyOfferReviewTriage(params: {
       hasBrandConflictIssue ||
         proposal.validationIssues?.some(
           (i) =>
-            i.code === 'PACKAGING_SEMANTICS_AMBIGUOUS' ||
+            (!isNonGroceryDomain && i.code === 'PACKAGING_SEMANTICS_AMBIGUOUS') ||
             i.code === 'AMBIGUOUS_UNSPECIFIED_MARINADE_OR_FLAVOR' ||
             (!isAssortmentOutcome && (i.code === 'MULTI_OPTION_SLASH_TITLE' || i.code === 'MULTI_BRAND_ASSORTMENT'))
         )
@@ -455,7 +473,9 @@ export function classifyOfferReviewTriage(params: {
     blockingReasons.length === 0 &&
     combinedQuarantines.length === 0 &&
     proposal?.decision === 'existing' &&
-    Boolean(proposal?.matchedProductId)
+    Boolean(proposal?.matchedProductId) &&
+    proposal?.operatorDecision !== 'approved' &&
+    proposal?.operatorDecision !== 'rejected'
 
   const diagnosticLabelMap: Record<OfferDiagnosticKind, string> = {
     ready: 'Ready to Publish',

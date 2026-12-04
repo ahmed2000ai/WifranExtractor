@@ -10,7 +10,7 @@ export type AtomicOfferComponents = {
 
 export type PromoCondition = 'STANDARD' | 'LOYALTY_CARD_REQUIRED' | 'MULTI_BUY' | 'UNKNOWN';
 
-export type CanonicalExtractionUnit = 'g' | 'kg' | 'ml' | 'l' | 'pcs' | 'roll' | 'sheet';
+export type CanonicalExtractionUnit = 'g' | 'kg' | 'ml' | 'l' | 'pcs' | 'roll' | 'sheet' | 'm' | 'cm' | 'mm' | 'inch';
 
 export type ItemDomainRev1 =
   | 'grocery'

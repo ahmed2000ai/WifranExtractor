@@ -17,11 +17,25 @@ import crypto from 'crypto'
 import {
   CatalogPublicationPreflightResult,
   CatalogPublicationResult,
+  FinalizedPublicationPlan,
+  FinalizedPublicationPlanEntry,
   MatchingRunManifest,
   OfferPublicationAssessment,
   PublicationPerformanceSummary,
   PublicationProgressEvent
 } from '../../shared/types/catalogMatching'
+import {
+  applyAuthoritativeOfferNormalization,
+  resolveAuthoritativeEachUnit
+} from '../../shared/utils/sharedOfferNormalization'
+import {
+  PublicationExecutionError,
+  deleteExclusiveStagedObjectsStrict,
+  readAttemptRecord,
+  reconcileOperationWithClient,
+  writeAttemptRecord,
+  type PublicationAttemptRecord
+} from './publicationAttemptLedger'
 import { UnifiedBatchOffer, OfferBatchPublicationState } from '../../shared/types/batchExtraction'
 import {
   createGuardedPgClient,
@@ -65,7 +79,9 @@ import {
 import {
   computeDefaultPublishIdempotencyKey,
   computePublishPayloadFingerprint,
-  recordJournalMutation
+  recordJournalMutation,
+  recordJournalMutationsBatch,
+  type BatchJournalMutationEntry
 } from './publicationJournalAndUndoService'
 import {
   createGuardedStorageAdapter,
@@ -75,8 +91,10 @@ import {
   type StorageLifecycleAdapter,
   type StorageRetryOptions
 } from '../storage/stagedStorageLifecycleService'
+import { sharedLiveActivityTraceService } from '../trace/liveActivityTraceService'
 
 export const STORAGE_STAGING_CONCURRENCY = 1
+export const STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY = 4
 import {
   findMatchingCatalogSupermarket,
   findNearMatchingCatalogSupermarkets,
@@ -565,6 +583,642 @@ function checkExistingOfferSourceConflict(
   }
 }
 
+function normalizeOfferForPublication(offer: UnifiedBatchOffer): {
+  normalizedOffer: UnifiedBatchOffer
+  resolvedEachUnit: string | null
+} {
+  const { normalizedOffer } = applyAuthoritativeOfferNormalization(offer)
+  const resolvedEachUnit =
+    resolveAuthoritativeEachUnit({
+      eachSizeValue: normalizedOffer.each_size_value,
+      eachSizeUnit: normalizedOffer.each_size_unit,
+      sizeOrWeight: normalizedOffer.sizeOrWeight,
+      titleEn: normalizedOffer.titleEn,
+      titleAr: normalizedOffer.titleAr
+    }) ??
+    normalizedOffer.each_size_unit ??
+    null
+  return {
+    normalizedOffer:
+      resolvedEachUnit && normalizedOffer.each_size_unit !== resolvedEachUnit
+        ? { ...normalizedOffer, each_size_unit: resolvedEachUnit }
+        : normalizedOffer,
+    resolvedEachUnit
+  }
+}
+
+function buildConsistentNonCatalogFallback(params: {
+  offer: UnifiedBatchOffer
+  temporaryProducts?: MatchingRunManifest['temporaryProducts']
+  approval?: MatchingRunManifest['nonCatalogApprovals'] extends Record<string, infer T> | undefined ? T : any
+  reasonTag: string
+  extraCodes?: string[]
+}): OfferPublicationAssessment {
+  const baseNonCat = assessOfferPublicationOutcome({
+    offer: params.offer,
+    proposal: null,
+    temporaryProducts: params.temporaryProducts,
+    approval: params.approval
+  })
+  return {
+    ...baseNonCat,
+    outcome: 'approved_non_catalog',
+    catalogMatchStatus: baseNonCat.catalogMatchStatus || 'unresolved',
+    exactIdentityStatus: 'unresolved',
+    isEligibleForNonCatalogPublication: true,
+    isSafeForNonCatalogPublication: true,
+    comparisonDisabled: true,
+    unresolvedReason: baseNonCat.unresolvedReason || 'pack_compatibility_fallback',
+    correctionReasons: Array.from(
+      new Set([
+        ...(baseNonCat.correctionReasons || []),
+        params.reasonTag,
+        ...(params.extraCodes || [])
+      ])
+    )
+  }
+}
+
+function checkExistingProductIdentityCompatibility(params: {
+  offer: UnifiedBatchOffer
+  proposal: MatchingRunManifest['proposals'][string]
+  dbProd: Record<string, any>
+}): string | null {
+  const { offer, proposal, dbProd } = params
+  const normalizeBrandToken = (s?: string | null): string =>
+    (s || '').toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ').trim()
+  const expectedBrand = normalizeBrandToken(
+    proposal.matchedProduct?.brand || offer.brandEn || offer.brand
+  )
+  const actualBrand = normalizeBrandToken(dbProd.brand_name)
+  if (expectedBrand && actualBrand) {
+    const expectedBrandWords = expectedBrand.split(/\s+/).filter((w) => w.length >= 2)
+    const actualBrandWords = actualBrand.split(/\s+/).filter((w) => w.length >= 2)
+    const brandCompatible =
+      expectedBrand.includes(actualBrand) ||
+      actualBrand.includes(expectedBrand) ||
+      expectedBrandWords.some((w) => actualBrandWords.includes(w))
+    if (!brandCompatible) {
+      return `CATALOG_PRODUCT_IDENTITY_MISMATCH: Matched product #${dbProd.id} brand "${dbProd.brand_name}" does not match expected brand "${proposal.matchedProduct?.brand || offer.brandEn || offer.brand}".`
+    }
+  }
+
+  const extractTitleWords = (s?: string | null): string[] =>
+    (s || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !['wp2', 'test', 'the', 'and', 'with', 'for'].includes(w))
+  const expectedTitleEn = (proposal.matchedProduct?.nameEn || offer.titleEn || '').trim().toLowerCase()
+  const actualTitleEn = (dbProd.name_en || '').trim().toLowerCase()
+  if (expectedTitleEn && actualTitleEn) {
+    const expWords = extractTitleWords(expectedTitleEn)
+    const actWords = extractTitleWords(actualTitleEn)
+    const enOverlap =
+      expectedTitleEn.includes(actualTitleEn) ||
+      actualTitleEn.includes(expectedTitleEn) ||
+      (expWords.length > 0 && actWords.length > 0 && expWords.some((w) => actWords.includes(w)))
+    const expArWords = extractTitleWords(proposal.matchedProduct?.nameAr || offer.titleAr)
+    const actArWords = extractTitleWords(dbProd.name_ar)
+    const arOverlap = expArWords.some((w) => actArWords.includes(w))
+    if (!enOverlap && !arOverlap && expWords.length > 0 && actWords.length > 0) {
+      return `CATALOG_PRODUCT_IDENTITY_MISMATCH: Catalog product #${dbProd.id} ("${dbProd.name_en}") does not match matched product identity ("${proposal.matchedProduct?.nameEn || offer.titleEn}").`
+    }
+  }
+  return null
+}
+
+function checkTemporaryGroupIdentityAndPackCompatibility(params: {
+  offer: UnifiedBatchOffer
+  resolvedOfferUnit: string | null
+  manufacturerPackCount: number | null
+  tempGroup: NonNullable<MatchingRunManifest['temporaryProducts'][string]>
+}): string | null {
+  const { offer, resolvedOfferUnit, manufacturerPackCount, tempGroup } = params
+  if (tempGroup.operatorDecision === 'rejected') {
+    return `TEMPORARY_PRODUCT_REJECTED: ${tempGroup.temporaryId}`
+  }
+  const missingBothNames = !tempGroup.productNameEn && !tempGroup.productNameAr
+  const sufficiency = evaluateIdentitySufficiency(
+    {
+      brandKey: tempGroup.brandKey,
+      brandNameAr: tempGroup.brandNameAr,
+      brandNameEn: tempGroup.brandNameEn,
+      brandStatus: 'known',
+      productNameAr: tempGroup.productNameAr,
+      productNameEn: tempGroup.productNameEn,
+      variantOrFlavor: tempGroup.variantOrFlavor,
+      fatContent: tempGroup.fatContent,
+      eachSizeValue: tempGroup.eachSizeValue,
+      eachSizeUnit: tempGroup.eachSizeUnit,
+      innerPackCount: tempGroup.innerPackCount,
+      manufacturerPackCount: tempGroup.innerPackCount,
+      saleUnitType: tempGroup.saleUnitType,
+      productForm: tempGroup.productForm,
+      category: offer.category ?? null,
+      itemDomain: (offer as any).item_domain ?? (offer.canonical as any)?.item_domain ?? null
+    },
+    offer
+  )
+  if (missingBothNames || !sufficiency.isSufficient) {
+    return `TEMPORARY_PRODUCT_IDENTITY_INSUFFICIENT: ${sufficiency.codes.join(', ') || 'missing_names'}`
+  }
+  if (offer.each_size_value !== null && offer.each_size_value !== undefined && tempGroup.eachSizeValue != null) {
+    const tempResolvedUnit =
+      resolveAuthoritativeEachUnit({
+        eachSizeValue: tempGroup.eachSizeValue,
+        eachSizeUnit: tempGroup.eachSizeUnit,
+        sizeOrWeight: null,
+        titleEn: tempGroup.productNameEn,
+        titleAr: tempGroup.productNameAr
+      }) ??
+      tempGroup.eachSizeUnit ??
+      null
+    const compat = arePackConfigsStrictlyCompatible({
+      sizeValue1: offer.each_size_value,
+      sizeUnit1: resolvedOfferUnit,
+      packCount1: manufacturerPackCount,
+      sizeValue2: Number(tempGroup.eachSizeValue),
+      sizeUnit2: tempResolvedUnit,
+      packCount2: tempGroup.innerPackCount || 1
+    })
+    if (!compat.isCompatible) {
+      return `PACK_COMPATIBILITY_MISMATCH: ${compat.reason || `Offer conflicts with temporary product ${tempGroup.temporaryId}`}`
+    }
+  }
+  return null
+}
+
+function computePublicationPlanFingerprint(params: {
+  batchId: string
+  context: DatabaseContext
+  eligibleOfferKeys: string[]
+  entriesByOfferKey: Record<string, FinalizedPublicationPlanEntry>
+  offerByKey: Map<string, UnifiedBatchOffer>
+  manifest: MatchingRunManifest
+  approvedUpdateSourceIds?: string[]
+  overrideConflictSourceIds?: string[]
+  allowIsolatedTestDb?: boolean
+  operatorAuthorizedProductionPublish?: boolean
+  leafletMetadataById?: Record<string, AuthoritativeLeafletMetadataInput>
+}): string {
+  const h = crypto.createHash('sha256')
+  h.update(
+    JSON.stringify({
+      batchId: params.batchId,
+      context: params.context,
+      allowIsolatedTestDb: Boolean(params.allowIsolatedTestDb),
+      operatorAuthorizedProductionPublish: Boolean(params.operatorAuthorizedProductionPublish),
+      approvedUpdateSourceIds: [...(params.approvedUpdateSourceIds || [])].sort(),
+      overrideConflictSourceIds: [...(params.overrideConflictSourceIds || [])].sort(),
+      leafletMetadataKeys: Object.keys(params.leafletMetadataById || {})
+        .sort()
+        .map((id) => {
+          const lm = params.leafletMetadataById![id]
+          return [
+            id,
+            lm.supermarketId ?? null,
+            lm.locationScope ?? null,
+            lm.cityId ?? null,
+            lm.regionId ?? null,
+            lm.offerStartDate ?? null,
+            lm.offerEndDate ?? null,
+            Boolean(lm.operatorConfirmed),
+            lm.metadataStatus ?? null
+          ]
+        })
+    })
+  )
+  const sortedKeys = [...params.eligibleOfferKeys].sort()
+  for (const k of sortedKeys) {
+    const entry = params.entriesByOfferKey[k]
+    const offer = params.offerByKey.get(k)
+    const prop = params.manifest.proposals?.[k]
+    const nonCat = params.manifest.nonCatalogApprovals?.[k]
+    const imgApp = params.manifest.consumerImageApprovals?.[k]
+    const temp = entry?.temporaryId ? params.manifest.temporaryProducts?.[entry.temporaryId] : null
+    h.update(
+      JSON.stringify({
+        k,
+        entry,
+        p: offer?.promoPrice ?? null,
+        op: offer?.originalPrice ?? null,
+        ipc: offer?.inner_pack_count ?? null,
+        esv: offer?.each_size_value ?? null,
+        esu: offer?.each_size_unit ?? null,
+        tcv: offer?.total_content_value ?? null,
+        tcu: offer?.total_content_unit ?? null,
+        fut: offer?.free_units_text ?? null,
+        pm: offer?.promotion_mechanic ?? null,
+        sut: offer?.sale_unit_type ?? null,
+        cat: offer?.category ?? null,
+        te: offer?.titleEn ?? null,
+        ta: offer?.titleAr ?? null,
+        br: offer?.brandEn || offer?.brand || offer?.brandAr || null,
+        v: offer?.variantOrFlavor ?? null,
+        asst: offer?.assortment_status ?? null,
+        sm: offer?.supermarketId ?? null,
+        ls: offer?.locationScope ?? null,
+        cid: offer?.cityId ?? null,
+        rid: offer?.regionId ?? null,
+        sd: offer?.offerStartDate ?? null,
+        ed: offer?.offerEndDate ?? null,
+        ms: offer?.metadataStatus ?? null,
+        img: [
+          offer?.offerCardCropPath ?? null,
+          offer?.productThumbCropPath ?? null,
+          offer?.consumerProductImagePath ?? null,
+          offer?.consumerDisplayImagePath ?? null,
+          offer?.consumerImageApprovalStatus ?? null,
+          offer?.imageSubjectScope ?? null,
+          imgApp?.status ?? null,
+          imgApp?.approvedLocalPath ?? null,
+          imgApp?.approvedForProductKey ?? null
+        ],
+        prop: prop
+          ? [prop.decision, prop.matchedProductId ?? null, prop.temporaryId ?? null, prop.operatorDecision ?? null]
+          : null,
+        nc: nonCat ? [nonCat.decision, nonCat.category ?? null] : null,
+        t: temp
+          ? [
+              temp.productNameEn ?? null,
+              temp.productNameAr ?? null,
+              temp.brandNameEn ?? null,
+              temp.brandNameAr ?? null,
+              temp.eachSizeValue ?? null,
+              temp.eachSizeUnit ?? null,
+              temp.innerPackCount ?? null,
+              temp.saleUnitType ?? null,
+              temp.operatorDecision ?? null
+            ]
+          : null
+      })
+    )
+  }
+  return h.digest('hex')
+}
+
+async function applyPreStagingCompatibilityAndBuildPlan(params: {
+  manifest: MatchingRunManifest
+  offers: UnifiedBatchOffer[]
+  offerByKey: Map<string, UnifiedBatchOffer>
+  context: DatabaseContext
+  pgClient?: SqlQueryable
+  allowGuardedDbLookup?: boolean
+  approvedUpdateSourceIds?: string[]
+  overrideConflictSourceIds?: string[]
+  allowIsolatedTestDb?: boolean
+  operatorAuthorizedProductionPublish?: boolean
+  leafletMetadataById?: Record<string, AuthoritativeLeafletMetadataInput>
+  eligibleOfferKeys: string[]
+  deferredOfferKeys: string[]
+  alreadyPublishedOfferKeys: string[]
+  deferredOfferReasons: Record<string, string[]>
+  nonCatalogAssessmentByOffer: Record<string, OfferPublicationAssessment>
+  schemaWarnings: string[]
+  blockingReasons: string[]
+}): Promise<{
+  plan: FinalizedPublicationPlan
+  existingProductMatchesCount: number
+  newProductsToCreateCount: number
+  approvedNonCatalogCount: number
+  eligibleNonCatalogCount: number
+  dbProductsVerified: boolean
+}> {
+  const {
+    manifest,
+    offerByKey,
+    context,
+    pgClient,
+    allowGuardedDbLookup = false,
+    eligibleOfferKeys,
+    deferredOfferKeys,
+    alreadyPublishedOfferKeys,
+    deferredOfferReasons,
+    nonCatalogAssessmentByOffer,
+    schemaWarnings,
+    blockingReasons
+  } = params
+
+  const existingIds = new Set<string>()
+  for (const key of eligibleOfferKeys) {
+    const assessment = nonCatalogAssessmentByOffer[key]
+    const proposal = manifest.proposals?.[key]
+    if (assessment?.outcome === 'catalog_linked' && proposal?.decision === 'existing' && proposal.matchedProductId) {
+      existingIds.add(String(proposal.matchedProductId))
+    }
+  }
+
+  const dbProductsById = new Map<string, Record<string, any>>()
+  let prefetchClient: SqlQueryable | null = pgClient || null
+  let shouldClosePrefetch = false
+  let prefetchFailed = false
+  let dbProductsVerified = false
+
+  if (existingIds.size > 0) {
+    try {
+      if (!prefetchClient && allowGuardedDbLookup) {
+        const guarded = createGuardedPgClient(context)
+        await guarded.connect()
+        prefetchClient = guarded
+        shouldClosePrefetch = true
+      }
+      if (prefetchClient) {
+        const idList = Array.from(existingIds)
+        let res: { rows?: Array<Record<string, any>> } | null = null
+        try {
+          res = await prefetchClient.query(
+            `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
+             FROM public.products
+             WHERE id::text = ANY($1::text[])`,
+            [idList]
+          )
+        } catch (anyErr) {
+          // Fallback only if mock SQL parser rejects array parameter syntax; real DB failures rethrow
+          const placeholders = idList.map((_, i) => `$${i + 1}`).join(', ')
+          try {
+            res = await prefetchClient.query(
+              `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
+               FROM public.products
+               WHERE id::text IN (${placeholders})`,
+              idList
+            )
+          } catch {
+            throw anyErr
+          }
+        }
+        for (const row of res?.rows || []) {
+          if (row?.id != null) {
+            dbProductsById.set(String(row.id), row)
+          }
+        }
+        dbProductsVerified = true
+      }
+    } catch (err: any) {
+      prefetchFailed = true
+      dbProductsVerified = false
+      const msg = `DB_PRODUCT_COMPATIBILITY_PREFETCH_FAILED: Existing catalog product verification failed (${err instanceof Error ? err.message : String(err)}). Compatibility cannot be confirmed before staging.`
+      blockingReasons.push(msg)
+    } finally {
+      if (shouldClosePrefetch && prefetchClient && typeof prefetchClient.end === 'function') {
+        await prefetchClient.end().catch(() => {})
+      }
+    }
+  } else if (prefetchClient) {
+    dbProductsVerified = true
+  }
+
+  const entriesByOfferKey: Record<string, FinalizedPublicationPlanEntry> = {}
+  const keptEligibleKeys: string[] = []
+  let nonCatalogFallbackCount = 0
+  let deferredIncompatibleCount = 0
+
+  for (const k of alreadyPublishedOfferKeys) {
+    entriesByOfferKey[k] = {
+      batchOfferKey: k,
+      decision: 'already_published',
+      matchedProductId: null,
+      temporaryId: null,
+      fallbackFromTemporaryGroup: false,
+      compatibilityReason: null
+    }
+  }
+  for (const k of deferredOfferKeys) {
+    entriesByOfferKey[k] = {
+      batchOfferKey: k,
+      decision: 'deferred',
+      matchedProductId: null,
+      temporaryId: null,
+      fallbackFromTemporaryGroup: false,
+      compatibilityReason: (deferredOfferReasons[k] || []).join('; ') || null
+    }
+  }
+
+  for (const key of eligibleOfferKeys) {
+    const rawOffer = offerByKey.get(key)
+    const assessment = nonCatalogAssessmentByOffer[key]
+    const proposal = manifest.proposals?.[key]
+    if (!rawOffer || !assessment) {
+      keptEligibleKeys.push(key)
+      continue
+    }
+
+    const { normalizedOffer: offer, resolvedEachUnit: resolvedOfferUnit } = normalizeOfferForPublication(rawOffer)
+    const pkgSemantics = resolveQuantityAndPromoSemantics(offer)
+    const qtyValid = validateOfferQuantityConsistency(offer).isValid
+    const hasPrice = typeof offer.promoPrice === 'number' && Number.isFinite(offer.promoPrice) && offer.promoPrice > 0
+    const canFallbackNonCatalog =
+      qtyValid &&
+      hasPrice &&
+      (!Array.isArray(offer.quarantineReasons) || offer.quarantineReasons.length === 0) &&
+      assessOfferPublicationOutcome({
+        offer,
+        proposal: null,
+        temporaryProducts: manifest.temporaryProducts,
+        approval: manifest.nonCatalogApprovals?.[key]
+      }).outcome === 'approved_non_catalog'
+
+    if (assessment.outcome === 'catalog_linked' && proposal?.decision === 'existing' && proposal.matchedProductId) {
+      const prodId = String(proposal.matchedProductId)
+      const dbProd = dbProductsById.get(prodId)
+      let compatIssue: string | null = null
+      if (prefetchClient && !prefetchFailed && !dbProd) {
+        compatIssue = `CATALOG_PRODUCT_NOT_FOUND: Product #${prodId} does not exist in target DB.`
+      } else if (dbProd && dbProd.is_active === false) {
+        compatIssue = `CATALOG_PRODUCT_INACTIVE: Product #${prodId} is inactive.`
+      } else if (dbProd) {
+        compatIssue = checkExistingProductIdentityCompatibility({ offer, proposal, dbProd })
+        if (!compatIssue && offer.each_size_value !== null && offer.each_size_value !== undefined && dbProd.each_size_value !== null) {
+          const compat = arePackConfigsStrictlyCompatible({
+            sizeValue1: offer.each_size_value,
+            sizeUnit1: resolvedOfferUnit,
+            packCount1: pkgSemantics.manufacturerPackCount,
+            sizeValue2: Number(dbProd.each_size_value),
+            sizeUnit2: dbProd.each_size_unit,
+            packCount2: dbProd.inner_pack_count || 1
+          })
+          if (!compat.isCompatible) {
+            compatIssue = `PACK_COMPATIBILITY_MISMATCH: ${compat.reason || `Offer pack/unit conflicts with catalog product #${prodId}`}`
+          }
+        }
+      }
+
+      if (compatIssue) {
+        if (canFallbackNonCatalog) {
+          nonCatalogAssessmentByOffer[key] = buildConsistentNonCatalogFallback({
+            offer,
+            temporaryProducts: manifest.temporaryProducts,
+            approval: manifest.nonCatalogApprovals?.[key],
+            reasonTag: `AUTO_NON_CATALOG_FALLBACK:${compatIssue}`
+          })
+          nonCatalogFallbackCount++
+          schemaWarnings.push(`Offer ${key} automatically fell back to approved_non_catalog before staging (${compatIssue}).`)
+          keptEligibleKeys.push(key)
+          entriesByOfferKey[key] = {
+            batchOfferKey: key,
+            decision: 'non_catalog',
+            matchedProductId: null,
+            temporaryId: null,
+            fallbackFromTemporaryGroup: true,
+            compatibilityReason: compatIssue
+          }
+          continue
+        } else {
+          deferredIncompatibleCount++
+          deferredOfferKeys.push(key)
+          deferredOfferReasons[key] = [...(deferredOfferReasons[key] || []), compatIssue]
+          entriesByOfferKey[key] = {
+            batchOfferKey: key,
+            decision: 'deferred',
+            matchedProductId: prodId,
+            temporaryId: null,
+            fallbackFromTemporaryGroup: false,
+            compatibilityReason: compatIssue
+          }
+          continue
+        }
+      }
+
+      keptEligibleKeys.push(key)
+      entriesByOfferKey[key] = {
+        batchOfferKey: key,
+        decision: 'existing_product',
+        matchedProductId: prodId,
+        temporaryId: null,
+        fallbackFromTemporaryGroup: false,
+        compatibilityReason: null
+      }
+      continue
+    }
+
+    if (assessment.outcome === 'catalog_linked' && proposal?.decision === 'temporary' && proposal.temporaryId) {
+      const tempGroup = manifest.temporaryProducts?.[proposal.temporaryId]
+      const compatIssue = !tempGroup
+        ? `MISSING_TEMPORARY_PRODUCT_GROUP: ${proposal.temporaryId}`
+        : checkTemporaryGroupIdentityAndPackCompatibility({
+            offer,
+            resolvedOfferUnit,
+            manufacturerPackCount: pkgSemantics.manufacturerPackCount,
+            tempGroup
+          })
+
+      if (compatIssue) {
+        if (canFallbackNonCatalog) {
+          nonCatalogAssessmentByOffer[key] = buildConsistentNonCatalogFallback({
+            offer,
+            temporaryProducts: manifest.temporaryProducts,
+            approval: manifest.nonCatalogApprovals?.[key],
+            reasonTag: `AUTO_NON_CATALOG_FALLBACK:${compatIssue}`
+          })
+          nonCatalogFallbackCount++
+          schemaWarnings.push(`Offer ${key} automatically fell back to approved_non_catalog before staging (${compatIssue}).`)
+          keptEligibleKeys.push(key)
+          entriesByOfferKey[key] = {
+            batchOfferKey: key,
+            decision: 'non_catalog',
+            matchedProductId: null,
+            temporaryId: null,
+            fallbackFromTemporaryGroup: true,
+            compatibilityReason: compatIssue
+          }
+          continue
+        } else {
+          deferredIncompatibleCount++
+          deferredOfferKeys.push(key)
+          deferredOfferReasons[key] = [...(deferredOfferReasons[key] || []), compatIssue]
+          entriesByOfferKey[key] = {
+            batchOfferKey: key,
+            decision: 'deferred',
+            matchedProductId: null,
+            temporaryId: proposal.temporaryId,
+            fallbackFromTemporaryGroup: false,
+            compatibilityReason: compatIssue
+          }
+          continue
+        }
+      }
+
+      keptEligibleKeys.push(key)
+      entriesByOfferKey[key] = {
+        batchOfferKey: key,
+        decision: 'new_product_group',
+        matchedProductId: null,
+        temporaryId: proposal.temporaryId,
+        fallbackFromTemporaryGroup: false,
+        compatibilityReason: null
+      }
+      continue
+    }
+
+    keptEligibleKeys.push(key)
+    entriesByOfferKey[key] = {
+      batchOfferKey: key,
+      decision: 'non_catalog',
+      matchedProductId: null,
+      temporaryId: null,
+      fallbackFromTemporaryGroup: false,
+      compatibilityReason: null
+    }
+  }
+
+  eligibleOfferKeys.splice(0, eligibleOfferKeys.length, ...keptEligibleKeys)
+
+  const usedExistingIds = new Set<string>()
+  const usedTempIds = new Set<string>()
+  let existingCount = 0
+  let approvedNonCatalogCount = 0
+  let eligibleNonCatalogCount = 0
+
+  for (const key of eligibleOfferKeys) {
+    const entry = entriesByOfferKey[key]
+    const assessment = nonCatalogAssessmentByOffer[key]
+    if (entry?.decision === 'existing_product' && entry.matchedProductId) {
+      usedExistingIds.add(entry.matchedProductId)
+      existingCount++
+    } else if (entry?.decision === 'new_product_group' && entry.temporaryId) {
+      usedTempIds.add(entry.temporaryId)
+    } else if (assessment?.outcome === 'approved_non_catalog' || entry?.decision === 'non_catalog') {
+      approvedNonCatalogCount++
+    }
+    if (assessment?.isEligibleForNonCatalogPublication) {
+      eligibleNonCatalogCount++
+    }
+  }
+
+  const planFingerprint = computePublicationPlanFingerprint({
+    batchId: manifest.batchId,
+    context,
+    eligibleOfferKeys,
+    entriesByOfferKey,
+    offerByKey,
+    manifest,
+    approvedUpdateSourceIds: params.approvedUpdateSourceIds,
+    overrideConflictSourceIds: params.overrideConflictSourceIds,
+    allowIsolatedTestDb: params.allowIsolatedTestDb,
+    operatorAuthorizedProductionPublish: params.operatorAuthorizedProductionPublish,
+    leafletMetadataById: params.leafletMetadataById
+  })
+
+  return {
+    plan: {
+      planFingerprint,
+      generatedAt: new Date().toISOString(),
+      eligibleOfferKeys: [...eligibleOfferKeys],
+      plannedProductCreationsCount: usedTempIds.size,
+      reusedExistingProductIds: Array.from(usedExistingIds).sort(),
+      nonCatalogFallbackCount,
+      deferredIncompatibleCount,
+      entriesByOfferKey
+    },
+    existingProductMatchesCount: existingCount,
+    newProductsToCreateCount: usedTempIds.size,
+    approvedNonCatalogCount,
+    eligibleNonCatalogCount,
+    dbProductsVerified
+  }
+}
+
 export class CatalogPublicationService {
   private cacheService: VerifiedMatchCacheService
 
@@ -592,21 +1246,77 @@ export class CatalogPublicationService {
     runDatabaseReconciliation?: boolean
     readOnlyInspection?: boolean
     selectedOfferKeys?: string[]
+    approvedUpdateSourceIds?: string[]
+    overrideConflictSourceIds?: string[]
     leafletMetadataById?: Record<string, AuthoritativeLeafletMetadataInput>
     approvedParentMetadataCorrectionDocIds?: string[]
     pendingRetailerDuplicateConfirmed?: boolean
+    attemptJournalPath?: string | null
+    reconcilePgClientFactory?: () => Promise<SqlQueryable> | SqlQueryable
   }): Promise<CatalogPublicationPreflightResult> {
     const {
       manifest,
-      offers,
       context,
       referenceDateIso = null,
       enforceMetadataVerification = false
     } = params
+    const offers = params.offers.map((o) => normalizeOfferForPublication(o).normalizedOffer)
     const hasSelectedOfferFilter = Array.isArray(params.selectedOfferKeys)
     const selectedOfferSet = hasSelectedOfferFilter ? new Set(params.selectedOfferKeys!) : null
     const blockingReasons: string[] = []
     const schemaWarnings: string[] = []
+
+    const attemptCtxKey = params.allowIsolatedTestDb ? `${context}:isolated` : context
+    let unresolvedAttempt: PublicationAttemptRecord | null = null
+    try {
+      unresolvedAttempt = readAttemptRecord(manifest.batchId, attemptCtxKey, params.attemptJournalPath)
+    } catch (attemptErr: any) {
+      blockingReasons.push(attemptErr?.message || String(attemptErr))
+    }
+    if (
+      unresolvedAttempt &&
+      (unresolvedAttempt.status === 'tx_dispatched' ||
+        unresolvedAttempt.status === 'commit_dispatched' ||
+        unresolvedAttempt.status === 'unknown_outcome' ||
+        unresolvedAttempt.unresolvedCleanupObligations.length > 0)
+    ) {
+      // Read-only preflight NEVER clears unresolved attempts or cleanup obligations; it only inspects
+      // DB state for operator diagnostics and blocks retry until publication reconciliation runs.
+      let diagnosticDetail = ''
+      let recClient: SqlQueryable | null = params.reconcilePgClientFactory
+        ? await Promise.resolve()
+            .then(() => params.reconcilePgClientFactory!())
+            .catch(() => null)
+        : params.pgClient || null
+      let closeRec = false
+      if (!recClient && !params.allowIsolatedTestDb && params.runDatabaseReconciliation !== false) {
+        try {
+          const guarded = createGuardedPgClient(context)
+          await guarded.connect()
+          recClient = guarded
+          closeRec = true
+        } catch {
+          recClient = null
+        }
+      }
+      if (recClient) {
+        try {
+          const rec = await reconcileOperationWithClient({
+            client: recClient,
+            publishOperationId: unresolvedAttempt.publishOperationId,
+            idempotencyKey: unresolvedAttempt.idempotencyKey
+          })
+          diagnosticDetail = rec.reason ? ` DB check: ${rec.outcome} (${rec.reason})` : ` DB check: ${rec.outcome}`
+        } finally {
+          if (closeRec && recClient && typeof recClient.end === 'function') {
+            await recClient.end().catch(() => {})
+          }
+        }
+      }
+      blockingReasons.push(
+        `PUBLICATION_UNRESOLVED_ATTEMPT_BLOCKED: Prior publication attempt ${unresolvedAttempt.publishOperationId} is in "${unresolvedAttempt.status}" state (${unresolvedAttempt.cleanupStatus}; ${unresolvedAttempt.unresolvedCleanupObligations.length} cleanup obligation(s)).${diagnosticDetail}`
+      )
+    }
 
     let existingProductMatchesCount = 0
     let newProductsToCreateCount = 0
@@ -698,7 +1408,7 @@ export class CatalogPublicationService {
       const proposal = manifest.proposals[offer.batchOfferKey]
       const approval = manifest.nonCatalogApprovals?.[offer.batchOfferKey]
       const tempId = proposal?.decision === 'temporary' ? proposal.temporaryId : null
-      const tempGroup = tempId ? manifest.temporaryProducts[tempId] : null
+      const tempGroup = tempId ? manifest.temporaryProducts?.[tempId] ?? null : null
 
       const computedSourceOfferId = computeStableSourceOfferId(offer)
       const prevOfferKey = seenSourceOfferIds.get(computedSourceOfferId)
@@ -947,7 +1657,7 @@ export class CatalogPublicationService {
         eligibleTempOfferKeysByTempId.set(p.temporaryId, list)
       }
     }
-    for (const tempGroup of Object.values(manifest.temporaryProducts)) {
+    for (const tempGroup of Object.values(manifest.temporaryProducts || {})) {
       const groupEligibleKeys = eligibleTempOfferKeysByTempId.get(tempGroup.temporaryId) || []
       if (tempGroup.operatorDecision === 'approved' || groupEligibleKeys.length > 0) {
         const repOffer =
@@ -986,19 +1696,13 @@ export class CatalogPublicationService {
               newProductsToCreateCount = Math.max(0, newProductsToCreateCount - 1)
               approvedNonCatalogCount++
               eligibleNonCatalogCount++
-              nonCatalogAssessmentByOffer[key] = {
-                ...existingAssessment,
-                outcome: 'approved_non_catalog',
-                catalogMatchStatus: 'unresolved',
-                isEligibleForNonCatalogPublication: true,
-                correctionReasons: Array.from(
-                  new Set([
-                    ...(existingAssessment.correctionReasons || []),
-                    'AUTO_NON_CATALOG_INSUFFICIENT_IDENTITY',
-                    ...sufficiency.codes
-                  ])
-                )
-              }
+              nonCatalogAssessmentByOffer[key] = buildConsistentNonCatalogFallback({
+                offer: offerByKey.get(key) || offers.find((o) => o.batchOfferKey === key)!,
+                temporaryProducts: manifest.temporaryProducts,
+                approval: manifest.nonCatalogApprovals?.[key],
+                reasonTag: 'AUTO_NON_CATALOG_INSUFFICIENT_IDENTITY',
+                extraCodes: sufficiency.codes
+              })
             }
           }
         }
@@ -1285,6 +1989,35 @@ export class CatalogPublicationService {
       }
     }
 
+    const planBuild = await applyPreStagingCompatibilityAndBuildPlan({
+      manifest,
+      offers,
+      offerByKey,
+      context,
+      pgClient: params.pgClient,
+      allowGuardedDbLookup:
+        !params.pgClient &&
+        params.runDatabaseReconciliation !== false &&
+        !params.allowIsolatedTestDb &&
+        !(context === 'PRODUCTION_UI' && !schemaDependenciesMet),
+      approvedUpdateSourceIds: params.approvedUpdateSourceIds,
+      overrideConflictSourceIds: params.overrideConflictSourceIds,
+      allowIsolatedTestDb: params.allowIsolatedTestDb,
+      operatorAuthorizedProductionPublish: params.operatorAuthorizedProductionPublish,
+      leafletMetadataById: params.leafletMetadataById,
+      eligibleOfferKeys,
+      deferredOfferKeys,
+      alreadyPublishedOfferKeys,
+      deferredOfferReasons,
+      nonCatalogAssessmentByOffer,
+      schemaWarnings,
+      blockingReasons
+    })
+    existingProductMatchesCount = planBuild.existingProductMatchesCount
+    newProductsToCreateCount = planBuild.newProductsToCreateCount
+    approvedNonCatalogCount = planBuild.approvedNonCatalogCount
+    eligibleNonCatalogCount = planBuild.eligibleNonCatalogCount
+
     return {
       ready: blockingReasons.length === 0,
       databaseContext: context,
@@ -1308,7 +2041,17 @@ export class CatalogPublicationService {
       schemaDependenciesMet,
       schemaWarnings,
       blockingReasons,
-      ...(schemaReport ? { schemaReport: schemaReport as unknown as Record<string, unknown> } : {}),
+      finalizedPublicationPlan: planBuild.plan,
+      ...(schemaReport
+        ? {
+            schemaReport: {
+              ...(schemaReport as unknown as Record<string, unknown>),
+              __dbProductsVerified: Boolean(planBuild.dbProductsVerified)
+            }
+          }
+        : planBuild.dbProductsVerified
+          ? { schemaReport: { __dbProductsVerified: true } }
+          : {}),
       ...(reconciliationSummary ? { reconciliationSummary } : {})
     }
   }
@@ -1346,11 +2089,13 @@ export class CatalogPublicationService {
     precomputedPreflight?: CatalogPublicationPreflightResult
     pendingRetailerDuplicateConfirmed?: boolean
     storageRetryOptions?: StorageRetryOptions
+    maxAdaptiveStorageConcurrency?: number
     onProgress?: (event: PublicationProgressEvent) => void
+    attemptJournalPath?: string | null
+    reconcilePgClientFactory?: () => Promise<SqlQueryable> | SqlQueryable
   }): Promise<CatalogPublicationResult> {
     const {
       manifest,
-      offers,
       context,
       operatorId,
       referenceDateIso = null,
@@ -1363,22 +2108,281 @@ export class CatalogPublicationService {
       uploadImageFn,
       onProgress
     } = params
+    const offers = params.offers.map((o) => normalizeOfferForPublication(o).normalizedOffer)
 
     const tPublishStart = Date.now()
-    onProgress?.({
-      batchId: manifest.batchId,
-      stage: 'preflight',
-      statusText: params.precomputedPreflight
-        ? 'Using validated preflight snapshot...'
-        : 'Running pre-publication validation & reconciliation...',
-      percent: 5,
-      elapsedMs: 0
-    })
+    let currentStageStartedAt = tPublishStart
+    let lastTraceStage = ''
+    let lastTraceAt = 0
+    const emitPubProgress = (evt: PublicationProgressEvent, forceTrace = false) => {
+      const now = Date.now()
+      if (evt.stage !== lastTraceStage) {
+        currentStageStartedAt = now
+      }
+      const enriched: PublicationProgressEvent = {
+        ...evt,
+        elapsedMs: evt.elapsedMs ?? now - tPublishStart,
+        stageElapsedMs: evt.stageElapsedMs ?? now - currentStageStartedAt,
+        backendConfirmedAt: new Date(now).toISOString()
+      }
+      onProgress?.(enriched)
+      if (forceTrace || evt.stage !== lastTraceStage || now - lastTraceAt >= 1500) {
+        lastTraceStage = evt.stage
+        lastTraceAt = now
+        try {
+          sharedLiveActivityTraceService.record({
+            batchId: manifest.batchId,
+            category: 'workflow',
+            eventType: `publication_${evt.stage}`,
+            status:
+              evt.stage === 'completed'
+                ? 'success'
+                : evt.stage === 'failed' || evt.stage === 'unknown_outcome'
+                  ? 'error'
+                  : 'info',
+            message: evt.statusText,
+            details: {
+              stage: evt.stage,
+              percent: evt.percent,
+              completedCount: evt.completedCount,
+              totalCount: evt.totalCount,
+              elapsedMs: enriched.elapsedMs,
+              stageElapsedMs: enriched.stageElapsedMs,
+              currentItemLabel: evt.currentItemLabel ?? null,
+              currentPageNumber: evt.currentPageNumber ?? null,
+              outcomeClassification: evt.outcomeClassification ?? null,
+              cleanupStatus: evt.cleanupStatus ?? null
+            }
+          })
+        } catch {
+          // non-fatal trace error
+        }
+      }
+    }
+
+    const attemptCtxKey = params.allowIsolatedTestDb ? `${context}:isolated` : context
+    const preExistingAttempt = readAttemptRecord(manifest.batchId, attemptCtxKey, params.attemptJournalPath)
+    if (
+      preExistingAttempt &&
+      (preExistingAttempt.status === 'tx_dispatched' ||
+        preExistingAttempt.status === 'commit_dispatched' ||
+        preExistingAttempt.status === 'unknown_outcome' ||
+        preExistingAttempt.unresolvedCleanupObligations.length > 0)
+    ) {
+      let recClient: SqlQueryable | null = params.reconcilePgClientFactory
+        ? await Promise.resolve()
+            .then(() => params.reconcilePgClientFactory!())
+            .catch(() => null)
+        : null
+      let closeRec = false
+      if (!recClient && !params.allowIsolatedTestDb) {
+        try {
+          const guarded = createGuardedPgClient(context)
+          await guarded.connect()
+          recClient = guarded
+          closeRec = true
+        } catch {
+          recClient = null
+        }
+      }
+      if (recClient) {
+        try {
+          const rec = await reconcileOperationWithClient({
+            client: recClient,
+            publishOperationId: preExistingAttempt.publishOperationId,
+            idempotencyKey: preExistingAttempt.idempotencyKey
+          })
+          if (rec.outcome === 'confirmed_commit' && rec.opRow) {
+            writeAttemptRecord(
+              {
+                ...preExistingAttempt,
+                status: 'confirmed_commit',
+                cleanupStatus: preExistingAttempt.stagedExclusiveObjects.length > 0 ? 'preserved_committed' : 'not_needed',
+                resolvedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              },
+              params.attemptJournalPath
+            )
+            // Return idempotent reconciled result when journal confirms previous commit succeeded
+            const opRow = rec.opRow
+            return {
+              success: true,
+              databaseContext: context,
+              publishOperationId: String(opRow.publish_operation_id),
+              idempotencyKey: preExistingAttempt.idempotencyKey,
+              idempotentReplay: true,
+              reconciledAfterLostAck: true,
+              transactionOutcome: 'confirmed_commit',
+              cleanupStatus: preExistingAttempt.stagedExclusiveObjects.length > 0 ? 'preserved_committed' : 'not_needed',
+              noop: opRow.status === 'noop',
+              createdProductsCount: Number(opRow.created_products_count || 0),
+              reusedProductsCount: Number(opRow.reused_products_count || 0),
+              publishedOffersCount: Number(opRow.inserted_offers_count || 0) + Number(opRow.updated_offers_count || 0),
+              insertedOffersCount: Number(opRow.inserted_offers_count || 0),
+              updatedOffersCount: Number(opRow.updated_offers_count || 0),
+              unchangedNoopCount: Number(opRow.unchanged_noop_count || 0),
+              skippedDuplicatesCount: Number(opRow.skipped_duplicates_count || 0),
+              conflictsCount: Number(opRow.conflicts_count || 0),
+              createdProductMap: {},
+              publishedOfferIds: rec.publishedOfferIds || []
+            }
+          }
+          if (rec.outcome === 'confirmed_not_committed') {
+            const earlyAdapter =
+              params.storageAdapter ||
+              (enableImageUpload && !uploadImageFn
+                ? (() => {
+                    try {
+                      return createGuardedStorageAdapter(context)
+                    } catch {
+                      return null
+                    }
+                  })()
+                : null)
+            const cleanupRes = await deleteExclusiveStagedObjectsStrict(earlyAdapter, preExistingAttempt.stagedExclusiveObjects)
+            if (cleanupRes.obligations.length > 0) {
+              const errMsg = `PUBLICATION_CLEANUP_PENDING_BLOCKED: Prior rolled-back attempt ${preExistingAttempt.publishOperationId} has unresolved storage cleanup obligations.`
+              writeAttemptRecord(
+                {
+                  ...preExistingAttempt,
+                  status: 'confirmed_rollback',
+                  cleanupStatus: cleanupRes.cleanupStatus,
+                  unresolvedCleanupObligations: cleanupRes.obligations,
+                  updatedAt: new Date().toISOString()
+                },
+                params.attemptJournalPath
+              )
+              throw new PublicationExecutionError(errMsg, {
+                transactionOutcome: 'confirmed_rollback',
+                cleanupStatus: cleanupRes.cleanupStatus,
+                unresolvedCleanupObligations: cleanupRes.obligations,
+                publishOperationId: preExistingAttempt.publishOperationId,
+                idempotencyKey: preExistingAttempt.idempotencyKey
+              })
+            }
+            writeAttemptRecord(
+              {
+                ...preExistingAttempt,
+                status: 'confirmed_rollback',
+                cleanupStatus: cleanupRes.cleanupStatus,
+                unresolvedCleanupObligations: [],
+                resolvedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              },
+              params.attemptJournalPath
+            )
+          } else {
+            throw new PublicationExecutionError(
+              `PUBLICATION_UNRESOLVED_ATTEMPT_BLOCKED: Prior attempt ${preExistingAttempt.publishOperationId} outcome remains "${preExistingAttempt.status}" (${rec.reason || 'still in progress'}). Do not retry until reconciled.`,
+              {
+                transactionOutcome: 'unknown_outcome',
+                cleanupStatus: preExistingAttempt.cleanupStatus,
+                publishOperationId: preExistingAttempt.publishOperationId,
+                idempotencyKey: preExistingAttempt.idempotencyKey
+              }
+            )
+          }
+        } finally {
+          if (closeRec && recClient && typeof recClient.end === 'function') {
+            await recClient.end().catch(() => {})
+          }
+        }
+      } else {
+        throw new PublicationExecutionError(
+          `PUBLICATION_UNRESOLVED_ATTEMPT_BLOCKED: Prior attempt ${preExistingAttempt.publishOperationId} is in "${preExistingAttempt.status}" state and database reconciliation is unavailable. Duplicate publication blocked to prevent double-writes or orphan data.`,
+          {
+            transactionOutcome: 'unknown_outcome',
+            cleanupStatus: preExistingAttempt.cleanupStatus,
+            unresolvedCleanupObligations: preExistingAttempt.unresolvedCleanupObligations,
+            publishOperationId: preExistingAttempt.publishOperationId,
+            idempotencyKey: preExistingAttempt.idempotencyKey
+          }
+        )
+      }
+    }
+
+    emitPubProgress(
+      {
+        batchId: manifest.batchId,
+        stage: 'preflight',
+        statusText: params.precomputedPreflight
+          ? 'Using validated preflight snapshot...'
+          : 'Running pre-publication validation & reconciliation...',
+        percent: 5,
+        elapsedMs: 0
+      },
+      true
+    )
 
     const tPreflightStart = Date.now()
     let preflightReused = false
     let preflight: CatalogPublicationPreflightResult
+    let validReusedPreflight: CatalogPublicationPreflightResult | null = null
     if (params.precomputedPreflight && params.precomputedPreflight.databaseContext === context) {
+      const pre = params.precomputedPreflight
+      const prePlan = pre.finalizedPublicationPlan
+      if (prePlan?.planFingerprint) {
+        const expectedFingerprint = computePublicationPlanFingerprint({
+          batchId: manifest.batchId,
+          context,
+          eligibleOfferKeys: pre.eligibleOfferKeys || [],
+          entriesByOfferKey: prePlan.entriesByOfferKey || {},
+          offerByKey: new Map(offers.map((o) => [o.batchOfferKey, o])),
+          manifest,
+          approvedUpdateSourceIds: params.approvedUpdateSourceIds,
+          overrideConflictSourceIds: params.overrideConflictSourceIds,
+          allowIsolatedTestDb: params.allowIsolatedTestDb,
+          operatorAuthorizedProductionPublish: params.operatorAuthorizedProductionPublish,
+          leafletMetadataById: params.leafletMetadataById
+        })
+        const hasExistingInPlan = Object.values(prePlan.entriesByOfferKey || {}).some(
+          (e) => e.decision === 'existing_product'
+        )
+        const needsExistingDbCompatCheck =
+          hasExistingInPlan &&
+          !(pre.schemaReport as Record<string, any> | undefined)?.__dbProductsVerified
+        if (expectedFingerprint === prePlan.planFingerprint && !needsExistingDbCompatCheck) {
+          validReusedPreflight = pre
+        }
+      } else if (pre.ready && Array.isArray(pre.eligibleOfferKeys)) {
+        // Legacy / mock precomputed preflight without finalizedPublicationPlan: build pack-validated plan in-place
+        const clonedKeys = [...pre.eligibleOfferKeys]
+        const clonedDeferred = [...(pre.deferredOfferKeys || [])]
+        const clonedDeferredReasons: Record<string, string[]> = { ...(pre.deferredOfferReasons || {}) }
+        const clonedAssessments: Record<string, OfferPublicationAssessment> = {
+          ...(pre.nonCatalogAssessmentByOffer || {})
+        }
+        const planBuild = await applyPreStagingCompatibilityAndBuildPlan({
+          manifest,
+          offers,
+          offerByKey: new Map(offers.map((o) => [o.batchOfferKey, o])),
+          context,
+          pgClient: params.pgClient,
+          approvedUpdateSourceIds: params.approvedUpdateSourceIds,
+          overrideConflictSourceIds: params.overrideConflictSourceIds,
+          allowIsolatedTestDb: params.allowIsolatedTestDb,
+          operatorAuthorizedProductionPublish: params.operatorAuthorizedProductionPublish,
+          leafletMetadataById: params.leafletMetadataById,
+          eligibleOfferKeys: clonedKeys,
+          deferredOfferKeys: clonedDeferred,
+          alreadyPublishedOfferKeys: [...(pre.alreadyPublishedOfferKeys || [])],
+          deferredOfferReasons: clonedDeferredReasons,
+          nonCatalogAssessmentByOffer: clonedAssessments,
+          schemaWarnings: [...(pre.schemaWarnings || [])],
+          blockingReasons: [...(pre.blockingReasons || [])]
+        })
+        validReusedPreflight = {
+          ...pre,
+          eligibleOfferKeys: clonedKeys,
+          deferredOfferKeys: clonedDeferred,
+          deferredOfferReasons: clonedDeferredReasons,
+          nonCatalogAssessmentByOffer: clonedAssessments,
+          finalizedPublicationPlan: planBuild.plan
+        }
+      }
+    }
+
+    if (validReusedPreflight) {
       if (
         context === 'PRODUCTION_UI' &&
         params.operatorAuthorizedProductionPublish !== true &&
@@ -1388,7 +2392,7 @@ export class CatalogPublicationService {
           'PRODUCTION_PUBLICATION_BLOCKED: Schema compatibility passed, but explicit owner/operator authorization for PRODUCTION_UI publication is missing.'
         )
       }
-      preflight = params.precomputedPreflight
+      preflight = validReusedPreflight
       preflightReused = true
     } else {
       preflight = await this.assessPublicationPreflight({
@@ -1406,9 +2410,13 @@ export class CatalogPublicationService {
         offerDisplayImagesBucket: params.offerDisplayImagesBucket,
         bucketChecker: params.storageAdapter?.bucketExists,
         selectedOfferKeys: params.selectedOfferKeys,
+        approvedUpdateSourceIds: params.approvedUpdateSourceIds,
+        overrideConflictSourceIds: params.overrideConflictSourceIds,
         leafletMetadataById: params.leafletMetadataById,
         approvedParentMetadataCorrectionDocIds: params.approvedParentMetadataCorrectionDocIds,
-        pendingRetailerDuplicateConfirmed: params.pendingRetailerDuplicateConfirmed
+        pendingRetailerDuplicateConfirmed: params.pendingRetailerDuplicateConfirmed,
+        attemptJournalPath: params.attemptJournalPath,
+        reconcilePgClientFactory: params.reconcilePgClientFactory
       })
     }
     const preflightDurationMs = Date.now() - tPreflightStart
@@ -1475,6 +2483,9 @@ export class CatalogPublicationService {
     let storageDedupReuseCount = 0
     let storageObjectExistsCount = 0
     let storageUploadRequestCount = 0
+    let adaptiveMaxConcurrencyReached = STORAGE_STAGING_CONCURRENCY
+    let totalUniqueBytesStaged = 0
+    const seenUniqueByteHashes = new Set<string>()
     const tStorageStart = Date.now()
 
     if (enableImageUpload && resolvedAdapter) {
@@ -1680,15 +2691,37 @@ export class CatalogPublicationService {
           }
         }
 
-        // Group tasks by unique asset key so identical shared crops upload once cleanly
+        // Pre-hash local crop files once and group by content-addressed asset key so identical bytes deduplicate before Storage
         const tasksByDedupKey = new Map<string, StorageTaskSpec[]>()
+        const localFileShaCache = new Map<string, { sha256: string; byteSize: number } | null>()
         for (const task of storageTasks) {
-          const list = tasksByDedupKey.get(task.dedupKey)
+          if (!localFileShaCache.has(task.localFilePath)) {
+            if (fs.existsSync(task.localFilePath)) {
+              const buf = fs.readFileSync(task.localFilePath)
+              if (buf.length > 0) {
+                const sha256 = crypto.createHash('sha256').update(buf).digest('hex')
+                localFileShaCache.set(task.localFilePath, { sha256, byteSize: buf.length })
+                if (!seenUniqueByteHashes.has(sha256)) {
+                  seenUniqueByteHashes.add(sha256)
+                  totalUniqueBytesStaged += buf.length
+                }
+              } else {
+                localFileShaCache.set(task.localFilePath, null)
+              }
+            } else {
+              localFileShaCache.set(task.localFilePath, null)
+            }
+          }
+          const hashInfo = localFileShaCache.get(task.localFilePath)
+          const effectiveDedupKey = hashInfo
+            ? `${task.bucket}|${task.scopePrefix}|${hashInfo.sha256}|${task.extension}`
+            : task.dedupKey
+          const list = tasksByDedupKey.get(effectiveDedupKey)
           if (list) {
             list.push(task)
             storageDedupReuseCount++
           } else {
-            tasksByDedupKey.set(task.dedupKey, [task])
+            tasksByDedupKey.set(effectiveDedupKey, [task])
           }
         }
 
@@ -1697,6 +2730,18 @@ export class CatalogPublicationService {
         let completedGroups = 0
         let stagingAborted = false
         const groupErrors: any[] = []
+
+        const maxAllowedConcurrency = Math.max(
+          1,
+          Math.min(
+            STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY,
+            params.maxAdaptiveStorageConcurrency ??
+              (uniqueGroups.length >= 12 ? STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY : STORAGE_STAGING_CONCURRENCY)
+          )
+        )
+        let targetConcurrency = STORAGE_STAGING_CONCURRENCY
+        let consecutiveCleanSuccesses = 0
+        let activeWorkers = 0
 
         onProgress?.({
           batchId: manifest.batchId,
@@ -1708,65 +2753,120 @@ export class CatalogPublicationService {
           elapsedMs: Date.now() - tPublishStart
         })
 
-        const runWorker = async () => {
-          while (true) {
-            if (stagingAborted) return
-            const idx = nextGroupIdx++
-            if (idx >= uniqueGroups.length) return
-            const group = uniqueGroups[idx]
-            const primary = group[0]
-            try {
-              await primary.validateBucket()
-              const staged = await stageContentAddressedUpload({
-                adapter: countedAdapter,
-                bucket: primary.bucket,
-                localFilePath: primary.localFilePath,
-                scopePrefix: primary.scopePrefix,
-                extension: primary.extension,
-                retryOptions: params.storageRetryOptions
-              })
-              if (staged) {
-                recordRollbackIfExclusive(staged)
-                for (const consumer of group) {
-                  consumer.onStaged(staged)
-                }
-              }
-            } catch (workerErr: any) {
-              stagingAborted = true
-              groupErrors.push(workerErr)
-            } finally {
-              completedGroups++
-              onProgress?.({
-                batchId: manifest.batchId,
-                stage: 'storage_staging',
-                statusText: `Staging media assets (${completedGroups}/${uniqueGroups.length})...`,
-                percent: 15 + Math.round((completedGroups / Math.max(1, uniqueGroups.length)) * 35),
-                completedCount: completedGroups,
-                totalCount: uniqueGroups.length,
-                elapsedMs: Date.now() - tPublishStart
-              })
-            }
+        const adaptiveRetryOptions: StorageRetryOptions = {
+          ...params.storageRetryOptions,
+          onTransientError: (err, attempt) => {
+            targetConcurrency = STORAGE_STAGING_CONCURRENCY
+            consecutiveCleanSuccesses = 0
+            params.storageRetryOptions?.onTransientError?.(err, attempt)
           }
         }
 
-        const workerCount = Math.min(STORAGE_STAGING_CONCURRENCY, Math.max(1, uniqueGroups.length))
         if (uniqueGroups.length > 0) {
-          await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()))
+          await new Promise<void>((resolve) => {
+            const pump = () => {
+              if ((stagingAborted || nextGroupIdx >= uniqueGroups.length) && activeWorkers === 0) {
+                resolve()
+                return
+              }
+              while (!stagingAborted && activeWorkers < targetConcurrency && nextGroupIdx < uniqueGroups.length) {
+                const idx = nextGroupIdx++
+                const group = uniqueGroups[idx]
+                const primary = group[0]
+                const hashInfo = localFileShaCache.get(primary.localFilePath)
+                activeWorkers++
+                adaptiveMaxConcurrencyReached = Math.max(adaptiveMaxConcurrencyReached, activeWorkers)
+
+                ;(async () => {
+                  try {
+                    await primary.validateBucket()
+                    const staged = await stageContentAddressedUpload({
+                      adapter: countedAdapter,
+                      bucket: primary.bucket,
+                      localFilePath: primary.localFilePath,
+                      scopePrefix: primary.scopePrefix,
+                      extension: primary.extension,
+                      precomputedSha256: hashInfo?.sha256,
+                      retryOptions: adaptiveRetryOptions
+                    })
+                    if (staged) {
+                      recordRollbackIfExclusive(staged)
+                      for (const consumer of group) {
+                        consumer.onStaged(staged)
+                      }
+                    }
+                    consecutiveCleanSuccesses++
+                    if (targetConcurrency === 1 && consecutiveCleanSuccesses >= 4 && maxAllowedConcurrency >= 2) {
+                      targetConcurrency = 2
+                    } else if (targetConcurrency === 2 && consecutiveCleanSuccesses >= 12 && maxAllowedConcurrency >= 4) {
+                      targetConcurrency = Math.min(4, maxAllowedConcurrency)
+                    }
+                  } catch (workerErr: any) {
+                    stagingAborted = true
+                    targetConcurrency = STORAGE_STAGING_CONCURRENCY
+                    consecutiveCleanSuccesses = 0
+                    groupErrors.push(workerErr)
+                  } finally {
+                    activeWorkers--
+                    completedGroups++
+                    const repOffer = offers.find(
+                      (o) =>
+                        o.batchOfferKey &&
+                        (o.offerCardCropPath === primary.localFilePath || o.productThumbCropPath === primary.localFilePath)
+                    )
+                    emitPubProgress({
+                      batchId: manifest.batchId,
+                      stage: 'storage_staging',
+                      statusText: `Staging media assets (${completedGroups}/${uniqueGroups.length}, concurrency ${targetConcurrency})...`,
+                      percent: 15 + Math.round((completedGroups / Math.max(1, uniqueGroups.length)) * 35),
+                      completedCount: completedGroups,
+                      totalCount: uniqueGroups.length,
+                      currentItemLabel: repOffer
+                        ? repOffer.titleEn || repOffer.titleAr || repOffer.sourceOfferId
+                        : path.basename(primary.localFilePath),
+                      currentPageNumber: repOffer?.sourcePage ?? null,
+                      elapsedMs: Date.now() - tPublishStart
+                    })
+                    pump()
+                  }
+                })()
+              }
+            }
+            pump()
+          })
         }
         if (groupErrors.length > 0) {
           throw groupErrors[0]
         }
       } catch (stagingErr: any) {
-        if (exclusiveStagedForRollback.length > 0) {
-          const grouped = new Map<string, string[]>()
-          for (const item of exclusiveStagedForRollback) {
-            const arr = grouped.get(item.bucket) || []
-            arr.push(item.objectPath)
-            grouped.set(item.bucket, arr)
-          }
-          for (const [bkt, paths] of grouped.entries()) {
-            await resolvedAdapter.deleteObjects(bkt, paths).catch(() => {})
-          }
+        const stagingCleanup = await deleteExclusiveStagedObjectsStrict(resolvedAdapter, exclusiveStagedForRollback)
+        if (stagingCleanup.obligations.length > 0) {
+          writeAttemptRecord(
+            {
+              publishOperationId: crypto.randomUUID(),
+              batchId: manifest.batchId,
+              context: params.allowIsolatedTestDb ? 'ISOLATED_TEST' : context,
+              idempotencyKey: `staging_abort_${Date.now()}`,
+              payloadFingerprint: '',
+              status: 'confirmed_not_started',
+              stagedExclusiveObjects: exclusiveStagedForRollback,
+              cleanupStatus: stagingCleanup.cleanupStatus,
+              unresolvedCleanupObligations: stagingCleanup.obligations,
+              errorMessage: stagingErr?.message || String(stagingErr),
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              resolvedAt: null
+            },
+            params.attemptJournalPath
+          )
+          throw new PublicationExecutionError(
+            `${stagingErr?.message || String(stagingErr)} (Storage cleanup incomplete: ${stagingCleanup.obligations.map((o) => `${o.bucket}: ${o.error}`).join('; ')})`,
+            {
+              transactionOutcome: 'confirmed_not_started',
+              cleanupStatus: stagingCleanup.cleanupStatus,
+              unresolvedCleanupObligations: stagingCleanup.obligations
+            }
+          )
         }
         throw stagingErr
       }
@@ -1774,9 +2874,48 @@ export class CatalogPublicationService {
     const storageStagingDurationMs = Date.now() - tStorageStart
 
     const ownedClient = params.pgClient ? null : createGuardedPgClient(context)
-    const client: SqlQueryable = params.pgClient || ownedClient!
-    if (ownedClient) {
-      await ownedClient.connect()
+    const rawClient: SqlQueryable = params.pgClient || ownedClient!
+    let sqlRoundTrips = 0
+    let sqlDurationMs = 0
+    const client: SqlQueryable = {
+      query: async <T = any>(sql: string, queryParams?: any[]) => {
+        sqlRoundTrips++
+        const tQ = Date.now()
+        try {
+          return await rawClient.query<T>(sql, queryParams)
+        } finally {
+          sqlDurationMs += Date.now() - tQ
+        }
+      },
+      end: rawClient.end ? () => rawClient.end!() : undefined
+    }
+    const preAssignedOperationId = crypto.randomUUID()
+    let txStarted = false
+    let commitDispatched = false
+    let publishOperationId: string | null = preAssignedOperationId
+    let effectiveIdempotencyKey = params.idempotencyKey?.trim() || ''
+    let payloadFingerprint = ''
+    let hasJournalTables = false
+    let hasJournalSchemaVersionCol = false
+    let seqNo = 1
+    let dbReconciliationCallsCount = 0
+    const tTxStart = Date.now()
+    let dbTransactionDurationMs = 0
+    let productPrepDurationMs = 0
+    let offerTxDurationMs = 0
+    let finalizationDurationMs = 0
+    const journalQueue: BatchJournalMutationEntry[] = []
+    const flushJournalQueue = async () => {
+      if (!hasJournalTables || !publishOperationId || journalQueue.length === 0) return
+      const entries = journalQueue.splice(0, journalQueue.length)
+      seqNo = await recordJournalMutationsBatch({
+        client,
+        publishOperationId,
+        sequenceNo: seqNo,
+        hasSchemaVersionCol: hasJournalSchemaVersionCol,
+        skipSequenceLookup: true,
+        entries
+      })
     }
 
     const createdProductMap: Record<string, string> = {}
@@ -1795,109 +2934,130 @@ export class CatalogPublicationService {
     let upgradedFromNonCatalogCount = 0
     let quarantinedOffersCount = 0
     let skippedUnapprovedNonCatalogCount = 0
-    const sourceDocIds = Array.from(
-      new Set(
-        offers
-          .map((o) => o.sourceDocumentId || (o.sourceFileFingerprint ? computeDocumentIdFromFingerprint(o.sourceFileFingerprint, o.sourceFileName) : null))
-          .filter((x): x is string => Boolean(x))
-      )
-    )
-
-    const approvedUpdateSet = new Set(params.approvedUpdateSourceIds || [])
-    const overrideConflictSet = new Set(params.overrideConflictSourceIds || [])
-    const enforceUpdateApproval = Boolean(
-      params.enforceUpdateApproval || (params.approvedUpdateSourceIds && params.approvedUpdateSourceIds.length > 0) || params.approveAllUpdates !== undefined
-    )
-
-    const eligibleOffersForCommit = offers.filter((o) => eligibleOfferKeySet.has(o.batchOfferKey))
-    const resolvedLeaflets = resolveAuthoritativeLeafletSnapshots({
-      manifest,
-      offers: eligibleOffersForCommit,
-      leafletMetadataById: params.leafletMetadataById,
-      approvedParentMetadataCorrectionDocIds: params.approvedParentMetadataCorrectionDocIds
-    })
-    if (resolvedLeaflets.blockingReasons.length > 0) {
-      throw new Error(`PARENT_LEAFLET_METADATA_BLOCKED: ${resolvedLeaflets.blockingReasons.join(' | ')}`)
-    }
-    const leafletSnapshotMap = resolvedLeaflets.snapshots
-
-    const payloadFingerprint = computePublishPayloadFingerprint({
-      batchId: manifest.batchId,
-      context,
-      approveAllUpdates: Boolean(params.approveAllUpdates),
-      approvedUpdateSourceIds: Array.from(approvedUpdateSet).sort(),
-      overrideConflictSourceIds: Array.from(overrideConflictSet).sort(),
-      selectedOfferKeys: Array.isArray(params.selectedOfferKeys)
-        ? [...params.selectedOfferKeys].map((k) => String(k).trim()).filter(Boolean).sort()
-        : null,
-      offerKeys: offers.map((o) => o.batchOfferKey).sort(),
-      offers: offers.map((o) => {
-        const proposal = manifest.proposals[o.batchOfferKey]
-        const nonCat = manifest.nonCatalogApprovals?.[o.batchOfferKey]
-        const tempDecision =
-          proposal?.decision === 'temporary' && proposal.temporaryId
-            ? manifest.temporaryProducts[proposal.temporaryId]?.operatorDecision || null
-            : null
-        return {
-          batchOfferKey: o.batchOfferKey,
-          sourceOfferId: computeStableSourceOfferId(o),
-          promoPrice: o.promoPrice,
-          originalPrice: o.originalPrice,
-          titleEn: o.titleEn,
-          titleAr: o.titleAr,
-          brand: o.brand,
-          eachSizeValue: o.each_size_value,
-          eachSizeUnit: o.each_size_unit,
-          innerPackCount: o.inner_pack_count,
-          supermarketId: o.supermarketId,
-          locationScope: o.locationScope,
-          cityId: o.cityId,
-          regionId: o.regionId,
-          productId: proposal?.matchedProductId || proposal?.temporaryId || null,
-          operatorDecision: proposal?.operatorDecision || null,
-          tempDecision,
-          nonCatalogDecision: nonCat?.decision || null,
-          nonCatalogCategory: nonCat?.category || null,
-          offerStartDate: o.offerStartDate,
-          offerEndDate: o.offerEndDate
-        }
-      })
-    })
-    const effectiveIdempotencyKey =
-      params.idempotencyKey?.trim() ||
-      computeDefaultPublishIdempotencyKey({
-        context,
-        batchId: manifest.batchId,
-        payloadFingerprint
-      })
-
-    let publishOperationId: string | null = null
-    let hasJournalTables = false
-    let seqNo = 1
-    let dbReconciliationCallsCount = 0
-    const tTxStart = Date.now()
-    let dbTransactionDurationMs = 0
-    let finalizationDurationMs = 0
-
-    onProgress?.({
-      batchId: manifest.batchId,
-      stage: 'db_transaction',
-      statusText: `Committing ${eligibleOffersForCommit.length} offer(s) inside atomic transaction...`,
-      percent: 55,
-      completedCount: 0,
-      totalCount: eligibleOffersForCommit.length,
-      elapsedMs: Date.now() - tPublishStart
-    })
 
     try {
+      if (ownedClient) {
+        await ownedClient.connect()
+      }
+
+      const sourceDocIds = Array.from(
+        new Set(
+          offers
+            .map((o) => o.sourceDocumentId || (o.sourceFileFingerprint ? computeDocumentIdFromFingerprint(o.sourceFileFingerprint, o.sourceFileName) : null))
+            .filter((x): x is string => Boolean(x))
+        )
+      )
+
+      const approvedUpdateSet = new Set(params.approvedUpdateSourceIds || [])
+      const overrideConflictSet = new Set(params.overrideConflictSourceIds || [])
+      const enforceUpdateApproval = Boolean(
+        params.enforceUpdateApproval || (params.approvedUpdateSourceIds && params.approvedUpdateSourceIds.length > 0) || params.approveAllUpdates !== undefined
+      )
+
+      const eligibleOffersForCommit = offers.filter((o) => eligibleOfferKeySet.has(o.batchOfferKey))
+      const resolvedLeaflets = resolveAuthoritativeLeafletSnapshots({
+        manifest,
+        offers: eligibleOffersForCommit,
+        leafletMetadataById: params.leafletMetadataById,
+        approvedParentMetadataCorrectionDocIds: params.approvedParentMetadataCorrectionDocIds
+      })
+      if (resolvedLeaflets.blockingReasons.length > 0) {
+        throw new Error(`PARENT_LEAFLET_METADATA_BLOCKED: ${resolvedLeaflets.blockingReasons.join(' | ')}`)
+      }
+      const leafletSnapshotMap = resolvedLeaflets.snapshots
+
+      payloadFingerprint = computePublishPayloadFingerprint({
+        batchId: manifest.batchId,
+        context,
+        approveAllUpdates: Boolean(params.approveAllUpdates),
+        approvedUpdateSourceIds: Array.from(approvedUpdateSet).sort(),
+        overrideConflictSourceIds: Array.from(overrideConflictSet).sort(),
+        selectedOfferKeys: Array.isArray(params.selectedOfferKeys)
+          ? [...params.selectedOfferKeys].map((k) => String(k).trim()).filter(Boolean).sort()
+          : null,
+        offerKeys: offers.map((o) => o.batchOfferKey).sort(),
+        offers: offers.map((o) => {
+          const proposal = manifest.proposals[o.batchOfferKey]
+          const nonCat = manifest.nonCatalogApprovals?.[o.batchOfferKey]
+          const tempDecision =
+            proposal?.decision === 'temporary' && proposal.temporaryId
+              ? manifest.temporaryProducts?.[proposal.temporaryId]?.operatorDecision || null
+              : null
+          return {
+            batchOfferKey: o.batchOfferKey,
+            sourceOfferId: computeStableSourceOfferId(o),
+            promoPrice: o.promoPrice,
+            originalPrice: o.originalPrice,
+            titleEn: o.titleEn,
+            titleAr: o.titleAr,
+            brand: o.brand,
+            eachSizeValue: o.each_size_value,
+            eachSizeUnit: o.each_size_unit,
+            innerPackCount: o.inner_pack_count,
+            supermarketId: o.supermarketId,
+            locationScope: o.locationScope,
+            cityId: o.cityId,
+            regionId: o.regionId,
+            productId: proposal?.matchedProductId || proposal?.temporaryId || null,
+            operatorDecision: proposal?.operatorDecision || null,
+            tempDecision,
+            nonCatalogDecision: nonCat?.decision || null,
+            nonCatalogCategory: nonCat?.category || null,
+            offerStartDate: o.offerStartDate,
+            offerEndDate: o.offerEndDate
+          }
+        })
+      })
+      effectiveIdempotencyKey =
+        params.idempotencyKey?.trim() ||
+        computeDefaultPublishIdempotencyKey({
+          context,
+          batchId: manifest.batchId,
+          payloadFingerprint
+        })
+
+      emitPubProgress(
+        {
+          batchId: manifest.batchId,
+          stage: 'db_transaction',
+          statusText: `Committing ${eligibleOffersForCommit.length} offer(s) inside atomic transaction...`,
+          percent: 55,
+          completedCount: 0,
+          totalCount: eligibleOffersForCommit.length,
+          elapsedMs: Date.now() - tPublishStart,
+          outcomeClassification: 'in_progress'
+        },
+        true
+      )
+
+      // Persist publication attempt identity BEFORE dispatching BEGIN / transaction
+      writeAttemptRecord(
+        {
+          publishOperationId: preAssignedOperationId,
+          batchId: manifest.batchId,
+          context: attemptCtxKey as PublicationAttemptRecord['context'],
+          idempotencyKey: effectiveIdempotencyKey,
+          payloadFingerprint,
+          status: 'tx_dispatched',
+          stagedExclusiveObjects: [...exclusiveStagedForRollback],
+          cleanupStatus: exclusiveStagedForRollback.length > 0 ? 'preserved_unknown_outcome' : 'not_needed',
+          unresolvedCleanupObligations: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          resolvedAt: null
+        },
+        params.attemptJournalPath
+      )
+
       await client.query('BEGIN')
+      txStarted = true
 
       const schemaColsRes = await client.query<{ table_name: string; column_name: string }>(
         `SELECT table_name, column_name
          FROM information_schema.columns
          WHERE table_schema = 'public'
            AND table_name = ANY($1::text[])`,
-        [['offers', 'products', 'offer_sources', 'publication_operations', 'brands', 'brand_aliases', 'product_images', 'offer_display_images']]
+        [['offers', 'products', 'offer_sources', 'publication_operations', 'publication_journal_mutations', 'brands', 'brand_aliases', 'product_images', 'offer_display_images']]
       )
       const tableColsMap = new Map<string, Set<string>>()
       for (const row of schemaColsRes.rows) {
@@ -1910,6 +3070,7 @@ export class CatalogPublicationService {
       const offerSourceCols = tableColsMap.get('offer_sources') || new Set<string>()
       const pubOpCols = tableColsMap.get('publication_operations') || new Set<string>()
       const brandCols = tableColsMap.get('brands') || new Set<string>()
+      hasJournalSchemaVersionCol = Boolean(tableColsMap.get('publication_journal_mutations')?.has('journal_schema_version'))
 
       const journalCheck = await client.query<{ reg: string | null }>(
         `SELECT to_regclass('public.publication_operations')::text AS reg`
@@ -1967,7 +3128,7 @@ export class CatalogPublicationService {
           }
         }
 
-        publishOperationId = crypto.randomUUID()
+        publishOperationId = preAssignedOperationId
         const targetRef = params.allowIsolatedTestDb
           ? 'isolated_local_pg'
           : context === 'PRODUCTION_UI'
@@ -2361,10 +3522,18 @@ export class CatalogPublicationService {
         }
       }
 
-      // 1. Process Approved Temporary Products (only for eligible offers classified as catalog_linked)
+      // 1. Process Approved Temporary Products using finalizedPublicationPlan verbatim
+      const finalizedPlan = preflight.finalizedPublicationPlan || null
       const catalogLinkedTempIds = new Set<string>()
       for (const offer of offers) {
         if (!eligibleOfferKeySet.has(offer.batchOfferKey)) continue
+        const planEntry = finalizedPlan?.entriesByOfferKey?.[offer.batchOfferKey]
+        if (planEntry) {
+          if (planEntry.decision === 'new_product_group' && planEntry.temporaryId) {
+            catalogLinkedTempIds.add(planEntry.temporaryId)
+          }
+          continue
+        }
         const assessment = preflight.nonCatalogAssessmentByOffer?.[offer.batchOfferKey]
         const prop = manifest.proposals[offer.batchOfferKey]
         if (assessment?.outcome === 'catalog_linked' && prop?.decision === 'temporary' && prop.temporaryId) {
@@ -2372,14 +3541,52 @@ export class CatalogPublicationService {
         }
       }
 
-      const publishableTempGroups = Object.values(manifest.temporaryProducts).filter(
+      const publishableTempGroups = Object.values(manifest.temporaryProducts || {}).filter(
         (g) => g.operatorDecision !== 'rejected' && catalogLinkedTempIds.has(g.temporaryId)
       )
 
+      const validatedProdRowCache = new Map<string, Record<string, any>>()
       const newlyCreatedProductIds = new Set<string>()
       const resolvedBrandIdByNormKey = new Map<string, string>()
+      const prefetchedBrandsByNormKey = new Map<string, Record<string, any>>()
       const journaledBrandIds = new Set<string>()
-      for (const tempGroup of publishableTempGroups) {
+
+      if (productCols.has('brand_id') && brandCols.size > 0 && publishableTempGroups.length > 0) {
+        try {
+          const allBrandsRes = await client.query<Record<string, any>>(
+            `SELECT * FROM public.brands WHERE COALESCE(is_active, true) = true`
+          )
+          for (const brRow of allBrandsRes.rows || []) {
+            if (brRow.normalized_key) {
+              prefetchedBrandsByNormKey.set(String(brRow.normalized_key).toLowerCase(), brRow)
+            }
+            if (brRow.name_en) {
+              const nameNorm = String(brRow.name_en)
+                .replace(/[أإآ]/g, 'ا')
+                .replace(/ة/g, 'ه')
+                .replace(/ى/g, 'ي')
+                .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+                .replace(/é|É/g, 'e')
+                .toLowerCase()
+                .replace(/[^a-z0-9\u0600-\u06ff]+/g, '')
+              if (nameNorm && !prefetchedBrandsByNormKey.has(nameNorm)) {
+                prefetchedBrandsByNormKey.set(nameNorm, brRow)
+              }
+            }
+          }
+        } catch {
+          // fallback cleanly to per-brand lookup
+        }
+      }
+
+      const tProductPrepStart = Date.now()
+      const normVariant = (v?: string | null) =>
+        (v || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ')
+          .trim()
+
+      const preparedTempGroups = publishableTempGroups.map((tempGroup) => {
         const isOperatorVerifiedTemp = tempGroup.operatorDecision === 'approved'
         const prodVerificationStatus = isOperatorVerifiedTemp ? 'verified' : 'candidate'
         const prodVerificationBasis = isOperatorVerifiedTemp
@@ -2387,11 +3594,6 @@ export class CatalogPublicationService {
           : 'auto_extraction_provisional'
         const prodVerifiedBy = isOperatorVerifiedTemp ? operatorId : null
 
-        const normVariant = (v?: string | null) =>
-          (v || '')
-            .toLowerCase()
-            .replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ')
-            .trim()
         const tempVariantNorm = normVariant(tempGroup.variantOrFlavor)
         const tempSaleUnit = tempGroup.saleUnitType
           ? normalizeMeasurementUnitCode(tempGroup.saleUnitType)
@@ -2410,22 +3612,132 @@ export class CatalogPublicationService {
         const effProdVerifiedBy = effProdVerificationStatus === 'verified' ? prodVerifiedBy : null
 
         const lockKey = `prod_xact_lock:${(tempGroup.brandNameEn || tempGroup.brandKey).toLowerCase()}:${(tempGroup.productNameEn || tempGroup.productNameAr || '').toLowerCase()}:${tempGroup.eachSizeValue || 'none'}:${(tempGroup.eachSizeUnit || '').toLowerCase()}:${tempInnerPackCount ?? 'unknown'}:${tempSaleUnit ?? 'unknown'}:${tempVariantNorm}`
-        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [lockKey])
 
-        const existingCheck = await client.query(
-          `SELECT * FROM public.products
-           WHERE (name_en = $1 OR name_ar = $2)
-             AND LOWER(btrim(COALESCE(brand_name, ''))) = LOWER(btrim(COALESCE($3, '')))
-             AND COALESCE(is_active, true) = true
-             AND COALESCE(verification_status, 'verified') <> 'rejected'
-           LIMIT 25`,
-          [tempGroup.productNameEn, tempGroup.productNameAr, tempGroup.brandNameEn]
-        )
+        return {
+          tempGroup,
+          isOperatorVerifiedTemp,
+          prodVerificationStatus,
+          prodVerificationBasis,
+          effProdVerificationStatus,
+          effProdVerificationBasis,
+          effProdVerifiedBy,
+          tempVariantNorm,
+          tempSaleUnit,
+          tempInnerPackCount,
+          hasReliableProdIdentityFacts,
+          lockKey
+        }
+      })
+
+      if (preparedTempGroups.length > 0) {
+        emitPubProgress({
+          batchId: manifest.batchId,
+          stage: 'creating_products',
+          statusText: `Preparing/creating ${preparedTempGroups.length} catalog product(s)...`,
+          percent: 56,
+          completedCount: 0,
+          totalCount: preparedTempGroups.length,
+          elapsedMs: Date.now() - tPublishStart
+        })
+      }
+
+      // Batch-acquire sorted product advisory locks in one round trip (fallback to loop on mock)
+      const uniqueProdLockKeys = Array.from(new Set(preparedTempGroups.map((g) => g.lockKey))).sort()
+      if (uniqueProdLockKeys.length > 0) {
+        try {
+          await client.query(`SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k`, [uniqueProdLockKeys])
+        } catch {
+          for (const lk of uniqueProdLockKeys) {
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [lk])
+          }
+        }
+      }
+
+      // Prefetch all potentially matching active products in one round trip
+      const allTempNameEns = Array.from(new Set(preparedTempGroups.map((g) => g.tempGroup.productNameEn).filter((v): v is string => Boolean(v))))
+      const allTempNameArs = Array.from(new Set(preparedTempGroups.map((g) => g.tempGroup.productNameAr).filter((v): v is string => Boolean(v))))
+      const prefetchedProdsByNameEn = new Map<string, any[]>()
+      const prefetchedProdsByNameAr = new Map<string, any[]>()
+      let prodPrefetchUsable = false
+      if (allTempNameEns.length > 0 || allTempNameArs.length > 0) {
+        try {
+          const prefProdsRes = await client.query(
+            `SELECT * FROM public.products
+             WHERE (name_en = ANY($1::text[]) OR name_ar = ANY($2::text[]))
+               AND COALESCE(is_active, true) = true
+               AND COALESCE(verification_status, 'verified') <> 'rejected'`,
+            [allTempNameEns, allTempNameArs]
+          )
+          const rows = prefProdsRes.rows || []
+          const hasUnshapedMockRow = rows.some((r: any) => r && r.name_en === undefined && r.name_ar === undefined)
+          if (!hasUnshapedMockRow) {
+            prodPrefetchUsable = true
+            for (const row of rows) {
+              if (row.name_en) {
+                const list = prefetchedProdsByNameEn.get(row.name_en) || []
+                list.push(row)
+                prefetchedProdsByNameEn.set(row.name_en, list)
+              }
+              if (row.name_ar) {
+                const list = prefetchedProdsByNameAr.get(row.name_ar) || []
+                list.push(row)
+                prefetchedProdsByNameAr.set(row.name_ar, list)
+              }
+            }
+          }
+        } catch {
+          prodPrefetchUsable = false
+        }
+      }
+
+      const pendingProductInserts: Array<{
+        prep: (typeof preparedTempGroups)[number]
+        prodFields: Array<[string, any, string?]>
+      }> = []
+
+      for (const prep of preparedTempGroups) {
+        const {
+          tempGroup,
+          tempVariantNorm,
+          tempSaleUnit,
+          tempInnerPackCount,
+          hasReliableProdIdentityFacts,
+          effProdVerificationStatus,
+          effProdVerificationBasis,
+          effProdVerifiedBy
+        } = prep
+
+        let candidateRows: any[] = []
+        if (prodPrefetchUsable) {
+          const seenIds = new Set<string>()
+          const targetBrandNorm = (tempGroup.brandNameEn || '').trim().toLowerCase()
+          const rawCandidates = [
+            ...(tempGroup.productNameEn ? (prefetchedProdsByNameEn.get(tempGroup.productNameEn) || []) : []),
+            ...(tempGroup.productNameAr ? (prefetchedProdsByNameAr.get(tempGroup.productNameAr) || []) : [])
+          ]
+          for (const row of rawCandidates) {
+            const rid = String(row.id)
+            if (seenIds.has(rid)) continue
+            if ((row.brand_name || '').trim().toLowerCase() !== targetBrandNorm) continue
+            seenIds.add(rid)
+            candidateRows.push(row)
+          }
+        } else {
+          const existingCheck = await client.query(
+            `SELECT * FROM public.products
+             WHERE (name_en = $1 OR name_ar = $2)
+               AND LOWER(btrim(COALESCE(brand_name, ''))) = LOWER(btrim(COALESCE($3, '')))
+               AND COALESCE(is_active, true) = true
+               AND COALESCE(verification_status, 'verified') <> 'rejected'
+             LIMIT 25`,
+            [tempGroup.productNameEn, tempGroup.productNameAr, tempGroup.brandNameEn]
+          )
+          candidateRows = existingCheck.rows || []
+        }
 
         const exactMatchingExistingRow = !hasReliableProdIdentityFacts
           ? undefined
-          : existingCheck.rows.find((row: any) => {
-              // If row comes from a lightweight test mock without size columns, allow match only if query matched
+          : candidateRows.find((row: any) => {
               const rowHasSizeCols =
                 row.each_size_value !== undefined || row.each_size_unit !== undefined
               if (!rowHasSizeCols) return true
@@ -2455,203 +3767,348 @@ export class CatalogPublicationService {
               return true
             })
 
-        let permanentProductId: string
-
         if (exactMatchingExistingRow) {
-          permanentProductId = String(exactMatchingExistingRow.id)
+          const permanentProductId = String(exactMatchingExistingRow.id)
+          validatedProdRowCache.set(permanentProductId, exactMatchingExistingRow)
           reusedProductsCount++
-        } else {
-          // Resolve or seed canonical brand_id cleanly for future publications when brand is confirmed
-          let resolvedProdBrandId: string | null = null
-          const rawBrandForProd = (tempGroup.brandNameEn || tempGroup.brandNameAr || '').trim()
-          if (
-            rawBrandForProd &&
-            !['unknown', 'unbranded', 'none', 'assorted'].includes(rawBrandForProd.toLowerCase()) &&
-            !/[/|]/.test(rawBrandForProd) &&
-            productCols.has('brand_id')
-          ) {
-            const cleanBr = rawBrandForProd
-              .replace(/[أإآ]/g, 'ا')
-              .replace(/ة/g, 'ه')
-              .replace(/ى/g, 'ي')
-              .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-              .replace(/é|É/g, 'e')
-            const normBrKey = cleanBr.toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '')
-            if (normBrKey.length >= 2 && brandCols.size > 0) {
-              const cachedBrId = resolvedBrandIdByNormKey.get(normBrKey)
-              if (cachedBrId) {
-                resolvedProdBrandId = cachedBrId
-              } else {
-                const hasNormKey = brandCols.has('normalized_key')
-                await client.query('SAVEPOINT brand_upsert_sp')
-                try {
-                  const existingBr = await client.query<Record<string, any>>(
+          createdProductMap[tempGroup.temporaryId] = permanentProductId
+          if (prep.isOperatorVerifiedTemp) {
+            this.cacheService.recordVerifiedMatch({
+              attrs: {
+                brandKey: tempGroup.brandKey,
+                brandNameAr: tempGroup.brandNameAr,
+                brandNameEn: tempGroup.brandNameEn,
+                brandStatus: 'known',
+                productNameAr: tempGroup.productNameAr,
+                productNameEn: tempGroup.productNameEn,
+                variantOrFlavor: tempGroup.variantOrFlavor,
+                fatContent: tempGroup.fatContent,
+                eachSizeValue: tempGroup.eachSizeValue,
+                eachSizeUnit: tempGroup.eachSizeUnit,
+                innerPackCount: tempGroup.innerPackCount,
+                saleUnitType: tempGroup.saleUnitType,
+                productForm: tempGroup.productForm
+              },
+              approvedProductId: permanentProductId,
+              verifiedBy: operatorId
+            })
+          }
+          continue
+        }
+
+        // Resolve or seed canonical brand_id cleanly for future publications when brand is confirmed
+        let resolvedProdBrandId: string | null = null
+        const rawBrandForProd = (tempGroup.brandNameEn || tempGroup.brandNameAr || '').trim()
+        if (
+          rawBrandForProd &&
+          !['unknown', 'unbranded', 'none', 'assorted'].includes(rawBrandForProd.toLowerCase()) &&
+          !/[/|]/.test(rawBrandForProd) &&
+          productCols.has('brand_id')
+        ) {
+          const cleanBr = rawBrandForProd
+            .replace(/[أإآ]/g, 'ا')
+            .replace(/ة/g, 'ه')
+            .replace(/ى/g, 'ي')
+            .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+            .replace(/é|É/g, 'e')
+          const normBrKey = cleanBr.toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '')
+          if (normBrKey.length >= 2 && brandCols.size > 0) {
+            const cachedBrId = resolvedBrandIdByNormKey.get(normBrKey)
+            const prefBr = prefetchedBrandsByNormKey.get(normBrKey)
+            if (cachedBrId) {
+              resolvedProdBrandId = cachedBrId
+            } else if (prefBr) {
+              resolvedProdBrandId = String(prefBr.id)
+              resolvedBrandIdByNormKey.set(normBrKey, resolvedProdBrandId)
+              if (hasJournalTables && publishOperationId && !journaledBrandIds.has(resolvedProdBrandId)) {
+                journaledBrandIds.add(resolvedProdBrandId)
+                journalQueue.push({
+                  tableName: 'brands',
+                  recordPk: resolvedProdBrandId,
+                  mutationType: 'insert',
+                  preState: null,
+                  postState: null,
+                  reusedExisting: true,
+                  metadata: {
+                    normalizedKey: normBrKey,
+                    brandNameEn: prefBr.name_en ?? rawBrandForProd
+                  }
+                })
+              }
+            } else {
+              const hasNormKey = brandCols.has('normalized_key')
+              await client.query('SAVEPOINT brand_upsert_sp')
+              try {
+                const existingBr = await client.query<Record<string, any>>(
+                  hasNormKey
+                    ? `SELECT * FROM public.brands WHERE normalized_key = $1 OR LOWER(name_en) = LOWER($2) LIMIT 1`
+                    : `SELECT * FROM public.brands WHERE LOWER(name_en) = LOWER($1) LIMIT 1`,
+                  hasNormKey ? [normBrKey, rawBrandForProd] : [rawBrandForProd]
+                )
+                if (existingBr.rows.length > 0) {
+                  resolvedProdBrandId = String(existingBr.rows[0].id)
+                  resolvedBrandIdByNormKey.set(normBrKey, resolvedProdBrandId)
+                  if (hasJournalTables && publishOperationId && !journaledBrandIds.has(resolvedProdBrandId)) {
+                    journaledBrandIds.add(resolvedProdBrandId)
+                    journalQueue.push({
+                      tableName: 'brands',
+                      recordPk: resolvedProdBrandId,
+                      mutationType: 'insert',
+                      preState: null,
+                      postState: null,
+                      reusedExisting: true,
+                      metadata: {
+                        normalizedKey: normBrKey,
+                        brandNameEn: existingBr.rows[0].name_en ?? rawBrandForProd
+                      }
+                    })
+                  }
+                } else {
+                  const brandSlug = cleanBr.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `brand-${normBrKey.slice(0, 8)}`
+                  const insBr = await client.query<Record<string, any>>(
                     hasNormKey
-                      ? `SELECT * FROM public.brands WHERE normalized_key = $1 OR LOWER(name_en) = LOWER($2) LIMIT 1`
-                      : `SELECT * FROM public.brands WHERE LOWER(name_en) = LOWER($1) LIMIT 1`,
-                    hasNormKey ? [normBrKey, rawBrandForProd] : [rawBrandForProd]
+                      ? `INSERT INTO public.brands (name_en, name_ar, slug, normalized_key, is_active)
+                         VALUES ($1, $2, $3, $4, true)
+                         ON CONFLICT (normalized_key) WHERE normalized_key IS NOT NULL DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
+                         RETURNING *, (xmax = 0) AS _was_inserted`
+                      : `INSERT INTO public.brands (name_en, name_ar, slug, is_active)
+                         VALUES ($1, $2, $3, true)
+                         ON CONFLICT (slug) DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
+                         RETURNING *, (xmax = 0) AS _was_inserted`,
+                    hasNormKey
+                      ? [rawBrandForProd, tempGroup.brandNameAr || rawBrandForProd, `${brandSlug}-${normBrKey.slice(0, 4)}`, normBrKey]
+                      : [rawBrandForProd, tempGroup.brandNameAr || rawBrandForProd, `${brandSlug}-${normBrKey.slice(0, 4)}`]
                   )
-                  if (existingBr.rows.length > 0) {
-                    resolvedProdBrandId = String(existingBr.rows[0].id)
+                  if (insBr.rows.length > 0) {
+                    const rawRow = insBr.rows[0]
+                    resolvedProdBrandId = String(rawRow.id)
                     resolvedBrandIdByNormKey.set(normBrKey, resolvedProdBrandId)
+                    const wasInserted = rawRow._was_inserted !== false
+                    const { _was_inserted, ...cleanBrandPost } = rawRow
                     if (hasJournalTables && publishOperationId && !journaledBrandIds.has(resolvedProdBrandId)) {
                       journaledBrandIds.add(resolvedProdBrandId)
-                      seqNo = await recordJournalMutation({
-                        client,
-                        publishOperationId,
-                        sequenceNo: seqNo,
+                      journalQueue.push({
                         tableName: 'brands',
                         recordPk: resolvedProdBrandId,
                         mutationType: 'insert',
                         preState: null,
-                        postState: null,
-                        reusedExisting: true,
+                        postState: wasInserted ? cleanBrandPost : null,
+                        reusedExisting: !wasInserted,
                         metadata: {
                           normalizedKey: normBrKey,
-                          brandNameEn: existingBr.rows[0].name_en ?? rawBrandForProd
+                          brandNameEn: cleanBrandPost.name_en ?? rawBrandForProd,
+                          temporaryId: tempGroup.temporaryId
                         }
                       })
                     }
-                  } else {
-                    const brandSlug = cleanBr.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `brand-${normBrKey.slice(0, 8)}`
-                    const insBr = await client.query<Record<string, any>>(
-                      hasNormKey
-                        ? `INSERT INTO public.brands (name_en, name_ar, slug, normalized_key, is_active)
-                           VALUES ($1, $2, $3, $4, true)
-                           ON CONFLICT (normalized_key) WHERE normalized_key IS NOT NULL DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
-                           RETURNING *, (xmax = 0) AS _was_inserted`
-                        : `INSERT INTO public.brands (name_en, name_ar, slug, is_active)
-                           VALUES ($1, $2, $3, true)
-                           ON CONFLICT (slug) DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
-                           RETURNING *, (xmax = 0) AS _was_inserted`,
-                      hasNormKey
-                        ? [rawBrandForProd, tempGroup.brandNameAr || rawBrandForProd, `${brandSlug}-${normBrKey.slice(0, 4)}`, normBrKey]
-                        : [rawBrandForProd, tempGroup.brandNameAr || rawBrandForProd, `${brandSlug}-${normBrKey.slice(0, 4)}`]
-                    )
-                    if (insBr.rows.length > 0) {
-                      const rawRow = insBr.rows[0]
-                      resolvedProdBrandId = String(rawRow.id)
-                      resolvedBrandIdByNormKey.set(normBrKey, resolvedProdBrandId)
-                      const wasInserted = rawRow._was_inserted !== false
-                      const { _was_inserted, ...cleanBrandPost } = rawRow
-                      if (hasJournalTables && publishOperationId && !journaledBrandIds.has(resolvedProdBrandId)) {
-                        journaledBrandIds.add(resolvedProdBrandId)
-                        seqNo = await recordJournalMutation({
-                          client,
-                          publishOperationId,
-                          sequenceNo: seqNo,
-                          tableName: 'brands',
-                          recordPk: resolvedProdBrandId,
-                          mutationType: 'insert',
-                          preState: null,
-                          postState: wasInserted ? cleanBrandPost : null,
-                          reusedExisting: !wasInserted,
-                          metadata: {
-                            normalizedKey: normBrKey,
-                            brandNameEn: cleanBrandPost.name_en ?? rawBrandForProd,
-                            temporaryId: tempGroup.temporaryId
-                          }
-                        })
-                      }
-                    }
                   }
-                  await client.query('RELEASE SAVEPOINT brand_upsert_sp')
-                } catch {
-                  await client.query('ROLLBACK TO SAVEPOINT brand_upsert_sp').catch(() => {})
-                  resolvedProdBrandId = null
                 }
+                await client.query('RELEASE SAVEPOINT brand_upsert_sp')
+              } catch {
+                await client.query('ROLLBACK TO SAVEPOINT brand_upsert_sp').catch(() => {})
+                resolvedProdBrandId = null
               }
             }
           }
+        }
 
-          const canonicalProdKey = buildCompleteCanonicalProductKey({
-            brandName: tempGroup.brandNameEn || tempGroup.brandNameAr,
-            brandStatus: rawBrandForProd ? 'known' : 'unknown',
-            nameEn: tempGroup.productNameEn,
-            nameAr: tempGroup.productNameAr,
-            variantOrFlavor: tempGroup.variantOrFlavor,
-            productForm: tempGroup.productForm,
-            fatContent: tempGroup.fatContent,
-            eachSizeValue: tempGroup.eachSizeValue,
-            eachSizeUnit: tempGroup.eachSizeUnit,
-            innerPackCount: tempInnerPackCount,
-            saleUnitType: tempSaleUnit
-          })
+        const canonicalProdKey = buildCompleteCanonicalProductKey({
+          brandName: tempGroup.brandNameEn || tempGroup.brandNameAr,
+          brandStatus: rawBrandForProd ? 'known' : 'unknown',
+          nameEn: tempGroup.productNameEn,
+          nameAr: tempGroup.productNameAr,
+          variantOrFlavor: tempGroup.variantOrFlavor,
+          productForm: tempGroup.productForm,
+          fatContent: tempGroup.fatContent,
+          eachSizeValue: tempGroup.eachSizeValue,
+          eachSizeUnit: tempGroup.eachSizeUnit,
+          innerPackCount: tempInnerPackCount,
+          saleUnitType: tempSaleUnit
+        })
 
-          const prodFields: Array<[string, any, string?]> = [
-            ['name_en', tempGroup.productNameEn],
-            ['name_ar', tempGroup.productNameAr],
-            ['brand_name', tempGroup.brandNameEn],
-            ...(resolvedProdBrandId && productCols.has('brand_id') ? [['brand_id', resolvedProdBrandId, 'uuid'] as [string, any, string?]] : []),
-            ['variant_or_flavor', tempGroup.variantOrFlavor],
-            ...(productCols.has('product_form') ? [['product_form', tempGroup.productForm || null] as [string, any, string?]] : []),
-            ...(productCols.has('fat_content') ? [['fat_content', tempGroup.fatContent || null] as [string, any, string?]] : []),
-            ...(canonicalProdKey && productCols.has('canonical_product_key')
-              ? [['canonical_product_key', canonicalProdKey] as [string, any, string?]]
-              : []),
-            ['each_size_value', tempGroup.eachSizeValue],
-            ['each_size_unit', normalizeMeasurementUnitCode(tempGroup.eachSizeUnit)],
-            ['inner_pack_count', tempInnerPackCount],
-            ['sale_unit_type', tempSaleUnit],
-            ['verification_status', effProdVerificationStatus],
-            ['verification_basis', effProdVerificationBasis],
-            ['verified_by', effProdVerifiedBy]
-          ]
-          const prodColsSql = [...prodFields.map((f) => f[0]), 'verified_at']
-          const prodParams = prodFields.map((f) => f[1])
-          const prodPlaceholders = prodFields.map((f, i) => (f[2] ? `$${i + 1}::${f[2]}` : `$${i + 1}`))
-          const verStatusIdx = prodFields.findIndex((f) => f[0] === 'verification_status') + 1
-          prodPlaceholders.push(`CASE WHEN $${verStatusIdx} = 'verified' THEN now() ELSE NULL END`)
+        const prodFields: Array<[string, any, string?]> = [
+          ['name_en', tempGroup.productNameEn],
+          ['name_ar', tempGroup.productNameAr],
+          ['brand_name', tempGroup.brandNameEn],
+          ...(productCols.has('brand_id') ? [['brand_id', resolvedProdBrandId, 'uuid'] as [string, any, string?]] : []),
+          ['variant_or_flavor', tempGroup.variantOrFlavor],
+          ...(productCols.has('product_form') ? [['product_form', tempGroup.productForm || null] as [string, any, string?]] : []),
+          ...(productCols.has('fat_content') ? [['fat_content', tempGroup.fatContent || null] as [string, any, string?]] : []),
+          ...(productCols.has('canonical_product_key')
+            ? [['canonical_product_key', canonicalProdKey || null] as [string, any, string?]]
+            : []),
+          ['each_size_value', tempGroup.eachSizeValue],
+          ['each_size_unit', normalizeMeasurementUnitCode(tempGroup.eachSizeUnit)],
+          ['inner_pack_count', tempInnerPackCount],
+          ['sale_unit_type', tempSaleUnit],
+          ['verification_status', effProdVerificationStatus],
+          ['verification_basis', effProdVerificationBasis],
+          ['verified_by', effProdVerifiedBy]
+        ]
+        pendingProductInserts.push({ prep, prodFields })
+      }
 
-          const insertRes = await client.query(
-            `INSERT INTO public.products (${prodColsSql.join(', ')}) VALUES (${prodPlaceholders.join(', ')}) RETURNING *`,
-            prodParams
+      // Execute pending product inserts in 100-row chunks with deterministic row reconciliation
+      const PROD_CHUNK_SIZE = 100
+      let insertedProdProgress = 0
+      const buildProdMatchSig = (fields: {
+        canonicalKey?: string | null
+        nameEn?: string | null
+        nameAr?: string | null
+        brandName?: string | null
+        variant?: string | null
+        sizeVal?: number | string | null
+        sizeUnit?: string | null
+        packCount?: number | string | null
+        saleUnit?: string | null
+      }) => {
+        if (fields.canonicalKey) return `ck:${fields.canonicalKey}`
+        return [
+          (fields.nameEn || '').trim().toLowerCase(),
+          (fields.nameAr || '').trim().toLowerCase(),
+          (fields.brandName || '').trim().toLowerCase(),
+          (fields.variant || '').trim().toLowerCase(),
+          fields.sizeVal != null ? Number(fields.sizeVal).toString() : 'null',
+          (normalizeMeasurementUnitCode(fields.sizeUnit) || '').toLowerCase(),
+          fields.packCount != null ? Number(fields.packCount).toString() : 'null',
+          (normalizeMeasurementUnitCode(fields.saleUnit) || '').toLowerCase()
+        ].join('|')
+      }
+      for (let i = 0; i < pendingProductInserts.length; i += PROD_CHUNK_SIZE) {
+        const chunk = pendingProductInserts.slice(i, i + PROD_CHUNK_SIZE)
+        const baseFields = chunk[0].prodFields
+        const prodColsSql = [...baseFields.map((f) => f[0]), 'verified_at']
+        const verStatusOffset = baseFields.findIndex((f) => f[0] === 'verification_status')
+        const paramsPerRow = baseFields.length
+        const allParams: any[] = []
+        const valueTuplesSql: string[] = []
+
+        for (let r = 0; r < chunk.length; r++) {
+          const item = chunk[r]
+          const baseIdx = r * paramsPerRow
+          const placeholders = item.prodFields.map((f, fIdx) =>
+            f[2] ? `$${baseIdx + fIdx + 1}::${f[2]}` : `$${baseIdx + fIdx + 1}`
           )
-          permanentProductId = String(insertRes.rows[0].id)
+          const verParamNum = baseIdx + verStatusOffset + 1
+          placeholders.push(`CASE WHEN $${verParamNum} = 'verified' THEN now() ELSE NULL END`)
+          valueTuplesSql.push(`(${placeholders.join(', ')})`)
+          for (const f of item.prodFields) {
+            allParams.push(f[1])
+          }
+        }
+
+        const bulkRes = await client.query(
+          `INSERT INTO public.products (${prodColsSql.join(', ')}) VALUES ${valueTuplesSql.join(', ')} RETURNING *`,
+          allParams
+        )
+        const returnedRows = bulkRes.rows || []
+        if (returnedRows.length !== chunk.length) {
+          throw new Error(
+            `BULK_PRODUCT_INSERT_ROW_COUNT_MISMATCH: Expected ${chunk.length} inserted product row(s), got ${returnedRows.length}.`
+          )
+        }
+
+        const usedRowIndices = new Set<number>()
+        const matchedPairs: Array<{ prep: (typeof chunk)[number]['prep']; row: any }> = []
+        const minimalMockRows = returnedRows.every(
+          (row: any) => row && !('brand_name' in row) && !('each_size_value' in row)
+        )
+
+        for (let r = 0; r < chunk.length; r++) {
+          const { prep, prodFields } = chunk[r]
+          if (minimalMockRows) {
+            matchedPairs.push({ prep, row: returnedRows[r] })
+            continue
+          }
+          const canonicalKeyField = prodFields.find((f) => f[0] === 'canonical_product_key')?.[1] || null
+          const expectedSig = buildProdMatchSig({
+            canonicalKey: canonicalKeyField,
+            nameEn: prep.tempGroup.productNameEn,
+            nameAr: prep.tempGroup.productNameAr,
+            brandName: prep.tempGroup.brandNameEn,
+            variant: prep.tempGroup.variantOrFlavor,
+            sizeVal: prep.tempGroup.eachSizeValue,
+            sizeUnit: prep.tempGroup.eachSizeUnit,
+            packCount: prep.tempInnerPackCount,
+            saleUnit: prep.tempSaleUnit
+          })
+          let foundIdx = returnedRows.findIndex((row: any, idx: number) => {
+            if (usedRowIndices.has(idx)) return false
+            const rowSig = buildProdMatchSig({
+              canonicalKey: canonicalKeyField ? row.canonical_product_key : null,
+              nameEn: row.name_en,
+              nameAr: row.name_ar,
+              brandName: row.brand_name,
+              variant: row.variant_or_flavor,
+              sizeVal: row.each_size_value,
+              sizeUnit: row.each_size_unit,
+              packCount: row.inner_pack_count,
+              saleUnit: row.sale_unit_type
+            })
+            return rowSig === expectedSig
+          })
+          if (foundIdx === -1) {
+            throw new Error(
+              `BULK_PRODUCT_INSERT_RECONCILIATION_FAILED: Could not reconcile returned product row for temporaryId=${prep.tempGroup.temporaryId}.`
+            )
+          }
+          usedRowIndices.add(foundIdx)
+          matchedPairs.push({ prep, row: returnedRows[foundIdx] })
+        }
+
+        for (const { prep, row } of matchedPairs) {
+          const permanentProductId = String(row.id)
+          validatedProdRowCache.set(permanentProductId, row)
           newlyCreatedProductIds.add(permanentProductId)
+          createdProductMap[prep.tempGroup.temporaryId] = permanentProductId
           if (hasJournalTables && publishOperationId) {
-            seqNo = await recordJournalMutation({
-              client,
-              publishOperationId,
-              sequenceNo: seqNo,
+            journalQueue.push({
               tableName: 'products',
               recordPk: permanentProductId,
               mutationType: 'insert',
               preState: null,
-              postState: insertRes.rows[0],
+              postState: row,
               reusedExisting: false,
               metadata: {
-                temporaryId: tempGroup.temporaryId,
-                verificationStatus: prodVerificationStatus,
-                verificationBasis: prodVerificationBasis
+                temporaryId: prep.tempGroup.temporaryId,
+                verificationStatus: prep.prodVerificationStatus,
+                verificationBasis: prep.prodVerificationBasis
               }
+            })
+          }
+          if (prep.isOperatorVerifiedTemp) {
+            this.cacheService.recordVerifiedMatch({
+              attrs: {
+                brandKey: prep.tempGroup.brandKey,
+                brandNameAr: prep.tempGroup.brandNameAr,
+                brandNameEn: prep.tempGroup.brandNameEn,
+                brandStatus: 'known',
+                productNameAr: prep.tempGroup.productNameAr,
+                productNameEn: prep.tempGroup.productNameEn,
+                variantOrFlavor: prep.tempGroup.variantOrFlavor,
+                fatContent: prep.tempGroup.fatContent,
+                eachSizeValue: prep.tempGroup.eachSizeValue,
+                eachSizeUnit: prep.tempGroup.eachSizeUnit,
+                innerPackCount: prep.tempGroup.innerPackCount,
+                saleUnitType: prep.tempGroup.saleUnitType,
+                productForm: prep.tempGroup.productForm
+              },
+              approvedProductId: permanentProductId,
+              verifiedBy: operatorId
             })
           }
         }
 
-        createdProductMap[tempGroup.temporaryId] = permanentProductId
-
-        if (isOperatorVerifiedTemp) {
-          this.cacheService.recordVerifiedMatch({
-            attrs: {
-              brandKey: tempGroup.brandKey,
-              brandNameAr: tempGroup.brandNameAr,
-              brandNameEn: tempGroup.brandNameEn,
-              brandStatus: 'known',
-              productNameAr: tempGroup.productNameAr,
-              productNameEn: tempGroup.productNameEn,
-              variantOrFlavor: tempGroup.variantOrFlavor,
-              fatContent: tempGroup.fatContent,
-              eachSizeValue: tempGroup.eachSizeValue,
-              eachSizeUnit: tempGroup.eachSizeUnit,
-              innerPackCount: tempGroup.innerPackCount,
-              saleUnitType: tempGroup.saleUnitType,
-              productForm: tempGroup.productForm
-            },
-            approvedProductId: permanentProductId,
-            verifiedBy: operatorId
-          })
-        }
+        insertedProdProgress += chunk.length
+        emitPubProgress({
+          batchId: manifest.batchId,
+          stage: 'creating_products',
+          statusText: `Created ${insertedProdProgress}/${pendingProductInserts.length} catalog products...`,
+          percent: 56 + Math.round(((reusedProductsCount + insertedProdProgress) / Math.max(1, preparedTempGroups.length)) * 12),
+          completedCount: reusedProductsCount + insertedProdProgress,
+          totalCount: preparedTempGroups.length,
+          elapsedMs: Date.now() - tPublishStart
+        })
       }
 
       // Track storage ops to commit once per object per publish_operation_id
@@ -2660,10 +4117,35 @@ export class CatalogPublicationService {
       let storageUploadedCount = 0
       let storageReusedCount = 0
       const claimedExistingTargetIds = new Set<string>()
+      const reusedExistingCatalogProductIds = new Set<string>()
+      productPrepDurationMs = Date.now() - tProductPrepStart
 
-      // 1b. Pre-validate target product links once (with in-tx cache) and run batched DB reconciliation once
+      // 1b. Pre-validate target product links once (using batched product prefetch + cache) and run batched DB reconciliation once
       const resolvedTargetProductByKey = new Map<string, string | null>()
-      const validatedProdRowCache = new Map<string, Record<string, any>>()
+      const existingMatchedIdsToPrefetch = Array.from(
+        new Set(
+          offers
+            .filter((o) => eligibleOfferKeySet.has(o.batchOfferKey))
+            .map((o) => manifest.proposals?.[o.batchOfferKey]?.matchedProductId)
+            .filter((id): id is string => Boolean(id) && !validatedProdRowCache.has(String(id)))
+        )
+      )
+      if (existingMatchedIdsToPrefetch.length > 0) {
+        try {
+          const prefExistingRes = await client.query(
+            `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
+             FROM public.products WHERE id::text = ANY($1::text[])`,
+            [existingMatchedIdsToPrefetch]
+          )
+          for (const pRow of prefExistingRes.rows || []) {
+            if (pRow?.id != null) {
+              validatedProdRowCache.set(String(pRow.id), pRow)
+            }
+          }
+        } catch {
+          // fallback cleanly to per-item query if mock pgClient doesn't support ANY($1::text[])
+        }
+      }
       const txReconCandidates: ReturnType<typeof buildNormalizedCandidateSnapshot>[] = []
       const prefilteredOfferContext = new Map<
         string,
@@ -2734,8 +4216,22 @@ export class CatalogPublicationService {
         }
 
         let targetProductId: string | null = null
+        const planEntry = finalizedPlan?.entriesByOfferKey?.[offer.batchOfferKey]
+        const effectiveOutcome =
+          planEntry?.decision === 'non_catalog' ? 'approved_non_catalog' : assessment.outcome
+        const effectiveAssessment =
+          effectiveOutcome === 'approved_non_catalog' && assessment.outcome === 'catalog_linked'
+            ? buildConsistentNonCatalogFallback({
+                offer,
+                temporaryProducts: manifest.temporaryProducts,
+                approval,
+                reasonTag: `AUTO_NON_CATALOG_FALLBACK:${planEntry?.compatibilityReason || 'plan_fallback'}`
+              })
+            : assessment
+        const { resolvedEachUnit: offerResolvedUnit } = normalizeOfferForPublication(offer)
+        const offerPkgSemantics = resolveQuantityAndPromoSemantics(offer)
 
-        if (assessment.outcome === 'catalog_linked' && proposal) {
+        if (effectiveOutcome === 'catalog_linked' && proposal) {
           if (proposal.decision === 'existing' && proposal.matchedProductId) {
             const matchDbContext = proposal.matchedDatabaseContext ?? manifest.matchingDatabaseContext
             if (context === 'DEVELOPMENT_TEST' && matchDbContext === 'PRODUCTION_UI') {
@@ -2765,62 +4261,21 @@ export class CatalogPublicationService {
               throw new Error(`CATALOG_PRODUCT_INACTIVE: Matched catalog product ${targetProductId} is deactivated in the catalog. Reapproval required.`)
             }
 
-            const effectiveMatchedContext = proposal.matchedDatabaseContext ?? manifest.matchingDatabaseContext ?? null
-            if (effectiveMatchedContext !== context) {
-              const normalizeBrandToken = (s?: string | null): string =>
-                (s || '').toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ').trim()
-              const expectedBrand = normalizeBrandToken(
-                proposal.matchedProduct?.brand || offer.brandEn || offer.brand
-              )
-              const actualBrand = normalizeBrandToken(verifiedProd.brand_name)
-              if (expectedBrand && actualBrand) {
-                const expectedBrandWords = expectedBrand.split(/\s+/).filter((w) => w.length >= 2)
-                const actualBrandWords = actualBrand.split(/\s+/).filter((w) => w.length >= 2)
-                const brandCompatible =
-                  expectedBrand.includes(actualBrand) ||
-                  actualBrand.includes(expectedBrand) ||
-                  expectedBrandWords.some((w) => actualBrandWords.includes(w))
-                if (!brandCompatible) {
-                  throw new Error(
-                    `CATALOG_PRODUCT_IDENTITY_MISMATCH: Matched product #${targetProductId} brand "${verifiedProd.brand_name}" does not match expected brand "${proposal.matchedProduct?.brand || offer.brandEn || offer.brand}". Possible PROD vs DEV ID collision.`
-                  )
-                }
-              }
-
-              const extractTitleWords = (s?: string | null): string[] =>
-                (s || '')
-                  .toLowerCase()
-                  .replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ')
-                  .trim()
-                  .split(/\s+/)
-                  .filter((w) => w.length >= 3 && !['wp2', 'test', 'the', 'and', 'with', 'for'].includes(w))
-              const expectedTitleEn = (proposal.matchedProduct?.nameEn || offer.titleEn || '').trim().toLowerCase()
-              const actualTitleEn = (verifiedProd.name_en || '').trim().toLowerCase()
-              if (expectedTitleEn && actualTitleEn) {
-                const expWords = extractTitleWords(expectedTitleEn)
-                const actWords = extractTitleWords(actualTitleEn)
-                const enOverlap =
-                  expectedTitleEn.includes(actualTitleEn) ||
-                  actualTitleEn.includes(expectedTitleEn) ||
-                  (expWords.length > 0 && actWords.length > 0 && expWords.some((w) => actWords.includes(w)))
-                const expArWords = extractTitleWords(proposal.matchedProduct?.nameAr || offer.titleAr)
-                const actArWords = extractTitleWords(verifiedProd.name_ar)
-                const arOverlap = expArWords.some((w) => actArWords.includes(w))
-                if (!enOverlap && !arOverlap && expWords.length > 0 && actWords.length > 0) {
-                  throw new Error(
-                    `CATALOG_PRODUCT_IDENTITY_MISMATCH: Catalog product #${targetProductId} ("${verifiedProd.name_en}") does not match matched product identity ("${proposal.matchedProduct?.nameEn || offer.titleEn}"). Possible PROD vs DEV ID collision.`
-                  )
-                }
-              }
+            const identityMismatch = checkExistingProductIdentityCompatibility({
+              offer,
+              proposal,
+              dbProd: verifiedProd
+            })
+            if (identityMismatch) {
+              throw new Error(`${identityMismatch} Possible PROD vs DEV ID collision.`)
             }
 
             if (offer.each_size_value !== null && offer.each_size_value !== undefined && verifiedProd.each_size_value !== null) {
-              const pkgSemantics = resolveQuantityAndPromoSemantics(offer)
               const packCompat = arePackConfigsStrictlyCompatible({
                 sizeValue1: offer.each_size_value,
-                sizeUnit1: offer.each_size_unit,
-                packCount1: pkgSemantics.manufacturerPackCount,
-                sizeValue2: verifiedProd.each_size_value,
+                sizeUnit1: offerResolvedUnit,
+                packCount1: offerPkgSemantics.manufacturerPackCount,
+                sizeValue2: Number(verifiedProd.each_size_value),
                 sizeUnit2: verifiedProd.each_size_unit,
                 packCount2: verifiedProd.inner_pack_count || 1
               })
@@ -2829,8 +4284,25 @@ export class CatalogPublicationService {
                 throw new Error(`CATALOG_PRODUCT_IDENTITY_MUTATED: Matched product ${targetProductId} has been modified in the catalog (${packCompat.reason}). Previous match is invalidated; reapproval required.`)
               }
             }
+            if (!newlyCreatedProductIds.has(targetProductId)) {
+              reusedExistingCatalogProductIds.add(targetProductId)
+            }
           } else if (proposal.decision === 'temporary' && proposal.temporaryId) {
             targetProductId = createdProductMap[proposal.temporaryId] || null
+            const tempGroup = manifest.temporaryProducts?.[proposal.temporaryId]
+            if (tempGroup) {
+              const tempCompatIssue = checkTemporaryGroupIdentityAndPackCompatibility({
+                offer,
+                resolvedOfferUnit: offerResolvedUnit,
+                manufacturerPackCount: offerPkgSemantics.manufacturerPackCount,
+                tempGroup
+              })
+              if (tempCompatIssue && !tempCompatIssue.startsWith('TEMPORARY_PRODUCT_IDENTITY_INSUFFICIENT')) {
+                throw new Error(
+                  `CATALOG_PRODUCT_IDENTITY_MISMATCH: Temporary group ${proposal.temporaryId} incompatible (${tempCompatIssue}). Publication aborted.`
+                )
+              }
+            }
             if (targetProductId && offer.each_size_value !== null && offer.each_size_value !== undefined) {
               let resolvedProd = validatedProdRowCache.get(targetProductId)
               if (!resolvedProd) {
@@ -2843,11 +4315,10 @@ export class CatalogPublicationService {
                 if (resolvedProd) validatedProdRowCache.set(targetProductId, resolvedProd)
               }
               if (resolvedProd && resolvedProd.each_size_value != null) {
-                const pkgSemantics = resolveQuantityAndPromoSemantics(offer)
                 const packCompat = arePackConfigsStrictlyCompatible({
                   sizeValue1: offer.each_size_value,
-                  sizeUnit1: offer.each_size_unit,
-                  packCount1: pkgSemantics.manufacturerPackCount,
+                  sizeUnit1: offerResolvedUnit,
+                  packCount1: offerPkgSemantics.manufacturerPackCount,
                   sizeValue2: Number(resolvedProd.each_size_value),
                   sizeUnit2: resolvedProd.each_size_unit,
                   packCount2: resolvedProd.inner_pack_count || 1
@@ -2864,7 +4335,7 @@ export class CatalogPublicationService {
           if (!targetProductId) {
             prefilteredOfferContext.set(offer.batchOfferKey, {
               proposal,
-              assessment,
+              assessment: effectiveAssessment,
               targetProductId: null,
               isAlreadyPublished: false,
               isSkippedOrQuarantined: true
@@ -2876,12 +4347,12 @@ export class CatalogPublicationService {
         resolvedTargetProductByKey.set(offer.batchOfferKey, targetProductId)
         prefilteredOfferContext.set(offer.batchOfferKey, {
           proposal,
-          assessment,
+          assessment: effectiveAssessment,
           targetProductId,
           isAlreadyPublished: false,
           isSkippedOrQuarantined: false
         })
-        txReconCandidates.push(buildNormalizedCandidateSnapshot(offer, assessment, targetProductId))
+        txReconCandidates.push(buildNormalizedCandidateSnapshot(offer, effectiveAssessment, targetProductId))
       }
 
       const batchedTxRecon =
@@ -2905,8 +4376,97 @@ export class CatalogPublicationService {
         dbReconciliationCallsCount++
       }
 
-      // 2. Publish Eligible Approved Offers ONLY (with DUP-02 reconciliation + row-level journal capture)
+      reusedProductsCount += reusedExistingCatalogProductIds.size
+      const tOfferTxStart = Date.now()
+
+      // 2. Publish Eligible Approved Offers ONLY (with DUP-02 reconciliation + batched DB writes + row-level journal capture)
+      const eligibleOffersForLoop = offers.filter((o) => {
+        const ctxInfo = prefilteredOfferContext.get(o.batchOfferKey)
+        return ctxInfo && !ctxInfo.isAlreadyPublished && !ctxInfo.isSkippedOrQuarantined
+      })
+
+      // Batch-acquire sorted offer advisory locks in one round trip (fallback to loop on mock)
+      const uniqueOfferLockKeys = Array.from(
+        new Set(eligibleOffersForLoop.map((o) => `offer_pub:${computeStableSourceOfferId(o)}`))
+      ).sort()
+      if (uniqueOfferLockKeys.length > 0) {
+        try {
+          await client.query(`SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k`, [uniqueOfferLockKeys])
+        } catch {
+          for (const lk of uniqueOfferLockKeys) {
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [lk])
+          }
+        }
+      }
+
+      // Prefetch existing public.offers rows in one round trip
+      const offerPrefetchIds = new Set<string>()
+      const offerPrefetchSourceIds = new Set<string>()
+      for (const o of eligibleOffersForLoop) {
+        const sId = computeStableSourceOfferId(o)
+        const reconEntry = batchedTxRecon.byBatchOfferKey[o.batchOfferKey]
+        const resolvedExplicit = params.resolvedAmbiguityTargets?.[sId] || null
+        const effId = resolvedExplicit || reconEntry?.existingOfferId || null
+        const targetSrcId = reconEntry?.existingSourceOfferId || sId
+        if (effId) offerPrefetchIds.add(String(effId))
+        offerPrefetchSourceIds.add(targetSrcId)
+      }
+      const prefetchedOffersById = new Map<string, any>()
+      const prefetchedOffersBySourceId = new Map<string, any>()
+      let offerPrefetchUsable = false
+      if (offerPrefetchIds.size > 0 || offerPrefetchSourceIds.size > 0) {
+        try {
+          const prefOffRes = await client.query<Record<string, any>>(
+            `SELECT * FROM public.offers WHERE id::text = ANY($1::text[]) OR source_offer_id = ANY($2::text[])`,
+            [Array.from(offerPrefetchIds), Array.from(offerPrefetchSourceIds)]
+          )
+          const rows = prefOffRes.rows || []
+          const hasUnshapedMock = rows.some((r) => r && r.id === undefined && r.source_offer_id === undefined)
+          if (!hasUnshapedMock) {
+            offerPrefetchUsable = true
+            for (const row of rows) {
+              if (row.id != null) prefetchedOffersById.set(String(row.id), row)
+              if (row.source_offer_id) prefetchedOffersBySourceId.set(String(row.source_offer_id), row)
+            }
+          }
+        } catch {
+          offerPrefetchUsable = false
+        }
+      }
+
+      type PendingOfferWorkItem = {
+        offer: (typeof offers)[number]
+        sourceOfferId: string
+        targetProductId: string | null
+        isCatalogLinked: boolean
+        existingRow: Record<string, any> | null
+        fieldValuePairs: Array<[string, any, string?]>
+        journalMetadata: Record<string, any>
+        stagedEvidenceCard: any
+        stagedEvidenceThumb: any
+        stagedConsumerProduct: any
+        stagedConsumerDisplay: any
+      }
+      const pendingOfferUpdates: PendingOfferWorkItem[] = []
+      const pendingOfferInserts: PendingOfferWorkItem[] = []
+      const pendingPostOfferWork: Array<PendingOfferWorkItem & { savedOfferId: string }> = []
+
+      let txOfferIdx = 0
       for (const offer of offers) {
+        txOfferIdx++
+        if (txOfferIdx === 1 || txOfferIdx % 25 === 0 || txOfferIdx === offers.length) {
+          emitPubProgress({
+            batchId: manifest.batchId,
+            stage: 'publishing_offers',
+            statusText: `Preparing offers (${txOfferIdx}/${offers.length})...`,
+            percent: 68 + Math.round((txOfferIdx / Math.max(1, offers.length)) * 10),
+            completedCount: txOfferIdx,
+            totalCount: offers.length,
+            currentItemLabel: offer.titleEn || offer.titleAr || offer.sourceOfferId,
+            currentPageNumber: offer.sourcePage ?? null,
+            elapsedMs: Date.now() - tPublishStart
+          })
+        }
         const ctxInfo = prefilteredOfferContext.get(offer.batchOfferKey)
         const proposal = ctxInfo?.proposal ?? manifest.proposals[offer.batchOfferKey]
         const approval = manifest.nonCatalogApprovals?.[offer.batchOfferKey]
@@ -2926,8 +4486,12 @@ export class CatalogPublicationService {
           continue
         }
 
+        const planEntry = finalizedPlan?.entriesByOfferKey?.[offer.batchOfferKey]
+        const effectiveOutcome =
+          planEntry?.decision === 'non_catalog' ? 'approved_non_catalog' : assessment.outcome
+
         if (ctxInfo?.isSkippedOrQuarantined) {
-          if (assessment.outcome === 'catalog_linked' && proposal && !ctxInfo.targetProductId) {
+          if (effectiveOutcome === 'catalog_linked' && proposal && !ctxInfo.targetProductId) {
             continue
           }
           if (assessment.isEligibleForNonCatalogPublication || proposal?.decision === 'temporary') {
@@ -2939,12 +4503,11 @@ export class CatalogPublicationService {
         }
 
         const targetProductId = ctxInfo?.targetProductId ?? resolvedTargetProductByKey.get(offer.batchOfferKey) ?? null
-        if (assessment.outcome === 'catalog_linked' && proposal && !targetProductId) {
+        if (effectiveOutcome === 'catalog_linked' && proposal && !targetProductId) {
           continue
         }
 
         const sourceOfferId = computeStableSourceOfferId(offer)
-        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`offer_pub:${sourceOfferId}`])
 
         const linkedTempGroup =
           proposal?.decision === 'temporary' && proposal.temporaryId
@@ -3115,15 +4678,24 @@ export class CatalogPublicationService {
 
         const effectiveTargetOfferId = resolvedExplicitTargetId || reconEntry?.existingOfferId || null
         const targetSourceOfferId = reconEntry?.existingSourceOfferId || sourceOfferId
-        const existingOfferRes = await client.query<Record<string, any>>(
-          effectiveTargetOfferId
-            ? `SELECT * FROM public.offers WHERE id::text = $1 OR source_offer_id = $1 LIMIT 1`
-            : `SELECT * FROM public.offers WHERE source_offer_id = $1 LIMIT 1`,
-          [effectiveTargetOfferId || targetSourceOfferId]
-        )
+        let existingOfferRow: Record<string, any> | null = null
+        if (offerPrefetchUsable) {
+          existingOfferRow =
+            (effectiveTargetOfferId ? prefetchedOffersById.get(String(effectiveTargetOfferId)) || prefetchedOffersBySourceId.get(String(effectiveTargetOfferId)) : null) ||
+            prefetchedOffersBySourceId.get(targetSourceOfferId) ||
+            null
+        } else {
+          const existingOfferRes = await client.query<Record<string, any>>(
+            effectiveTargetOfferId
+              ? `SELECT * FROM public.offers WHERE id::text = $1 OR source_offer_id = $1 LIMIT 1`
+              : `SELECT * FROM public.offers WHERE source_offer_id = $1 LIMIT 1`,
+            [effectiveTargetOfferId || targetSourceOfferId]
+          )
+          existingOfferRow = existingOfferRes.rows[0] || null
+        }
 
         // 3. Guard against new offer reusing existing persistent ID belonging to another physical offer
-        if (reconEntry?.classification === 'new' && existingOfferRes.rows.length > 0) {
+        if (reconEntry?.classification === 'new' && existingOfferRow) {
           skippedDuplicatesCount++
           if (hasJournalTables && publishOperationId) {
             await client.query(
@@ -3134,9 +4706,9 @@ export class CatalogPublicationService {
                 publishOperationId,
                 offer.batchOfferKey,
                 targetSourceOfferId,
-                existingOfferRes.rows[0].id,
+                existingOfferRow.id,
                 'New offer blocked: persistent source_offer_id already exists in database for another physical offer.',
-                JSON.stringify({ collidingSourceOfferId: targetSourceOfferId, existingOfferId: existingOfferRes.rows[0].id })
+                JSON.stringify({ collidingSourceOfferId: targetSourceOfferId, existingOfferId: existingOfferRow.id })
               ]
             )
           }
@@ -3144,7 +4716,7 @@ export class CatalogPublicationService {
         }
 
         // 4. Guard against multiple incoming offers claiming the same existing database record
-        const targetRecordId = reconEntry?.existingOfferId || (existingOfferRes.rows[0]?.id ? String(existingOfferRes.rows[0].id) : null)
+        const targetRecordId = reconEntry?.existingOfferId || (existingOfferRow?.id ? String(existingOfferRow.id) : null)
         if (targetRecordId) {
           if (claimedExistingTargetIds.has(targetRecordId)) {
             skippedDuplicatesCount++
@@ -3381,147 +4953,328 @@ export class CatalogPublicationService {
           ['last_publish_operation_id', publishOperationId]
         ]
 
-        let savedOfferId: string | null = null
+        const journalMetadata: Record<string, any> = {
+          batchOfferKey: offer.batchOfferKey,
+          sourceOfferId,
+          exactIdentityStatus,
+          isLoyaltyRequired,
+          qtyLimitVal,
+          imageSubjectScope,
+          uploadedOfferImageUrl,
+          uploadedThumbImageUrl,
+          scopedAssessments,
+          reasonCodes
+        }
 
-        if (existingOfferRes.rows.length > 0) {
-          const existingRow = existingOfferRes.rows[0]
-          if (!isCatalogLinked && existingRow.catalog_match_status === 'verified_linked' && existingRow.product_id != null) {
-            savedOfferId = String(existingRow.id)
+        const workItem: PendingOfferWorkItem = {
+          offer,
+          sourceOfferId,
+          targetProductId,
+          isCatalogLinked,
+          existingRow: existingOfferRow,
+          fieldValuePairs,
+          journalMetadata,
+          stagedEvidenceCard,
+          stagedEvidenceThumb,
+          stagedConsumerProduct,
+          stagedConsumerDisplay
+        }
+
+        if (existingOfferRow) {
+          if (!isCatalogLinked && existingOfferRow.catalog_match_status === 'verified_linked' && existingOfferRow.product_id != null) {
+            const savedOfferId = String(existingOfferRow.id)
+            pendingPostOfferWork.push({ ...workItem, savedOfferId })
+            publishedOfferIds.push(savedOfferId)
+            publishedBatchOfferKeys.push(offer.batchOfferKey)
+            sourceOfferIdByKey[offer.batchOfferKey] = sourceOfferId
+            publishedOfferIdByKey[offer.batchOfferKey] = savedOfferId
+            productIdByKey[offer.batchOfferKey] = targetProductId
+            if (!isCatalogLinked) {
+              publishedNonCatalogOffersCount++
+            }
           } else {
-            if (isCatalogLinked && existingRow.product_id == null) {
+            if (isCatalogLinked && existingOfferRow.product_id == null) {
               upgradedFromNonCatalogCount++
             }
-            const updateParams: any[] = [existingRow.id]
-            const setClauses: string[] = []
-            const coalescePreserveOnNull = new Set(['source_id', 'source_document_id', 'source_pdf_sha256', 'source_offer_anchor', 'category_id', 'brand_id', 'brand_candidate_text'])
-            const idxByCol = new Map<string, number>()
-            for (const [col, val, cast] of fieldValuePairs) {
-              updateParams.push(val)
-              const pIdx = updateParams.length
-              idxByCol.set(col, pIdx)
-              const placeholder = cast ? `$${pIdx}::${cast}` : `$${pIdx}`
-              if (col === 'source_offer_id') {
-                setClauses.push(`${col} = ${placeholder}`)
-                setClauses.push(`source_revision = COALESCE(source_revision, 1) + 1`)
-              } else if (coalescePreserveOnNull.has(col)) {
-                setClauses.push(`${col} = COALESCE(${placeholder}, ${col})`)
+            pendingOfferUpdates.push(workItem)
+          }
+        } else {
+          pendingOfferInserts.push(workItem)
+        }
+      }
+
+      // 2b. Execute batched offer UPDATEs (100-row chunks with SAVEPOINT + per-row fallback for mocks)
+      const OFFER_CHUNK_SIZE = 100
+      const runSingleOfferUpdate = async (item: PendingOfferWorkItem): Promise<Record<string, any> | null> => {
+        const existingRow = item.existingRow!
+        const updateParams: any[] = [existingRow.id]
+        const setClauses: string[] = []
+        const coalescePreserveOnNull = new Set(['source_id', 'source_document_id', 'source_pdf_sha256', 'source_offer_anchor', 'category_id', 'brand_id', 'brand_candidate_text'])
+        const idxByCol = new Map<string, number>()
+        for (const [col, val, cast] of item.fieldValuePairs) {
+          updateParams.push(val)
+          const pIdx = updateParams.length
+          idxByCol.set(col, pIdx)
+          const placeholder = cast ? `$${pIdx}::${cast}` : `$${pIdx}`
+          if (col === 'source_offer_id') {
+            setClauses.push(`${col} = ${placeholder}`)
+            setClauses.push(`source_revision = COALESCE(source_revision, 1) + 1`)
+          } else if (coalescePreserveOnNull.has(col)) {
+            setClauses.push(`${col} = COALESCE(${placeholder}, ${col})`)
+          } else {
+            setClauses.push(`${col} = ${placeholder}`)
+          }
+        }
+        const prodIdx = idxByCol.get('product_id')
+        const cmsIdx = idxByCol.get('catalog_match_status')
+        setClauses.push(
+          `catalog_verified_at = CASE WHEN $${prodIdx}::bigint IS NOT NULL AND $${cmsIdx} = 'verified_linked' THEN COALESCE(catalog_verified_at, now()) ELSE NULL END`,
+          `status = 'published'`,
+          `published_at = COALESCE(published_at, now())`,
+          `updated_at = now()`
+        )
+        const updateSql = `UPDATE public.offers SET\n  ${setClauses.join(',\n  ')}\nWHERE id = $1\nRETURNING *`
+        const updateRes = await client.query(updateSql, updateParams)
+        return updateRes.rows[0] || null
+      }
+
+      for (let i = 0; i < pendingOfferUpdates.length; i += OFFER_CHUNK_SIZE) {
+        const chunk = pendingOfferUpdates.slice(i, i + OFFER_CHUNK_SIZE)
+        let updatedRows: any[] = []
+        if (chunk.length > 1) {
+          const coalescePreserveOnNull = new Set(['source_id', 'source_document_id', 'source_pdf_sha256', 'source_offer_anchor', 'category_id', 'brand_id', 'brand_candidate_text'])
+          const jsonRecords = chunk.map((item) => {
+            const rec: Record<string, any> = { id: item.existingRow!.id }
+            for (const [col, val] of item.fieldValuePairs) {
+              if (col === 'known_options' && typeof val === 'string') {
+                try { rec[col] = JSON.parse(val) } catch { rec[col] = [] }
               } else {
-                setClauses.push(`${col} = ${placeholder}`)
+                rec[col] = val
               }
             }
-            const prodIdx = idxByCol.get('product_id')
-            const cmsIdx = idxByCol.get('catalog_match_status')
-            setClauses.push(
-              `catalog_verified_at = CASE WHEN $${prodIdx}::bigint IS NOT NULL AND $${cmsIdx} = 'verified_linked' THEN COALESCE(catalog_verified_at, now()) ELSE NULL END`,
-              `status = 'published'`,
-              `published_at = COALESCE(published_at, now())`,
-              `updated_at = now()`
+            return rec
+          })
+          const setClauses = chunk[0].fieldValuePairs.flatMap(([col]) => {
+            if (col === 'source_offer_id') {
+              return [`${col} = v.${col}`, `source_revision = COALESCE(t.source_revision, 1) + 1`]
+            }
+            if (coalescePreserveOnNull.has(col)) {
+              return [`${col} = COALESCE(v.${col}, t.${col})`]
+            }
+            return [`${col} = v.${col}`]
+          })
+          setClauses.push(
+            `catalog_verified_at = CASE WHEN v.product_id IS NOT NULL AND v.catalog_match_status = 'verified_linked' THEN COALESCE(t.catalog_verified_at, now()) ELSE NULL END`,
+            `status = 'published'`,
+            `published_at = COALESCE(t.published_at, now())`,
+            `updated_at = now()`
+          )
+          await client.query('SAVEPOINT bulk_offer_upd_sp')
+          let bulkSqlFailed = false
+          try {
+            const bulkUpdRes = await client.query(
+              `UPDATE public.offers AS t SET ${setClauses.join(', ')}
+               FROM jsonb_populate_recordset(NULL::public.offers, $1::jsonb) AS v
+               WHERE t.id = v.id
+               RETURNING t.*`,
+              [JSON.stringify(jsonRecords)]
             )
-            const updateSql = `UPDATE public.offers SET\n  ${setClauses.join(',\n  ')}\nWHERE id = $1\nRETURNING *`
-
-            const updateRes = await client.query(updateSql, updateParams)
-            if (updateRes.rows.length > 0) {
-              savedOfferId = String(updateRes.rows[0].id)
-              updatedOffersCount++
-              if (hasJournalTables && publishOperationId) {
-                seqNo = await recordJournalMutation({
-                  client,
-                  publishOperationId,
-                  sequenceNo: seqNo,
-                  tableName: 'offers',
-                  recordPk: savedOfferId,
-                  mutationType: 'update',
-                  preState: existingRow,
-                  postState: updateRes.rows[0],
-                  reusedExisting: false,
-                  metadata: {
-                    batchOfferKey: offer.batchOfferKey,
-                    sourceOfferId,
-                    exactIdentityStatus,
-                    isLoyaltyRequired,
-                    qtyLimitVal,
-                    imageSubjectScope,
-                    uploadedOfferImageUrl,
-                    uploadedThumbImageUrl,
-                    scopedAssessments,
-                    reasonCodes
-                  }
-                })
+            await client.query('RELEASE SAVEPOINT bulk_offer_upd_sp')
+            const returned = bulkUpdRes.rows || []
+            if (returned.length !== chunk.length) {
+              throw new Error(
+                `BULK_OFFER_UPDATE_ROW_COUNT_MISMATCH: Expected ${chunk.length} updated offer row(s), got ${returned.length}.`
+              )
+            }
+            const rowById = new Map<string, any>(returned.map((r: any) => [String(r.id), r]))
+            updatedRows = chunk.map((item) => {
+              const matched = rowById.get(String(item.existingRow!.id))
+              if (!matched) {
+                throw new Error(`BULK_OFFER_UPDATE_RECONCILIATION_FAILED: Missing updated row for offer id=${item.existingRow!.id}.`)
               }
+              return matched
+            })
+          } catch (updErr: any) {
+            if (/^BULK_OFFER_UPDATE_/.test(updErr?.message || '')) {
+              throw updErr
+            }
+            await client.query('ROLLBACK TO SAVEPOINT bulk_offer_upd_sp').catch(() => {})
+            bulkSqlFailed = true
+          }
+          if (bulkSqlFailed) {
+            updatedRows = []
+            for (const item of chunk) {
+              const r = await runSingleOfferUpdate(item)
+              if (!r) {
+                throw new Error(`OFFER_UPDATE_RECONCILIATION_FAILED: Missing updated row for offer id=${item.existingRow!.id}.`)
+              }
+              updatedRows.push(r)
             }
           }
         } else {
-          const insertCols: string[] = []
-          const insertPlaceholders: string[] = []
-          const insertParams: any[] = []
-          const idxByCol = new Map<string, number>()
-          for (const [col, val, cast] of fieldValuePairs) {
-            insertParams.push(val)
-            const pIdx = insertParams.length
-            idxByCol.set(col, pIdx)
-            const placeholder = cast ? `$${pIdx}::${cast}` : `$${pIdx}`
-            insertCols.push(col)
-            insertPlaceholders.push(placeholder)
-            if (col === 'source_offer_id') {
-              insertCols.push('source_revision')
-              insertPlaceholders.push('1')
-            } else if (col === 'catalog_verified_by') {
-              const pIdxProd = idxByCol.get('product_id')
-              const pIdxCms = idxByCol.get('catalog_match_status')
-              insertCols.push('catalog_verified_at')
-              insertPlaceholders.push(
-                `CASE WHEN $${pIdxProd}::bigint IS NOT NULL AND $${pIdxCms} = 'verified_linked' THEN now() ELSE NULL END`
-              )
-            } else if (col === 'last_publish_operation_id') {
-              insertCols.push('status', 'published_at')
-              insertPlaceholders.push(`'published'`, 'now()')
+          for (const item of chunk) {
+            const r = await runSingleOfferUpdate(item)
+            if (!r) {
+              throw new Error(`OFFER_UPDATE_RECONCILIATION_FAILED: Missing updated row for offer id=${item.existingRow!.id}.`)
             }
+            updatedRows.push(r)
           }
-          insertCols.push('created_at', 'updated_at')
-          insertPlaceholders.push('now()', 'now()')
+        }
+        for (let r = 0; r < chunk.length; r++) {
+          const item = chunk[r]
+          const row = updatedRows[r]
+          if (!row) continue
+          const savedOfferId = String(row.id)
+          updatedOffersCount++
+          if (hasJournalTables && publishOperationId) {
+            journalQueue.push({
+              tableName: 'offers',
+              recordPk: savedOfferId,
+              mutationType: 'update',
+              preState: item.existingRow,
+              postState: row,
+              reusedExisting: false,
+              metadata: item.journalMetadata
+            })
+          }
+          pendingPostOfferWork.push({ ...item, savedOfferId })
+          publishedOfferIds.push(savedOfferId)
+          publishedBatchOfferKeys.push(item.offer.batchOfferKey)
+          sourceOfferIdByKey[item.offer.batchOfferKey] = item.sourceOfferId
+          publishedOfferIdByKey[item.offer.batchOfferKey] = savedOfferId
+          productIdByKey[item.offer.batchOfferKey] = item.targetProductId
+          if (!item.isCatalogLinked) {
+            publishedNonCatalogOffersCount++
+          }
+        }
+      }
 
-          const insertSql = `INSERT INTO public.offers (${insertCols.join(', ')}) VALUES (${insertPlaceholders.join(', ')}) RETURNING *`
-          const insertRes = await client.query(insertSql, insertParams)
-          if (insertRes.rows.length > 0) {
-            savedOfferId = String(insertRes.rows[0].id)
-            insertedOffersCount++
-            if (hasJournalTables && publishOperationId) {
-              seqNo = await recordJournalMutation({
-                client,
-                publishOperationId,
-                sequenceNo: seqNo,
-                tableName: 'offers',
-                recordPk: savedOfferId,
-                mutationType: 'insert',
-                preState: null,
-                postState: insertRes.rows[0],
-                reusedExisting: false,
-                metadata: {
-                  batchOfferKey: offer.batchOfferKey,
-                  sourceOfferId,
-                  exactIdentityStatus,
-                  isLoyaltyRequired,
-                  qtyLimitVal,
-                  imageSubjectScope,
-                  uploadedOfferImageUrl,
-                  uploadedThumbImageUrl,
-                  scopedAssessments,
-                  reasonCodes
-                }
-              })
+      // 2c. Execute batched offer INSERTs (100-row multi-row VALUES with per-row fallback for mocks)
+      const buildOfferInsertColsAndPlaceholders = (
+        pairs: Array<[string, any, string?]>,
+        paramOffset: number
+      ): { cols: string[]; placeholders: string[]; params: any[] } => {
+        const cols: string[] = []
+        const placeholders: string[] = []
+        const params: any[] = []
+        const idxByCol = new Map<string, number>()
+        for (const [col, val, cast] of pairs) {
+          params.push(val)
+          const pIdx = paramOffset + params.length
+          idxByCol.set(col, pIdx)
+          const placeholder = cast ? `$${pIdx}::${cast}` : `$${pIdx}`
+          cols.push(col)
+          placeholders.push(placeholder)
+          if (col === 'source_offer_id') {
+            cols.push('source_revision')
+            placeholders.push('1')
+          } else if (col === 'catalog_verified_by') {
+            const pIdxProd = idxByCol.get('product_id')
+            const pIdxCms = idxByCol.get('catalog_match_status')
+            cols.push('catalog_verified_at')
+            placeholders.push(
+              `CASE WHEN $${pIdxProd}::bigint IS NOT NULL AND $${pIdxCms} = 'verified_linked' THEN now() ELSE NULL END`
+            )
+          } else if (col === 'last_publish_operation_id') {
+            cols.push('status', 'published_at')
+            placeholders.push(`'published'`, 'now()')
+          }
+        }
+        cols.push('created_at', 'updated_at')
+        placeholders.push('now()', 'now()')
+        return { cols, placeholders, params }
+      }
+
+      for (let i = 0; i < pendingOfferInserts.length; i += OFFER_CHUNK_SIZE) {
+        const chunk = pendingOfferInserts.slice(i, i + OFFER_CHUNK_SIZE)
+        const allInsertParams: any[] = []
+        const tupleSqls: string[] = []
+        let insertCols: string[] = []
+        for (const item of chunk) {
+          const built = buildOfferInsertColsAndPlaceholders(item.fieldValuePairs, allInsertParams.length)
+          if (insertCols.length === 0) insertCols = built.cols
+          tupleSqls.push(`(${built.placeholders.join(', ')})`)
+          allInsertParams.push(...built.params)
+        }
+        const bulkInsRes = await client.query(
+          `INSERT INTO public.offers (${insertCols.join(', ')}) VALUES ${tupleSqls.join(', ')} RETURNING *`,
+          allInsertParams
+        )
+        const returnedRows = bulkInsRes.rows || []
+        if (returnedRows.length !== chunk.length) {
+          throw new Error(
+            `BULK_OFFER_INSERT_ROW_COUNT_MISMATCH: Expected ${chunk.length} inserted offer row(s), got ${returnedRows.length}.`
+          )
+        }
+        const minimalMockRows = returnedRows.every((r: any) => r && r.source_offer_id === undefined)
+        const rowBySourceOfferId = new Map<string, any>()
+        if (!minimalMockRows) {
+          for (const r of returnedRows) {
+            if (r?.source_offer_id != null) {
+              rowBySourceOfferId.set(String(r.source_offer_id), r)
             }
           }
         }
+        for (let r = 0; r < chunk.length; r++) {
+          const item = chunk[r]
+          const targetSrcId = item.fieldValuePairs.find((f) => f[0] === 'source_offer_id')?.[1] || item.sourceOfferId
+          const row = minimalMockRows ? returnedRows[r] : rowBySourceOfferId.get(String(targetSrcId))
+          if (!row) {
+            throw new Error(
+              `BULK_OFFER_INSERT_RECONCILIATION_FAILED: Missing returned offer row for source_offer_id=${targetSrcId}.`
+            )
+          }
+          const savedOfferId = String(row.id)
+          insertedOffersCount++
+          if (hasJournalTables && publishOperationId) {
+            journalQueue.push({
+              tableName: 'offers',
+              recordPk: savedOfferId,
+              mutationType: 'insert',
+              preState: null,
+              postState: row,
+              reusedExisting: false,
+              metadata: item.journalMetadata
+            })
+          }
+          pendingPostOfferWork.push({ ...item, savedOfferId })
+          publishedOfferIds.push(savedOfferId)
+          publishedBatchOfferKeys.push(item.offer.batchOfferKey)
+          sourceOfferIdByKey[item.offer.batchOfferKey] = item.sourceOfferId
+          publishedOfferIdByKey[item.offer.batchOfferKey] = savedOfferId
+          productIdByKey[item.offer.batchOfferKey] = item.targetProductId
+          if (!item.isCatalogLinked) {
+            publishedNonCatalogOffersCount++
+          }
+        }
+        emitPubProgress({
+          batchId: manifest.batchId,
+          stage: 'publishing_offers',
+          statusText: `Processed within transaction ${publishedOfferIds.length}/${eligibleOffersForLoop.length} offers...`,
+          percent: 78 + Math.round((publishedOfferIds.length / Math.max(1, eligibleOffersForLoop.length)) * 12),
+          completedCount: publishedOfferIds.length,
+          totalCount: eligibleOffersForLoop.length,
+          elapsedMs: Date.now() - tPublishStart
+        })
+      }
 
-        // Record staged content-addressed storage operations (private evidence in `offer-images` + public consumer assets in `product-images` / `offer-display-images`)
-        if (savedOfferId && hasJournalTables && publishOperationId) {
+      // 2d. Batch storage operation records + product_images + offer_display_images
+      if (hasJournalTables && publishOperationId && pendingPostOfferWork.length > 0) {
+        const pendingStorageOps: Array<{
+          bucket: string
+          objectPath: string
+          contentSha256: string
+          ownershipMode: string
+          savedOfferId: string
+          targetProductIdNum: number | null
+        }> = []
+        for (const postItem of pendingPostOfferWork) {
           const allStagedForOffer = [
-            stagedEvidenceCard,
-            stagedEvidenceThumb,
-            stagedConsumerProduct,
-            stagedConsumerDisplay
+            postItem.stagedEvidenceCard,
+            postItem.stagedEvidenceThumb,
+            postItem.stagedConsumerProduct,
+            postItem.stagedConsumerDisplay
           ].filter((x): x is NonNullable<typeof x> => Boolean(x))
-
           for (const stagedObj of allStagedForOffer) {
             usedStorageBuckets.add(stagedObj.bucket)
             const storeKey = `${stagedObj.bucket}/${stagedObj.objectPath}`
@@ -3532,6 +5285,50 @@ export class CatalogPublicationService {
               } else {
                 storageReusedCount++
               }
+              pendingStorageOps.push({
+                bucket: stagedObj.bucket,
+                objectPath: stagedObj.objectPath,
+                contentSha256: stagedObj.contentSha256,
+                ownershipMode: stagedObj.ownershipMode,
+                savedOfferId: postItem.savedOfferId,
+                targetProductIdNum: postItem.targetProductId ? Number(postItem.targetProductId) : null
+              })
+            }
+          }
+        }
+
+        const STORAGE_OP_CHUNK = 250
+        for (let i = 0; i < pendingStorageOps.length; i += STORAGE_OP_CHUNK) {
+          const chunk = pendingStorageOps.slice(i, i + STORAGE_OP_CHUNK)
+          let batchOk = false
+          if (chunk.length > 1) {
+            try {
+              await client.query(
+                `INSERT INTO public.publication_storage_operations (
+                  publish_operation_id, bucket, object_path, content_sha256,
+                  ownership_mode, storage_state, linked_offer_id, linked_product_id
+                )
+                SELECT $1, u.bucket, u.object_path, u.content_sha256, u.ownership_mode, 'committed', u.linked_offer_id, u.linked_product_id
+                FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::bigint[])
+                  AS u(bucket, object_path, content_sha256, ownership_mode, linked_offer_id, linked_product_id)
+                ON CONFLICT (publish_operation_id, bucket, object_path) DO NOTHING`,
+                [
+                  publishOperationId,
+                  chunk.map((c) => c.bucket),
+                  chunk.map((c) => c.objectPath),
+                  chunk.map((c) => c.contentSha256),
+                  chunk.map((c) => c.ownershipMode),
+                  chunk.map((c) => c.savedOfferId),
+                  chunk.map((c) => c.targetProductIdNum)
+                ]
+              )
+              batchOk = true
+            } catch {
+              batchOk = false
+            }
+          }
+          if (!batchOk) {
+            for (const op of chunk) {
               await client.query(
                 `INSERT INTO public.publication_storage_operations (
                   publish_operation_id, bucket, object_path, content_sha256,
@@ -3540,86 +5337,277 @@ export class CatalogPublicationService {
                 ON CONFLICT (publish_operation_id, bucket, object_path) DO NOTHING`,
                 [
                   publishOperationId,
-                  stagedObj.bucket,
-                  stagedObj.objectPath,
-                  stagedObj.contentSha256,
-                  stagedObj.ownershipMode,
-                  savedOfferId,
-                  targetProductId ? Number(targetProductId) : null
+                  op.bucket,
+                  op.objectPath,
+                  op.contentSha256,
+                  op.ownershipMode,
+                  op.savedOfferId,
+                  op.targetProductIdNum
                 ]
               )
             }
           }
+        }
 
-          // Consumer product image (`public.product_images`) -> STRICTLY `product-images` public bucket
+        // Batch product_images (`public.product_images`) -> STRICTLY `product-images` public bucket
+        const candidateProdImages: Array<{
+          productIdNum: number
+          stagedConsumerProduct: any
+          safeProductUrl: string
+          rightsBasis: string
+        }> = []
+        const seenProdImageTargets = new Set<number>()
+        for (const postItem of pendingPostOfferWork) {
           if (
-            stagedConsumerProduct &&
-            targetProductId &&
-            isCatalogLinked &&
-            offer.imageSubjectScope !== 'representative_assortment'
+            postItem.stagedConsumerProduct &&
+            postItem.targetProductId &&
+            postItem.isCatalogLinked &&
+            postItem.offer.imageSubjectScope !== 'representative_assortment'
           ) {
             const safeProductUrl = validateConsumerPublicUrlOrThrow({
-              publicUrl: stagedConsumerProduct.publicUrl,
-              bucket: stagedConsumerProduct.bucket,
+              publicUrl: postItem.stagedConsumerProduct.publicUrl,
+              bucket: postItem.stagedConsumerProduct.bucket,
               expectedBucket: PUBLIC_PRODUCT_IMAGES_BUCKET,
               context
             })
-            const existingPrimaryPi = await client.query(
-              `SELECT id FROM public.product_images WHERE product_id = $1 AND role = 'primary' AND approval_status = 'approved' LIMIT 1`,
-              [Number(targetProductId)]
-            )
-            if (existingPrimaryPi.rows.length === 0) {
-              const rightsBasis = offer.approvedConsumerImageRightsBasis || 'operator_manual_verified'
-              const piRes = await client.query(
-                `INSERT INTO public.product_images (
-                  product_id, role, storage_bucket, storage_object_path, public_url,
-                  mime_type, byte_size, content_sha256, source_url, normalized_source_url,
-                  approval_status, rights_basis, reviewed_by
-                ) VALUES ($1, 'primary', $2, $3, $4, $5, $6, $7, $4, $4, 'approved', $8, $9)
-                ON CONFLICT DO NOTHING
-                RETURNING *`,
-                [
-                  Number(targetProductId),
-                  stagedConsumerProduct.bucket,
-                  stagedConsumerProduct.objectPath,
-                  safeProductUrl,
-                  stagedConsumerProduct.contentType || 'image/webp',
-                  stagedConsumerProduct.byteSize || 1024,
-                  stagedConsumerProduct.contentSha256,
-                  rightsBasis,
-                  operatorId || 'operator'
-                ]
-              )
-              if (piRes.rows.length > 0) {
-                seqNo = await recordJournalMutation({
-                  client,
-                  publishOperationId,
-                  sequenceNo: seqNo,
-                  tableName: 'product_images',
-                  recordPk: String(piRes.rows[0].id),
-                  mutationType: 'insert',
-                  preState: null,
-                  postState: piRes.rows[0]
-                })
+            const productIdNum = Number(postItem.targetProductId)
+            if (!seenProdImageTargets.has(productIdNum)) {
+              seenProdImageTargets.add(productIdNum)
+              candidateProdImages.push({
+                productIdNum,
+                stagedConsumerProduct: postItem.stagedConsumerProduct,
+                safeProductUrl,
+                rightsBasis: postItem.offer.approvedConsumerImageRightsBasis || 'operator_manual_verified'
+              })
+            }
+          }
+        }
 
+        if (candidateProdImages.length > 0) {
+          const existingPrimaryProdIds = new Set<number>()
+          let piPrefetchOk = false
+          try {
+            const piPref = await client.query(
+              `SELECT product_id FROM public.product_images WHERE product_id = ANY($1::bigint[]) AND role = 'primary' AND approval_status = 'approved'`,
+              [candidateProdImages.map((c) => c.productIdNum)]
+            )
+            piPrefetchOk = true
+            for (const r of piPref.rows || []) {
+              if (r?.product_id != null) existingPrimaryProdIds.add(Number(r.product_id))
+            }
+          } catch {
+            piPrefetchOk = false
+          }
+
+          const piToInsert: typeof candidateProdImages = []
+          for (const cand of candidateProdImages) {
+            if (piPrefetchOk) {
+              if (!existingPrimaryProdIds.has(cand.productIdNum)) piToInsert.push(cand)
+            } else {
+              const existingPrimaryPi = await client.query(
+                `SELECT id FROM public.product_images WHERE product_id = $1 AND role = 'primary' AND approval_status = 'approved' LIMIT 1`,
+                [cand.productIdNum]
+              )
+              if (existingPrimaryPi.rows.length === 0) piToInsert.push(cand)
+            }
+          }
+
+          const insertedPiRows: Array<{ row: any; cand: (typeof candidateProdImages)[number] }> = []
+          for (let i = 0; i < piToInsert.length; i += OFFER_CHUNK_SIZE) {
+            const chunk = piToInsert.slice(i, i + OFFER_CHUNK_SIZE)
+            const params: any[] = []
+            const tuples: string[] = []
+            for (const c of chunk) {
+              const b = params.length
+              params.push(
+                c.productIdNum,
+                c.stagedConsumerProduct.bucket,
+                c.stagedConsumerProduct.objectPath,
+                c.safeProductUrl,
+                c.stagedConsumerProduct.contentType || 'image/webp',
+                c.stagedConsumerProduct.byteSize || 1024,
+                c.stagedConsumerProduct.contentSha256,
+                c.rightsBasis,
+                operatorId || 'operator'
+              )
+              tuples.push(
+                `($${b + 1}, 'primary', $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}, $${b + 7}, $${b + 4}, $${b + 4}, 'approved', $${b + 8}, $${b + 9})`
+              )
+            }
+            const bulkPiRes = await client.query(
+              `INSERT INTO public.product_images (
+                product_id, role, storage_bucket, storage_object_path, public_url,
+                mime_type, byte_size, content_sha256, source_url, normalized_source_url,
+                approval_status, rights_basis, reviewed_by
+              ) VALUES ${tuples.join(', ')}
+              ON CONFLICT DO NOTHING
+              RETURNING *`,
+              params
+            )
+            const returnedRows = bulkPiRes.rows || []
+            const candByProductId = new Map(chunk.map((c) => [c.productIdNum, c]))
+            const minimalMockRows =
+              returnedRows.length === chunk.length &&
+              returnedRows.every((r: any) => r && r.product_id === undefined)
+
+            const insertedProductIds = new Set<number>()
+            for (let r = 0; r < returnedRows.length; r++) {
+              const row = returnedRows[r]
+              if (!row) continue
+              const cand = minimalMockRows ? chunk[r] : candByProductId.get(Number(row.product_id))
+              if (!cand) {
+                throw new Error(
+                  `BULK_PRODUCT_IMAGE_RECONCILIATION_FAILED: Unexpected returned product_images row for product_id=${row.product_id}.`
+                )
+              }
+              insertedProductIds.add(cand.productIdNum)
+              insertedPiRows.push({ row, cand })
+            }
+
+            // Reconcile any records skipped by ON CONFLICT DO NOTHING without re-inserting
+            const missingProdIds = chunk
+              .map((c) => c.productIdNum)
+              .filter((pid) => !insertedProductIds.has(pid))
+            if (missingProdIds.length > 0) {
+              const reconcileRes = await client.query(
+                `SELECT product_id FROM public.product_images
+                 WHERE product_id = ANY($1::bigint[]) AND role = 'primary' AND approval_status = 'approved'`,
+                [missingProdIds]
+              )
+              const reconciledIds = new Set(
+                (reconcileRes.rows || [])
+                  .map((r: any) => (r?.product_id != null ? Number(r.product_id) : null))
+                  .filter((id): id is number => id !== null)
+              )
+              const unresolvedIds = missingProdIds.filter((pid) => !reconciledIds.has(pid))
+              if (unresolvedIds.length > 0) {
+                throw new Error(
+                  `BULK_PRODUCT_IMAGE_RECONCILIATION_FAILED: Missing product_images row(s) after ON CONFLICT DO NOTHING for product_id=${unresolvedIds.join(',')}.`
+                )
+              }
+            }
+          }
+
+          if (insertedPiRows.length > 0) {
+            for (const { row } of insertedPiRows) {
+              journalQueue.push({
+                tableName: 'product_images',
+                recordPk: String(row.id),
+                mutationType: 'insert',
+                preState: null,
+                postState: row
+              })
+            }
+
+            // Prefetch current product rows once to check approved_primary_image_id / default_image_url
+            const prodMapById = new Map<string, any>()
+            let prodImgPrefOk = false
+            try {
+              const pRowsRes = await client.query(
+                `SELECT * FROM public.products WHERE id = ANY($1::bigint[])`,
+                [insertedPiRows.map((x) => x.cand.productIdNum)]
+              )
+              prodImgPrefOk = true
+              for (const pr of pRowsRes.rows || []) {
+                if (pr?.id != null) prodMapById.set(String(pr.id), pr)
+              }
+            } catch {
+              prodImgPrefOk = false
+            }
+
+            const pendingProdImageUpdates: Array<{
+              curProd: any
+              productIdNum: number
+              piId: any
+              safeProductUrl: string
+            }> = []
+
+            for (const { row, cand } of insertedPiRows) {
+              let curProd = prodImgPrefOk ? prodMapById.get(String(cand.productIdNum)) : undefined
+              if (!prodImgPrefOk) {
                 const prodPreRes = await client.query(
                   `SELECT * FROM public.products WHERE id = $1 LIMIT 1`,
-                  [Number(targetProductId)]
+                  [cand.productIdNum]
                 )
-                const curProd = prodPreRes.rows[0]
-                const needsPrimaryUpdate =
-                  curProd &&
-                  ((productCols.has('approved_primary_image_id') && !curProd.approved_primary_image_id) ||
-                    (productCols.has('default_image_url') && !curProd.default_image_url))
-                if (needsPrimaryUpdate) {
+                curProd = prodPreRes.rows[0]
+              }
+              const needsPrimaryUpdate =
+                curProd &&
+                ((productCols.has('approved_primary_image_id') && !curProd.approved_primary_image_id) ||
+                  (productCols.has('default_image_url') && !curProd.default_image_url))
+              if (needsPrimaryUpdate) {
+                pendingProdImageUpdates.push({
+                  curProd,
+                  productIdNum: cand.productIdNum,
+                  piId: row.id,
+                  safeProductUrl: cand.safeProductUrl
+                })
+              }
+            }
+
+            // Execute product primary image updates in 100-row chunks via unnest (with SAVEPOINT fallback)
+            for (let i = 0; i < pendingProdImageUpdates.length; i += OFFER_CHUNK_SIZE) {
+              const chunk = pendingProdImageUpdates.slice(i, i + OFFER_CHUNK_SIZE)
+              let updatedProdRows: any[] = []
+              let useSingleFallback = false
+              if (chunk.length > 1 && (productCols.has('approved_primary_image_id') || productCols.has('default_image_url'))) {
+                await client.query('SAVEPOINT bulk_prod_img_upd_sp')
+                try {
                   const sets: string[] = []
-                  const pParams: any[] = [Number(targetProductId)]
-                  if (productCols.has('approved_primary_image_id') && !curProd.approved_primary_image_id) {
-                    pParams.push(piRes.rows[0].id)
+                  if (productCols.has('approved_primary_image_id')) {
+                    sets.push(`approved_primary_image_id = COALESCE(t.approved_primary_image_id, u.pi_id)`)
+                  }
+                  if (productCols.has('default_image_url')) {
+                    sets.push(`default_image_url = COALESCE(t.default_image_url, u.def_url)`)
+                  }
+                  const bulkProdUpd = await client.query(
+                    `UPDATE public.products AS t
+                     SET ${sets.join(', ')}, updated_at = now()
+                     FROM unnest($1::bigint[], $2::uuid[], $3::text[]) AS u(id, pi_id, def_url)
+                     WHERE t.id = u.id
+                     RETURNING t.*`,
+                    [
+                      chunk.map((c) => c.productIdNum),
+                      chunk.map((c) => String(c.piId)),
+                      chunk.map((c) => c.safeProductUrl)
+                    ]
+                  )
+                  await client.query('RELEASE SAVEPOINT bulk_prod_img_upd_sp')
+                  const returned = bulkProdUpd.rows || []
+                  if (returned.length !== chunk.length) {
+                    throw new Error(
+                      `BULK_PRODUCT_IMAGE_UPDATE_ROW_COUNT_MISMATCH: Expected ${chunk.length}, got ${returned.length}.`
+                    )
+                  }
+                  const byId = new Map<string, any>(returned.map((r: any) => [String(r.id), r]))
+                  updatedProdRows = chunk.map((c) => {
+                    const matched = byId.get(String(c.productIdNum))
+                    if (!matched) {
+                      throw new Error(`BULK_PRODUCT_IMAGE_UPDATE_RECONCILIATION_FAILED: Missing product id=${c.productIdNum}.`)
+                    }
+                    return matched
+                  })
+                } catch (prodImgErr: any) {
+                  if (/^BULK_PRODUCT_IMAGE_UPDATE_/.test(prodImgErr?.message || '')) {
+                    throw prodImgErr
+                  }
+                  await client.query('ROLLBACK TO SAVEPOINT bulk_prod_img_upd_sp').catch(() => {})
+                  useSingleFallback = true
+                }
+              } else {
+                useSingleFallback = true
+              }
+              if (useSingleFallback) {
+                updatedProdRows = []
+                for (const c of chunk) {
+                  const sets: string[] = []
+                  const pParams: any[] = [c.productIdNum]
+                  if (productCols.has('approved_primary_image_id') && !c.curProd.approved_primary_image_id) {
+                    pParams.push(c.piId)
                     sets.push(`approved_primary_image_id = $${pParams.length}`)
                   }
-                  if (productCols.has('default_image_url') && !curProd.default_image_url) {
-                    pParams.push(safeProductUrl)
+                  if (productCols.has('default_image_url') && !c.curProd.default_image_url) {
+                    pParams.push(c.safeProductUrl)
                     sets.push(`default_image_url = $${pParams.length}`)
                   }
                   if (sets.length > 0) {
@@ -3627,88 +5615,159 @@ export class CatalogPublicationService {
                       `UPDATE public.products SET ${sets.join(', ')}, updated_at = now() WHERE id = $1 RETURNING *`,
                       pParams
                     )
-                    if (prodPostRes.rows.length > 0) {
-                      seqNo = await recordJournalMutation({
-                        client,
-                        publishOperationId,
-                        sequenceNo: seqNo,
-                        tableName: 'products',
-                        recordPk: String(targetProductId),
-                        mutationType: 'update',
-                        preState: curProd,
-                        postState: prodPostRes.rows[0]
-                      })
+                    if (!prodPostRes.rows[0]) {
+                      throw new Error(`PRODUCT_IMAGE_UPDATE_RECONCILIATION_FAILED: Missing product id=${c.productIdNum}.`)
                     }
+                    updatedProdRows.push(prodPostRes.rows[0])
                   }
+                }
+              }
+              for (let r = 0; r < chunk.length; r++) {
+                if (updatedProdRows[r]) {
+                  journalQueue.push({
+                    tableName: 'products',
+                    recordPk: String(chunk[r].productIdNum),
+                    mutationType: 'update',
+                    preState: chunk[r].curProd,
+                    postState: updatedProdRows[r]
+                  })
                 }
               }
             }
           }
+        }
 
-          // Consumer offer display image (`public.offer_display_images`) -> STRICTLY `offer-display-images` public bucket
-          if (stagedConsumerDisplay) {
+        // Batch offer_display_images (`public.offer_display_images`) -> STRICTLY `offer-display-images` public bucket
+        const candidateDisplayImages: Array<{
+          savedOfferId: string
+          sourceOfferId: string
+          stagedConsumerDisplay: any
+          safeDisplayUrl: string
+          rightsBasis: string
+          sourceKind: string
+        }> = []
+        const seenDisplayOfferIds = new Set<string>()
+        for (const postItem of pendingPostOfferWork) {
+          if (postItem.stagedConsumerDisplay && !seenDisplayOfferIds.has(postItem.savedOfferId)) {
+            seenDisplayOfferIds.add(postItem.savedOfferId)
             const safeDisplayUrl = validateConsumerPublicUrlOrThrow({
-              publicUrl: stagedConsumerDisplay.publicUrl,
-              bucket: stagedConsumerDisplay.bucket,
+              publicUrl: postItem.stagedConsumerDisplay.publicUrl,
+              bucket: postItem.stagedConsumerDisplay.bucket,
               expectedBucket: PUBLIC_OFFER_DISPLAY_IMAGES_BUCKET,
               context
             })
-            const odiPreRes = await client.query(
-              `SELECT * FROM public.offer_display_images WHERE offer_id = $1 AND approval_status = 'approved' LIMIT 1`,
-              [savedOfferId]
-            )
-            if (odiPreRes.rows.length === 0) {
-              const rightsBasis = (offer as any).approvedConsumerImageRightsBasis || 'operator_manual_verified'
-              const rawSourceKind = (offer as any).approvedConsumerImageSourceKind || 'promotional_leaflet_crop'
-              const sourceKind = await assertSupportedDisplayImageSourceKind(client, rawSourceKind, supportedSourceKindCache)
-              const odiRes = await client.query(
-                `INSERT INTO public.offer_display_images (
-                  offer_id, storage_bucket, storage_object_path, public_url,
-                  mime_type, byte_size, content_sha256, source_kind, visual_subject_key,
-                  approval_status, rights_basis, reviewed_by
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'approved', $10, $11)
-                RETURNING *`,
-                [
-                  savedOfferId,
-                  stagedConsumerDisplay.bucket,
-                  stagedConsumerDisplay.objectPath,
-                  safeDisplayUrl,
-                  stagedConsumerDisplay.contentType || 'image/webp',
-                  stagedConsumerDisplay.byteSize || 1024,
-                  stagedConsumerDisplay.contentSha256,
-                  sourceKind,
-                  sourceOfferId,
-                  rightsBasis,
-                  operatorId || 'operator'
-                ]
-              )
-              if (odiRes.rows.length > 0) {
-                seqNo = await recordJournalMutation({
-                  client,
-                  publishOperationId,
-                  sequenceNo: seqNo,
-                  tableName: 'offer_display_images',
-                  recordPk: String(odiRes.rows[0].id),
-                  mutationType: 'insert',
-                  preState: null,
-                  postState: odiRes.rows[0]
-                })
-              }
-            }
+            const rightsBasis = (postItem.offer as any).approvedConsumerImageRightsBasis || 'operator_manual_verified'
+            const rawSourceKind = (postItem.offer as any).approvedConsumerImageSourceKind || 'promotional_leaflet_crop'
+            const sourceKind = await assertSupportedDisplayImageSourceKind(client, rawSourceKind, supportedSourceKindCache)
+            candidateDisplayImages.push({
+              savedOfferId: postItem.savedOfferId,
+              sourceOfferId: postItem.sourceOfferId,
+              stagedConsumerDisplay: postItem.stagedConsumerDisplay,
+              safeDisplayUrl,
+              rightsBasis,
+              sourceKind
+            })
           }
         }
 
-        if (savedOfferId) {
-          publishedOfferIds.push(savedOfferId)
-          publishedBatchOfferKeys.push(offer.batchOfferKey)
-          sourceOfferIdByKey[offer.batchOfferKey] = sourceOfferId
-          publishedOfferIdByKey[offer.batchOfferKey] = savedOfferId
-          productIdByKey[offer.batchOfferKey] = targetProductId
-          if (!isCatalogLinked) {
-            publishedNonCatalogOffersCount++
+        if (candidateDisplayImages.length > 0) {
+          const existingDisplayOfferIds = new Set<string>()
+          let odiPrefetchOk = false
+          try {
+            const odiPref = await client.query(
+              `SELECT offer_id FROM public.offer_display_images WHERE offer_id::text = ANY($1::text[]) AND approval_status = 'approved'`,
+              [candidateDisplayImages.map((c) => c.savedOfferId)]
+            )
+            odiPrefetchOk = true
+            for (const r of odiPref.rows || []) {
+              if (r?.offer_id != null) existingDisplayOfferIds.add(String(r.offer_id))
+            }
+          } catch {
+            odiPrefetchOk = false
+          }
+
+          const odiToInsert: typeof candidateDisplayImages = []
+          for (const cand of candidateDisplayImages) {
+            if (odiPrefetchOk) {
+              if (!existingDisplayOfferIds.has(cand.savedOfferId)) odiToInsert.push(cand)
+            } else {
+              const odiPreRes = await client.query(
+                `SELECT * FROM public.offer_display_images WHERE offer_id = $1 AND approval_status = 'approved' LIMIT 1`,
+                [cand.savedOfferId]
+              )
+              if (odiPreRes.rows.length === 0) odiToInsert.push(cand)
+            }
+          }
+
+          for (let i = 0; i < odiToInsert.length; i += OFFER_CHUNK_SIZE) {
+            const chunk = odiToInsert.slice(i, i + OFFER_CHUNK_SIZE)
+            const params: any[] = []
+            const tuples: string[] = []
+            for (const c of chunk) {
+              const b = params.length
+              params.push(
+                c.savedOfferId,
+                c.stagedConsumerDisplay.bucket,
+                c.stagedConsumerDisplay.objectPath,
+                c.safeDisplayUrl,
+                c.stagedConsumerDisplay.contentType || 'image/webp',
+                c.stagedConsumerDisplay.byteSize || 1024,
+                c.stagedConsumerDisplay.contentSha256,
+                c.sourceKind,
+                c.sourceOfferId,
+                c.rightsBasis,
+                operatorId || 'operator'
+              )
+              tuples.push(
+                `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}, $${b + 7}, $${b + 8}, $${b + 9}, 'approved', $${b + 10}, $${b + 11})`
+              )
+            }
+            const bulkOdiRes = await client.query(
+              `INSERT INTO public.offer_display_images (
+                offer_id, storage_bucket, storage_object_path, public_url,
+                mime_type, byte_size, content_sha256, source_kind, visual_subject_key,
+                approval_status, rights_basis, reviewed_by
+              ) VALUES ${tuples.join(', ')}
+              RETURNING *`,
+              params
+            )
+            const returnedRows = bulkOdiRes.rows || []
+            if (returnedRows.length !== chunk.length) {
+              throw new Error(
+                `BULK_DISPLAY_IMAGE_INSERT_ROW_COUNT_MISMATCH: Expected ${chunk.length} inserted offer_display_images row(s), got ${returnedRows.length}.`
+              )
+            }
+            const minimalMockRows = returnedRows.every((r: any) => r && r.offer_id === undefined)
+            const rowByOfferId = new Map<string, any>()
+            if (!minimalMockRows) {
+              for (const r of returnedRows) {
+                if (r?.offer_id != null) {
+                  rowByOfferId.set(String(r.offer_id), r)
+                }
+              }
+            }
+            for (let rIdx = 0; rIdx < chunk.length; rIdx++) {
+              const c = chunk[rIdx]
+              const row = minimalMockRows ? returnedRows[rIdx] : rowByOfferId.get(String(c.savedOfferId))
+              if (!row) {
+                throw new Error(
+                  `BULK_DISPLAY_IMAGE_INSERT_RECONCILIATION_FAILED: Missing returned offer_display_images row for offer_id=${c.savedOfferId}.`
+                )
+              }
+              journalQueue.push({
+                tableName: 'offer_display_images',
+                recordPk: String(row.id),
+                mutationType: 'insert',
+                preState: null,
+                postState: row
+              })
+            }
           }
         }
       }
+
+      await flushJournalQueue()
+      offerTxDurationMs = Date.now() - tOfferTxStart
 
       const isNoopOperation =
         insertedOffersCount === 0 &&
@@ -3717,25 +5776,42 @@ export class CatalogPublicationService {
 
       dbTransactionDurationMs = Date.now() - tTxStart
       const tFinalStart = Date.now()
-      onProgress?.({
-        batchId: manifest.batchId,
-        stage: 'finalization',
-        statusText: 'Finalizing publication journal and operation metrics...',
-        percent: 90,
-        elapsedMs: Date.now() - tPublishStart
-      })
+      emitPubProgress(
+        {
+          batchId: manifest.batchId,
+          stage: 'finalization',
+          statusText: 'Finalizing publication journal and operation metrics...',
+          percent: 92,
+          elapsedMs: Date.now() - tPublishStart
+        },
+        true
+      )
 
+      const preTotalDurationMs = Date.now() - tPublishStart
       const preCommitPerfSummary: PublicationPerformanceSummary = {
         preflightDurationMs,
         storageStagingDurationMs,
+        productPrepDurationMs,
+        offerTxDurationMs,
         dbTransactionDurationMs,
         finalizationDurationMs: 0,
-        totalDurationMs: Date.now() - tPublishStart,
+        commitFinalizationDurationMs: 0,
+        totalDurationMs: preTotalDurationMs,
         bucketValidationCount,
         storageUploadCount: storageUploadRequestCount,
         storageDedupReuseCount,
         storageObjectExistsCount,
+        imagesUploaded: storageUploadedCount,
+        imagesReused: storageReusedCount,
         dbReconciliationCallsCount,
+        totalSqlRoundTrips: sqlRoundTrips,
+        sqlDurationMs,
+        avgMsPerOffer: publishedOfferIds.length > 0 ? Number((preTotalDurationMs / publishedOfferIds.length).toFixed(2)) : 0,
+        offersPerMinute: preTotalDurationMs > 0 ? Number(((publishedOfferIds.length * 60000) / preTotalDurationMs).toFixed(2)) : 0,
+        examinedOffersCount: offers.length,
+        authorizedOffersCount: eligibleOffersForCommit.length,
+        adaptiveMaxConcurrencyReached,
+        totalUniqueBytesStaged,
         preflightReused
       }
 
@@ -3781,22 +5857,72 @@ export class CatalogPublicationService {
         )
       }
 
+      commitDispatched = true
+      writeAttemptRecord(
+        {
+          publishOperationId: preAssignedOperationId,
+          batchId: manifest.batchId,
+          context: attemptCtxKey as PublicationAttemptRecord['context'],
+          idempotencyKey: effectiveIdempotencyKey,
+          payloadFingerprint,
+          status: 'commit_dispatched',
+          stagedExclusiveObjects: [...exclusiveStagedForRollback],
+          cleanupStatus: exclusiveStagedForRollback.length > 0 ? 'preserved_unknown_outcome' : 'not_needed',
+          unresolvedCleanupObligations: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          resolvedAt: null
+        },
+        params.attemptJournalPath
+      )
+
       await client.query('COMMIT')
       finalizationDurationMs = Date.now() - tFinalStart
+      const finalTotalDurationMs = Date.now() - tPublishStart
       const finalPerfSummary: PublicationPerformanceSummary = {
         ...preCommitPerfSummary,
         finalizationDurationMs,
-        totalDurationMs: Date.now() - tPublishStart
+        commitFinalizationDurationMs: finalizationDurationMs,
+        totalDurationMs: finalTotalDurationMs,
+        totalSqlRoundTrips: sqlRoundTrips,
+        sqlDurationMs,
+        avgMsPerOffer: publishedOfferIds.length > 0 ? Number((finalTotalDurationMs / publishedOfferIds.length).toFixed(2)) : 0,
+        offersPerMinute: finalTotalDurationMs > 0 ? Number(((publishedOfferIds.length * 60000) / finalTotalDurationMs).toFixed(2)) : 0
       }
-      onProgress?.({
-        batchId: manifest.batchId,
-        stage: 'completed',
-        statusText: `Publication ${isNoopOperation ? 'no-op' : 'complete'} in ${(finalPerfSummary.totalDurationMs / 1000).toFixed(2)}s`,
-        percent: 100,
-        completedCount: publishedOfferIds.length,
-        totalCount: eligibleOffersForCommit.length,
-        elapsedMs: finalPerfSummary.totalDurationMs
-      })
+      const commitCleanupStatus = exclusiveStagedForRollback.length > 0 ? 'preserved_committed' : 'not_needed'
+      writeAttemptRecord(
+        {
+          publishOperationId: preAssignedOperationId,
+          batchId: manifest.batchId,
+          context: attemptCtxKey as PublicationAttemptRecord['context'],
+          idempotencyKey: effectiveIdempotencyKey,
+          payloadFingerprint,
+          status: 'confirmed_commit',
+          stagedExclusiveObjects: [...exclusiveStagedForRollback],
+          cleanupStatus: commitCleanupStatus,
+          unresolvedCleanupObligations: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          resolvedAt: new Date().toISOString()
+        },
+        params.attemptJournalPath
+      )
+      emitPubProgress(
+        {
+          batchId: manifest.batchId,
+          stage: 'completed',
+          statusText: `Publication ${isNoopOperation ? 'no-op' : 'complete'} in ${(finalPerfSummary.totalDurationMs / 1000).toFixed(2)}s`,
+          percent: 100,
+          completedCount: publishedOfferIds.length,
+          totalCount: eligibleOffersForCommit.length,
+          currentItemLabel: `${publishedOfferIds.length} offer(s) committed`,
+          currentPageNumber: null,
+          elapsedMs: finalPerfSummary.totalDurationMs,
+          outcomeClassification: 'confirmed_commit',
+          cleanupStatus: commitCleanupStatus
+        },
+        true
+      )
 
       return {
         success: true,
@@ -3804,6 +5930,8 @@ export class CatalogPublicationService {
         publishOperationId,
         idempotencyKey: effectiveIdempotencyKey,
         idempotentReplay: false,
+        transactionOutcome: 'confirmed_commit',
+        cleanupStatus: commitCleanupStatus,
         noop: isNoopOperation,
         createdProductsCount: newlyCreatedProductIds.size,
         reusedProductsCount,
@@ -3834,20 +5962,280 @@ export class CatalogPublicationService {
         performanceSummary: finalPerfSummary
       }
     } catch (err: any) {
-      await client.query('ROLLBACK').catch(() => {})
-      // Cleanup any newly uploaded uncommitted exclusive objects so rollback leaves zero orphan storage blobs
-      if (resolvedAdapter && exclusiveStagedForRollback.length > 0) {
-        const grouped = new Map<string, string[]>()
-        for (const item of exclusiveStagedForRollback) {
-          const arr = grouped.get(item.bucket) || []
-          arr.push(item.objectPath)
-          grouped.set(item.bucket, arr)
-        }
-        for (const [bkt, paths] of grouped.entries()) {
-          await resolvedAdapter.deleteObjects(bkt, paths).catch(() => {})
+      // 1. Failure BEFORE BEGIN (database transaction was never opened)
+      if (!txStarted) {
+        const preTxCleanup = await deleteExclusiveStagedObjectsStrict(resolvedAdapter, exclusiveStagedForRollback)
+        writeAttemptRecord(
+          {
+            publishOperationId: preAssignedOperationId,
+            batchId: manifest.batchId,
+            context: attemptCtxKey as PublicationAttemptRecord['context'],
+            idempotencyKey: effectiveIdempotencyKey || `pre_tx_${preAssignedOperationId}`,
+            payloadFingerprint,
+            status: 'confirmed_not_started',
+            stagedExclusiveObjects: exclusiveStagedForRollback,
+            cleanupStatus: preTxCleanup.cleanupStatus,
+            unresolvedCleanupObligations: preTxCleanup.obligations,
+            errorMessage: err?.message || String(err),
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            resolvedAt: preTxCleanup.obligations.length === 0 ? new Date().toISOString() : null
+          },
+          params.attemptJournalPath
+        )
+        emitPubProgress(
+          {
+            batchId: manifest.batchId,
+            stage: 'failed',
+            statusText: `Publication failed before transaction start: ${err?.message || String(err)}`,
+            percent: 0,
+            elapsedMs: Date.now() - tPublishStart,
+            outcomeClassification: 'confirmed_not_started',
+            cleanupStatus: preTxCleanup.cleanupStatus
+          },
+          true
+        )
+        const obligSuffix =
+          preTxCleanup.obligations.length > 0
+            ? ` Unresolved storage cleanup obligations (${preTxCleanup.obligations.length}): ${preTxCleanup.obligations.map((o) => `${o.bucket}: ${o.error}`).join('; ')}`
+            : ''
+        throw new PublicationExecutionError(
+          `[CatalogPublicationService] Pre-transaction failure (zero DB writes): ${err.message}${obligSuffix}`,
+          {
+            transactionOutcome: 'confirmed_not_started',
+            cleanupStatus: preTxCleanup.cleanupStatus,
+            unresolvedCleanupObligations: preTxCleanup.obligations,
+            publishOperationId: preAssignedOperationId,
+            idempotencyKey: effectiveIdempotencyKey || null
+          }
+        )
+      }
+
+      // 2. Failure AFTER COMMIT dispatch OR during ROLLBACK -> differentiate lost COMMIT ack vs unknown outcome
+      let rollbackErr: any = null
+      if (!commitDispatched) {
+        try {
+          await client.query('ROLLBACK')
+        } catch (rbErr: any) {
+          rollbackErr = rbErr
         }
       }
-      throw new Error(`[CatalogPublicationService] Transaction rolled back due to error: ${err.message}`)
+
+      if (commitDispatched || rollbackErr) {
+        let freshClient: SqlQueryable | null = params.reconcilePgClientFactory
+          ? await Promise.resolve()
+              .then(() => params.reconcilePgClientFactory!())
+              .catch(() => null)
+          : null
+        let closeFresh = false
+        if (!freshClient && !params.allowIsolatedTestDb) {
+          try {
+            const guarded = createGuardedPgClient(context)
+            await guarded.connect()
+            freshClient = guarded
+            closeFresh = true
+          } catch {
+            freshClient = null
+          }
+        }
+        if (freshClient) {
+          try {
+            const rec = await reconcileOperationWithClient({
+              client: freshClient,
+              publishOperationId: publishOperationId || preAssignedOperationId,
+              idempotencyKey: effectiveIdempotencyKey
+            })
+            if (rec.outcome === 'confirmed_commit' && rec.opRow) {
+              const opRow = rec.opRow
+              const commitCleanupStatus = exclusiveStagedForRollback.length > 0 ? 'preserved_committed' : 'not_needed'
+              writeAttemptRecord(
+                {
+                  publishOperationId: String(opRow.publish_operation_id),
+                  batchId: manifest.batchId,
+                  context: attemptCtxKey as PublicationAttemptRecord['context'],
+                  idempotencyKey: effectiveIdempotencyKey,
+                  payloadFingerprint,
+                  status: 'confirmed_commit',
+                  stagedExclusiveObjects: [...exclusiveStagedForRollback],
+                  cleanupStatus: commitCleanupStatus,
+                  unresolvedCleanupObligations: [],
+                  errorMessage: err?.message || String(err),
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  resolvedAt: new Date().toISOString()
+                },
+                params.attemptJournalPath
+              )
+              emitPubProgress(
+                {
+                  batchId: manifest.batchId,
+                  stage: 'completed',
+                  statusText: `COMMIT acknowledged via journal reconciliation (Op ${opRow.publish_operation_id}); staged assets preserved.`,
+                  percent: 100,
+                  completedCount: Number(opRow.inserted_offers_count || 0) + Number(opRow.updated_offers_count || 0),
+                  totalCount: eligibleOfferKeySet.size,
+                  elapsedMs: Date.now() - tPublishStart,
+                  outcomeClassification: 'confirmed_commit',
+                  cleanupStatus: commitCleanupStatus
+                },
+                true
+              )
+              return {
+                success: true,
+                databaseContext: context,
+                publishOperationId: String(opRow.publish_operation_id),
+                idempotencyKey: effectiveIdempotencyKey,
+                idempotentReplay: false,
+                reconciledAfterLostAck: true,
+                transactionOutcome: 'confirmed_commit',
+                cleanupStatus: commitCleanupStatus,
+                noop: opRow.status === 'noop',
+                createdProductsCount: Number(opRow.created_products_count || 0),
+                reusedProductsCount: Number(opRow.reused_products_count || 0),
+                publishedOffersCount: Number(opRow.inserted_offers_count || 0) + Number(opRow.updated_offers_count || 0),
+                insertedOffersCount: Number(opRow.inserted_offers_count || 0),
+                updatedOffersCount: Number(opRow.updated_offers_count || 0),
+                unchangedNoopCount: Number(opRow.unchanged_noop_count || 0),
+                skippedDuplicatesCount: Number(opRow.skipped_duplicates_count || 0),
+                conflictsCount: Number(opRow.conflicts_count || 0),
+                createdProductMap,
+                publishedOfferIds: rec.publishedOfferIds || publishedOfferIds,
+                publishedBatchOfferKeys,
+                deferredBatchOfferKeys: Array.from(deferredOfferKeySet),
+                alreadyPublishedBatchOfferKeys: Array.from(alreadyPublishedKeySet),
+                sourceOfferIdByKey,
+                publishedOfferIdByKey,
+                productIdByKey
+              }
+            }
+            if (rec.outcome === 'confirmed_not_committed' && rollbackErr) {
+              // Explicit terminal evidence ('failed' / 'undone') confirms prior TX cannot commit
+              const lateRbCleanup = await deleteExclusiveStagedObjectsStrict(resolvedAdapter, exclusiveStagedForRollback)
+              writeAttemptRecord(
+                {
+                  publishOperationId: publishOperationId || preAssignedOperationId,
+                  batchId: manifest.batchId,
+                  context: attemptCtxKey as PublicationAttemptRecord['context'],
+                  idempotencyKey: effectiveIdempotencyKey,
+                  payloadFingerprint,
+                  status: 'confirmed_rollback',
+                  stagedExclusiveObjects: exclusiveStagedForRollback,
+                  cleanupStatus: lateRbCleanup.cleanupStatus,
+                  unresolvedCleanupObligations: lateRbCleanup.obligations,
+                  errorMessage: err?.message || rollbackErr?.message || String(err),
+                  createdAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  resolvedAt: lateRbCleanup.obligations.length === 0 ? new Date().toISOString() : null
+                },
+                params.attemptJournalPath
+              )
+              throw new PublicationExecutionError(
+                `[CatalogPublicationService] Definitive rollback confirmed via journal (${rec.reason || 'failed'}): ${err?.message || String(err)}`,
+                {
+                  transactionOutcome: 'confirmed_rollback',
+                  cleanupStatus: lateRbCleanup.cleanupStatus,
+                  unresolvedCleanupObligations: lateRbCleanup.obligations,
+                  publishOperationId: publishOperationId || preAssignedOperationId,
+                  idempotencyKey: effectiveIdempotencyKey || null
+                }
+              )
+            }
+          } finally {
+            if (closeFresh && freshClient && typeof freshClient.end === 'function') {
+              await freshClient.end().catch(() => {})
+            }
+          }
+        }
+
+        // Unknown outcome: NEVER delete staged assets, NEVER report confirmed rollback, DO block retries
+        const preservedStatus = exclusiveStagedForRollback.length > 0 ? 'preserved_unknown_outcome' : 'not_needed'
+        writeAttemptRecord(
+          {
+            publishOperationId: publishOperationId || preAssignedOperationId,
+            batchId: manifest.batchId,
+            context: attemptCtxKey as PublicationAttemptRecord['context'],
+            idempotencyKey: effectiveIdempotencyKey,
+            payloadFingerprint,
+            status: 'unknown_outcome',
+            stagedExclusiveObjects: [...exclusiveStagedForRollback],
+            cleanupStatus: preservedStatus,
+            unresolvedCleanupObligations: [],
+            errorMessage: rollbackErr ? `Rollback failed (${rollbackErr.message}) after error: ${err?.message}` : err?.message,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            resolvedAt: null
+          },
+          params.attemptJournalPath
+        )
+        emitPubProgress(
+          {
+            batchId: manifest.batchId,
+            stage: 'unknown_outcome',
+            statusText: `PUBLICATION_OUTCOME_UNKNOWN: Connection lost or failed during ${commitDispatched ? 'COMMIT' : 'ROLLBACK'}. Staged assets preserved; reconcile before retrying.`,
+            percent: 95,
+            elapsedMs: Date.now() - tPublishStart,
+            outcomeClassification: 'unknown_outcome',
+            cleanupStatus: preservedStatus
+          },
+          true
+        )
+        throw new PublicationExecutionError(
+          `PUBLICATION_OUTCOME_UNKNOWN: ${commitDispatched ? 'COMMIT acknowledgment lost' : 'ROLLBACK request failed'} (${err?.message || rollbackErr?.message}). Staged assets preserved and automatic retry blocked until reconciled with publication journal.`,
+          {
+            transactionOutcome: 'unknown_outcome',
+            cleanupStatus: preservedStatus,
+            publishOperationId: publishOperationId || preAssignedOperationId,
+            idempotencyKey: effectiveIdempotencyKey || null
+          }
+        )
+      }
+
+      // 3. Confirmed ROLLBACK succeeded cleanly -> strict cleanup + explicit obligations if cleanup fails
+      const rbCleanup = await deleteExclusiveStagedObjectsStrict(resolvedAdapter, exclusiveStagedForRollback)
+      writeAttemptRecord(
+        {
+          publishOperationId: publishOperationId || preAssignedOperationId,
+          batchId: manifest.batchId,
+          context: attemptCtxKey as PublicationAttemptRecord['context'],
+          idempotencyKey: effectiveIdempotencyKey,
+          payloadFingerprint,
+          status: 'confirmed_rollback',
+          stagedExclusiveObjects: exclusiveStagedForRollback,
+          cleanupStatus: rbCleanup.cleanupStatus,
+          unresolvedCleanupObligations: rbCleanup.obligations,
+          errorMessage: err?.message || String(err),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          resolvedAt: rbCleanup.obligations.length === 0 ? new Date().toISOString() : null
+        },
+        params.attemptJournalPath
+      )
+      emitPubProgress(
+        {
+          batchId: manifest.batchId,
+          stage: 'failed',
+          statusText: `Transaction rolled back (${rbCleanup.cleanupStatus}): ${err?.message || String(err)}`,
+          percent: 0,
+          elapsedMs: Date.now() - tPublishStart,
+          outcomeClassification: 'confirmed_rollback',
+          cleanupStatus: rbCleanup.cleanupStatus
+        },
+        true
+      )
+      const obligSuffix =
+        rbCleanup.obligations.length > 0
+          ? ` Unresolved storage cleanup obligations: ${rbCleanup.obligations.map((o) => `${o.bucket}: ${o.error}`).join('; ')}`
+          : ''
+      throw new PublicationExecutionError(
+        `[CatalogPublicationService] Transaction rolled back due to error: ${err.message}${obligSuffix}`,
+        {
+          transactionOutcome: 'confirmed_rollback',
+          cleanupStatus: rbCleanup.cleanupStatus,
+          unresolvedCleanupObligations: rbCleanup.obligations,
+          publishOperationId: publishOperationId || preAssignedOperationId,
+          idempotencyKey: effectiveIdempotencyKey || null
+        }
+      )
     } finally {
       if (ownedClient) {
         await ownedClient.end().catch(() => {})

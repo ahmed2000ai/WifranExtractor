@@ -63,6 +63,11 @@ export function UnifiedBatchPreview({
   const [offers, setOffers] = useState<UnifiedBatchOffer[]>([]);
   const [selectedOffer, setSelectedOffer] = useState<UnifiedBatchOffer | null>(null);
   const [viewMode, setViewMode] = useState<'offers' | 'matching'>(initialStep === 4 ? 'matching' : 'offers');
+  const [autoPublishAuthorization, setAutoPublishAuthorization] = useState<{
+    nonce: number;
+    targetContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+    authorizedReadyOfferKeys: string[];
+  } | null>(null);
 
   useEffect(() => {
     if (initialStep === 4 && viewMode !== 'matching') {
@@ -73,17 +78,20 @@ export function UnifiedBatchPreview({
   }, [initialStep]);
 
   const handleSwitchToMatching = () => {
+    setAutoPublishAuthorization(null);
     setViewMode('matching');
     onStepChange?.(4);
   };
 
   const handleSwitchToOffers = () => {
+    setAutoPublishAuthorization(null);
     setViewMode('offers');
     onStepChange?.(3);
   };
   const [reviewSection, setReviewSection] = useState<'offers' | 'grouped'>('offers');
   const [triageFilter, setTriageFilter] = useState<'all' | OfferEligibilityStatus>('all');
   const [bulkApproving, setBulkApproving] = useState(false);
+  const [bulkApproveFeedback, setBulkApproveFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
   const [savingConsumerImage, setSavingConsumerImage] = useState(false);
   const [rematchNotice, setRematchNotice] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<{
@@ -800,27 +808,56 @@ export function UnifiedBatchPreview({
     [offers, matchingManifest]
   );
 
+  const pendingBulkApproveItems = useMemo(
+    () => Object.values(triageSummary.byOfferKey).filter((t) => t.canBulkApprove),
+    [triageSummary]
+  );
+
+  const allSafeMatchesApproved = useMemo(() => {
+    if (!matchingManifest) return false;
+    const readyExistingProposals = offers.filter((o) => {
+      const t = triageSummary.byOfferKey[o.batchOfferKey];
+      const p = matchingManifest.proposals?.[o.batchOfferKey];
+      return t && !t.isPublished && t.category === 'ready' && p?.decision === 'existing' && Boolean(p.matchedProductId);
+    });
+    return (
+      readyExistingProposals.length > 0 &&
+      pendingBulkApproveItems.length === 0 &&
+      readyExistingProposals.every((o) => matchingManifest.proposals?.[o.batchOfferKey]?.operatorDecision === 'approved')
+    );
+  }, [offers, matchingManifest, triageSummary, pendingBulkApproveItems]);
+
   const handleBulkApproveReadyMatches = async () => {
     if (!window.wifranExtractor.matching?.saveDecision) return;
-    const safeItems = Object.values(triageSummary.byOfferKey).filter((t) => t.canBulkApprove);
-    if (safeItems.length === 0) return;
+    if (pendingBulkApproveItems.length === 0) return;
     setBulkApproving(true);
     setError(null);
+    setBulkApproveFeedback(null);
     try {
       let latestManifest: MatchingRunManifest | null = matchingManifest;
-      for (const item of safeItems) {
+      let approvedCount = 0;
+      for (const item of pendingBulkApproveItems) {
         const prop = matchingManifest?.proposals?.[item.batchOfferKey];
-        if (!prop || prop.decision !== 'existing' || !prop.matchedProductId) continue;
+        if (!prop || prop.decision !== 'existing' || !prop.matchedProductId || prop.operatorDecision === 'approved') {
+          continue;
+        }
         latestManifest = await window.wifranExtractor.matching.saveDecision({
           batchId,
           batchOfferKey: item.batchOfferKey,
           decision: 'approved',
           linkedPermanentProductId: prop.matchedProductId
         });
+        approvedCount++;
       }
       setMatchingManifest(latestManifest);
+      setBulkApproveFeedback({
+        kind: 'success',
+        message: `✓ Approved ${approvedCount} safe Ready match${approvedCount === 1 ? '' : 'es'} and persisted decisions.`
+      });
     } catch (err: any) {
-      setError(`Bulk approval warning: ${err?.message || String(err)}`);
+      const errMsg = `Bulk approval failed: ${err?.message || String(err)}`;
+      setError(errMsg);
+      setBulkApproveFeedback({ kind: 'error', message: errMsg });
     } finally {
       setBulkApproving(false);
     }
@@ -892,6 +929,22 @@ export function UnifiedBatchPreview({
     );
   }
 
+  const handleAuthorizeStep3Publish = () => {
+    const readyOfferKeys = offers
+      .filter((o) => {
+        const tri = triageSummary.byOfferKey[o.batchOfferKey];
+        return Boolean(tri && tri.category === 'ready' && !tri.isPublished);
+      })
+      .map((o) => o.batchOfferKey);
+    setAutoPublishAuthorization({
+      nonce: Date.now(),
+      targetContext: targetDatabaseContext,
+      authorizedReadyOfferKeys: readyOfferKeys
+    });
+    setViewMode('matching');
+    onStepChange?.(4);
+  };
+
   if (viewMode === 'matching') {
     return (
       <ProductMatchingReview
@@ -900,6 +953,8 @@ export function UnifiedBatchPreview({
         costSummary={summary?.costSummary ?? null}
         onBack={handleSwitchToOffers}
         onBatchUpdated={loadData}
+        autoPublishAuthorization={autoPublishAuthorization}
+        onAutoPublishConsumed={() => setAutoPublishAuthorization(null)}
       />
     );
   }
@@ -934,21 +989,36 @@ export function UnifiedBatchPreview({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={handleSwitchToMatching}
-            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg shadow transition-all flex items-center gap-1.5"
-          >
-            🚀 Step 4: Pre-Publication &amp; Publish →
-          </button>
-          <button
-            type="button"
-            onClick={onBack}
-            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5"
-          >
-            ← Back to Progress
-          </button>
+        <div className="flex flex-col items-end gap-1">
+          <div className="flex items-center gap-3">
+            {(() => {
+              const retainedCount =
+                triageSummary.needsReviewCount + triageSummary.blockedCount + triageSummary.deferredCount
+              const targetLabel = targetDatabaseContext === 'PRODUCTION_UI' ? 'Production' : 'Dev Test'
+              return (
+                <button
+                  type="button"
+                  onClick={handleAuthorizeStep3Publish}
+                  disabled={triageSummary.readyToPublishCount === 0}
+                  title="Authorizes preflight and publication for the displayed Ready offers on this target. Newly detected invalid offers are automatically excluded and retained."
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold rounded-lg shadow transition-all flex items-center gap-1.5"
+                >
+                  🚀 Publish {triageSummary.readyToPublishCount} Ready Offers to {targetLabel}
+                  {retainedCount > 0 ? ` — ${retainedCount} Retained` : ''} →
+                </button>
+              )
+            })()}
+            <button
+              type="button"
+              onClick={onBack}
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-all flex items-center gap-1.5"
+            >
+              ← Back to Progress
+            </button>
+          </div>
+          <span className="text-[10px] text-slate-400">
+            Authorizes {targetDatabaseContext === 'PRODUCTION_UI' ? 'Production' : 'Dev Test'} publication for the displayed Ready scope; newly detected invalid offers are automatically excluded and retained.
+          </span>
         </div>
       </div>
 
@@ -1425,6 +1495,7 @@ export function UnifiedBatchPreview({
         externalManifest={matchingManifest}
         onManifestUpdated={setMatchingManifest}
         onBatchUpdated={loadData}
+        onInspectOffer={openOfferInspector}
       />
 
       {/* Exception Triage Bar + Consolidated Review Sub-Tabs */}
@@ -1497,22 +1568,39 @@ export function UnifiedBatchPreview({
         </div>
 
         {matchingManifest && (
-          <button
-            type="button"
-            disabled={
-              bulkApproving ||
-              Object.values(triageSummary.byOfferKey).filter((t) => t.canBulkApprove).length === 0
-            }
-            onClick={handleBulkApproveReadyMatches}
-            className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg"
-            title="Approves only high-confidence verified Ready matches; never approves Needs Review or Blocked items"
-          >
-            {bulkApproving
-              ? 'Approving...'
-              : `✓ Approve Safe Ready Matches (${Object.values(triageSummary.byOfferKey).filter((t) => t.canBulkApprove).length})`}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {allSafeMatchesApproved ? (
+              <span className="px-3 py-1.5 bg-emerald-950/80 border border-emerald-700 text-emerald-300 text-xs font-semibold rounded-lg">
+                ✓ All safe matches approved
+              </span>
+            ) : pendingBulkApproveItems.length > 0 ? (
+              <button
+                type="button"
+                disabled={bulkApproving}
+                onClick={handleBulkApproveReadyMatches}
+                className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg"
+                title="Approves only high-confidence verified Ready matches; never approves Needs Review or Blocked items"
+              >
+                {bulkApproving
+                  ? 'Approving...'
+                  : `✓ Approve Safe Ready Matches (${pendingBulkApproveItems.length})`}
+              </button>
+            ) : null}
+          </div>
         )}
       </div>
+
+      {bulkApproveFeedback && (
+        <div
+          className={`p-2.5 rounded-lg border text-xs font-medium ${
+            bulkApproveFeedback.kind === 'success'
+              ? 'bg-emerald-950/60 border-emerald-700 text-emerald-200'
+              : 'bg-rose-950/60 border-rose-800 text-rose-200'
+          }`}
+        >
+          {bulkApproveFeedback.message}
+        </div>
+      )}
 
       {publishedMissingImagesCount > 0 && (
         <div className="bg-amber-950/60 border border-amber-600/60 rounded-xl p-3.5 flex items-center justify-between shadow-lg">

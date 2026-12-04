@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import { useEscapeToClose } from '../../hooks/useEscapeToClose'
-import type { MatchingRunManifest } from '../../../../shared/types/catalogMatching'
+import type {
+  MatchingRunManifest,
+  PublicationPerformanceSummary
+} from '../../../../shared/types/catalogMatching'
 import { assessOfferPublicationOutcome } from '../../../../shared/utils/nonCatalogPublicationPolicy'
 import {
   classifyOfferReviewTriage,
@@ -15,6 +18,13 @@ import type { UnifiedBatchOffer } from '../../../../shared/types/batchExtraction
 import type { BatchExtractionCostSummary } from '../../../../shared/types/costAccounting'
 import { BatchWorkflowStepper } from './BatchWorkflowStepper'
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard'
+import { LiveActivityTraceDrawer } from './LiveActivityTraceDrawer'
+
+export interface Step3PublishAuthorizationSignal {
+  nonce: number
+  targetContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+  authorizedReadyOfferKeys: string[]
+}
 
 interface ProductMatchingReviewProps {
   batchId: string
@@ -22,6 +32,8 @@ interface ProductMatchingReviewProps {
   costSummary?: BatchExtractionCostSummary | null
   onBack: () => void
   onBatchUpdated?: () => Promise<void> | void
+  autoPublishAuthorization?: Step3PublishAuthorizationSignal | null
+  onAutoPublishConsumed?: () => void
 }
 
 export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
@@ -29,7 +41,9 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
   offers,
   costSummary: propCostSummary,
   onBack,
-  onBatchUpdated
+  onBatchUpdated,
+  autoPublishAuthorization = null,
+  onAutoPublishConsumed
 }) => {
   const [manifest, setManifest] = useState<MatchingRunManifest | null>(null)
   const [batchCostSummary, setBatchCostSummary] = useState<BatchExtractionCostSummary | null>(
@@ -56,6 +70,23 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
   const [preflightResult, setPreflightResult] = useState<any | null>(null)
   const [isPreflightingPublish, setIsPreflightingPublish] = useState<boolean>(false)
   const [isPublishing, setIsPublishing] = useState<boolean>(false)
+  const [pubProgressState, setPubProgressState] = useState<{
+    stage: string
+    statusText: string
+    percent: number
+    completedCount?: number
+    totalCount?: number
+    elapsedMs?: number
+    stageElapsedMs?: number
+    currentItemLabel?: string | null
+    currentPageNumber?: number | null
+    backendConfirmedAt?: string | null
+    outcomeClassification?: string | null
+    cleanupStatus?: string | null
+  } | null>(null)
+  const [publishElapsedSec, setPublishElapsedSec] = useState<number>(0)
+  const [stageElapsedSec, setStageElapsedSec] = useState<number>(0)
+  const [showLiveTraceDrawer, setShowLiveTraceDrawer] = useState<boolean>(false)
   const [preflightProgressStep, setPreflightProgressStep] = useState<string | null>(null)
   const [deselectedReadyOfferKeys, setDeselectedReadyOfferKeys] = useState<Record<string, boolean>>({})
   const [showReadySubsetSelector, setShowReadySubsetSelector] = useState<boolean>(false)
@@ -73,7 +104,11 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     scopeFingerprint: string
   } | null>(null)
   const [publicationOutcome, setPublicationOutcome] = useState<{
-    status: 'committed' | 'noop' | 'partial_or_conflicted' | 'failed'
+    status: 'committed' | 'noop' | 'partial_or_conflicted' | 'failed' | 'unknown_outcome'
+    transactionOutcome?: 'confirmed_commit' | 'confirmed_rollback' | 'unknown_outcome' | 'confirmed_not_started'
+    cleanupStatus?: string | null
+    unresolvedCleanupObligations?: Array<{ bucket: string; objectPaths: string[]; error: string }>
+    reconciledAfterLostAck?: boolean
     targetContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
     targetProjectRef?: string | null
     publishOperationId?: string | null
@@ -86,8 +121,13 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     deferredOffersRetained: number
     failedOrConflictedCount: number
     errors?: string[]
+    performanceSummary?: PublicationPerformanceSummary | null
   } | null>(null)
   const publishInFlightRef = useRef<boolean>(false)
+  const totalRunStartedAtRef = useRef<number | null>(null)
+  const stageStartedAtRef = useRef<number | null>(null)
+  const currentStageRef = useRef<string | null>(null)
+  const consumedAutoPublishNonceRef = useRef<number | null>(null)
 
   const refreshStatusAndSummaries = async () => {
     const [currentManifest, currentBatchSummary] = await Promise.all([
@@ -102,6 +142,33 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
   }
 
   // Strictly read-only initialization: zero paid Gemini API dispatches from Step 4.
+  useEffect(() => {
+    const isWorking = isPreflightingPublish || isPublishing
+    if (!isWorking) {
+      totalRunStartedAtRef.current = null
+      stageStartedAtRef.current = null
+      return
+    }
+    if (!totalRunStartedAtRef.current) {
+      totalRunStartedAtRef.current = Date.now()
+      setPublishElapsedSec(0)
+    }
+    if (!stageStartedAtRef.current) {
+      stageStartedAtRef.current = Date.now()
+      setStageElapsedSec(0)
+    }
+    const timer = setInterval(() => {
+      const now = Date.now()
+      if (totalRunStartedAtRef.current) {
+        setPublishElapsedSec(Math.floor((now - totalRunStartedAtRef.current) / 1000))
+      }
+      if (stageStartedAtRef.current) {
+        setStageElapsedSec(Math.floor((now - stageStartedAtRef.current) / 1000))
+      }
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [isPreflightingPublish, isPublishing])
+
   useEffect(() => {
     let unmounted = false
 
@@ -118,7 +185,9 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
             if (currentBatchSummary.costSummary) setBatchCostSummary(currentBatchSummary.costSummary)
             setBatchStatus(currentBatchSummary.status)
           }
-          if (currentManifest?.matchingDatabaseContext) {
+          if (autoPublishAuthorization?.targetContext) {
+            setPublishTarget(autoPublishAuthorization.targetContext)
+          } else if (currentManifest?.matchingDatabaseContext) {
             setPublishTarget(currentManifest.matchingDatabaseContext)
           }
         }
@@ -133,11 +202,26 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
 
     const unsubPubProgress = window.wifranExtractor.matching.onPublicationProgress?.((pubData) => {
       if (pubData.batchId === batchId) {
-        setPublishStatus(
-          pubData.elapsedMs != null
-            ? `${pubData.statusText} (${(pubData.elapsedMs / 1000).toFixed(1)}s)`
-            : pubData.statusText
-        )
+        if (pubData.stage !== currentStageRef.current) {
+          currentStageRef.current = pubData.stage
+          stageStartedAtRef.current = Date.now()
+          setStageElapsedSec(0)
+        }
+        setPubProgressState({
+          stage: pubData.stage,
+          statusText: pubData.statusText,
+          percent: pubData.percent,
+          completedCount: pubData.completedCount,
+          totalCount: pubData.totalCount,
+          elapsedMs: pubData.elapsedMs,
+          stageElapsedMs: pubData.stageElapsedMs,
+          currentItemLabel: pubData.currentItemLabel ?? null,
+          currentPageNumber: pubData.currentPageNumber ?? null,
+          backendConfirmedAt: pubData.backendConfirmedAt ?? new Date().toISOString(),
+          outcomeClassification: pubData.outcomeClassification ?? null,
+          cleanupStatus: pubData.cleanupStatus ?? null
+        })
+        setPublishStatus(pubData.statusText)
       }
     })
 
@@ -146,6 +230,12 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
       unsubPubProgress?.()
     }
   }, [batchId])
+
+  useEffect(() => {
+    if (autoPublishAuthorization?.targetContext) {
+      setPublishTarget(autoPublishAuthorization.targetContext)
+    }
+  }, [autoPublishAuthorization?.targetContext])
 
   const eligibleReadyOffers = useMemo(() => {
     return offers.filter((offer) => {
@@ -234,101 +324,27 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     }
   }
 
-  const handleInitiatePublish = async () => {
-    if (publishInFlightRef.current || isPreflightingPublish || isPublishing) return
-    publishInFlightRef.current = true
-    setIsPreflightingPublish(true)
-    setPendingPublishConfirmation(null)
-    setPublicationOutcome(null)
-    setPublishStatus('Running automatic read-only database preflight & reconciliation...')
-    const progressTimers: ReturnType<typeof setTimeout>[] = []
-    try {
-      setPreflightProgressStep('Checking target database & connectivity...')
-      progressTimers.push(
-        setTimeout(() => setPreflightProgressStep('Checking migration parity & schema compatibility...'), 60),
-        setTimeout(() => setPreflightProgressStep('Reconciling existing catalog & offer records...'), 140),
-        setTimeout(() => setPreflightProgressStep('Verifying selected publication scope & summary...'), 220)
-      )
-
-      const result = await window.wifranExtractor.matching.publishApproved({
-        ...buildPublishPayloadBase(),
-        preflightOnly: true
-      })
-
-      if (result.preflight) {
-        setPreflightResult(result.preflight)
-      }
-
-      const preflightObj = result.preflight
-      const preflightPassed = Boolean(
-        result.success && (preflightObj?.ready ?? preflightObj?.preflightReady ?? true)
-      )
-
-      if (!preflightPassed) {
-        setPublishStatus(
-          `Preflight BLOCKED (${publishTarget}): ${preflightObj?.blockingReasons?.join(' | ') || result.message || 'Publication prerequisites not met.'}`
-        )
-        return
-      }
-
-      const resolvedProjectRef =
-        result.targetProjectRef ||
-        preflightObj?.schemaReport?.projectRef ||
-        (publishTarget === 'PRODUCTION_UI' ? 'swratbmclahjyekouned (Production)' : 'DEVELOPMENT_TEST')
-      const selectedCount =
-        offers.length > 0 && eligibleReadyOffers.length > 0
-          ? selectedReadyOfferKeys.length
-          : (preflightObj?.totalOffersToPublish ??
-            preflightObj?.reconciliationSummary?.newCount ??
-            publicationTriage.readyCount)
-
-      setPendingPublishConfirmation({
-        batchId,
-        targetContext: publishTarget,
-        targetProjectRef: resolvedProjectRef,
-        confirmationToken: result.confirmationToken ?? null,
-        scopeDigest: result.scopeDigest ?? null,
-        selectedOfferKeys: selectedReadyOfferKeys,
-        selectedOffersCount: selectedCount,
-        preflight: preflightObj,
-        scopeFingerprint: currentSelectionScopeFingerprint
-      })
-      setPublishStatus(
-        `Read-only preflight PASSED for ${publishTarget}. Review Confirm Publication summary before executing.`
-      )
-    } catch (err: any) {
-      setPublishStatus(`Publication preflight error: ${err.message}`)
-    } finally {
-      progressTimers.forEach(clearTimeout)
-      setPreflightProgressStep(null)
-      setIsPreflightingPublish(false)
-      publishInFlightRef.current = false
-    }
-  }
-
-  const handleCancelConfirmation = () => {
-    const token = pendingPublishConfirmation?.confirmationToken ?? null
-    setPendingPublishConfirmation(null)
-    setPublishStatus('Publication cancelled before confirmation. Zero database or storage mutations performed.')
-    if (token) {
-      window.wifranExtractor.matching.cancelPublishConfirmation?.({ confirmationToken: token }).catch(() => undefined)
-    }
-  }
-
-  const handleConfirmAndPublish = async () => {
-    if (!pendingPublishConfirmation || publishInFlightRef.current || isPublishing || isPreflightingPublish) return
-    if (pendingPublishConfirmation.scopeFingerprint !== currentSelectionScopeFingerprint) {
-      handleCancelConfirmation()
-      setPublishStatus('Stale confirmation invalidated due to state change. Please click Publish Ready Offers again.')
-      return
-    }
-    publishInFlightRef.current = true
+  const commitAuthorizedPublish = async (snapshot: {
+    batchId: string
+    targetContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+    targetProjectRef: string
+    confirmationToken: string | null
+    scopeDigest: string | null
+    selectedOfferKeys: string[]
+    selectedOffersCount: number
+    preflight: any
+    scopeFingerprint: string
+  }) => {
     setIsPublishing(true)
-    const snapshot = pendingPublishConfirmation
+    currentStageRef.current = 'storage_staging'
+    stageStartedAtRef.current = Date.now()
+    setStageElapsedSec(0)
     setPublishStatus(`Publishing authorized offers to ${snapshot.targetContext}...`)
     try {
       const response = await window.wifranExtractor.matching.publishApproved({
         ...buildPublishPayloadBase(),
+        targetContext: snapshot.targetContext,
+        ...(snapshot.selectedOfferKeys.length > 0 ? { selectedOfferKeys: snapshot.selectedOfferKeys } : {}),
         preflightOnly: false,
         confirmationToken: snapshot.confirmationToken ?? undefined,
         operatorAuthorizedProductionPublish: snapshot.targetContext === 'PRODUCTION_UI',
@@ -363,6 +379,10 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
         setPendingPublishConfirmation(null)
         setPublicationOutcome({
           status: opStatus,
+          transactionOutcome: r.transactionOutcome || 'confirmed_commit',
+          cleanupStatus: r.cleanupStatus ?? null,
+          unresolvedCleanupObligations: r.unresolvedCleanupObligations,
+          reconciledAfterLostAck: Boolean(r.reconciledAfterLostAck),
           targetContext: snapshot.targetContext,
           targetProjectRef: response.targetProjectRef ?? snapshot.targetProjectRef,
           publishOperationId: r.publishOperationId ?? null,
@@ -374,12 +394,13 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
           nonCatalogPublished: nonCatalogPub,
           deferredOffersRetained: deferredRetained,
           failedOrConflictedCount: failedConflicted,
-          errors: r.errors
+          errors: r.errors,
+          performanceSummary: r.performanceSummary ?? null
         })
         setPublishStatus(
           r.noop
             ? `No-op publish for ${snapshot.targetContext} (Op ${r.publishOperationId || 'n/a'}): 0 new writes, ${r.unchangedNoopCount || 0} unchanged already published.`
-            : `Publication to ${snapshot.targetContext} ${opStatus === 'partial_or_conflicted' ? 'finished with partial conflicts' : 'complete'} (Op ${r.publishOperationId || 'n/a'}): inserted ${inserted}, updated ${updated}, created ${productsCreated} product(s), deferred ${deferredRetained} offer(s).`
+            : `Confirmed Commit to ${snapshot.targetContext} (Op ${r.publishOperationId || 'n/a'}): inserted ${inserted}, updated ${updated}, created ${productsCreated} product(s), deferred ${deferredRetained} offer(s).`
         )
         if (onBatchUpdated) {
           await onBatchUpdated()
@@ -388,8 +409,10 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
       } else {
         setPendingPublishConfirmation(null)
         const blocking = response.preflight?.blockingReasons || (response.message ? [response.message] : ['Publication blocked.'])
+        const isUnknown = blocking.some((m: string) => /PUBLICATION_OUTCOME_UNKNOWN|UNRESOLVED_ATTEMPT/i.test(String(m)))
         setPublicationOutcome({
-          status: 'failed',
+          status: isUnknown ? 'unknown_outcome' : 'failed',
+          transactionOutcome: isUnknown ? 'unknown_outcome' : 'confirmed_rollback',
           targetContext: snapshot.targetContext,
           targetProjectRef: response.targetProjectRef ?? snapshot.targetProjectRef,
           publishOperationId: null,
@@ -403,15 +426,27 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
           failedOrConflictedCount: blocking.length,
           errors: blocking
         })
-        setPublishStatus(`Publication blocked (${snapshot.targetContext}): ${blocking.join(' | ')}`)
+        setPublishStatus(
+          isUnknown
+            ? `UNKNOWN TRANSACTION OUTCOME (${snapshot.targetContext}) — staged assets preserved; do not retry until reconciled: ${blocking.join(' | ')}`
+            : `Publication blocked / rolled back (${snapshot.targetContext}): ${blocking.join(' | ')}`
+        )
       }
     } catch (err: any) {
       setPendingPublishConfirmation(null)
+      const msg = err?.message || String(err)
+      const isUnknown = /PUBLICATION_OUTCOME_UNKNOWN|PUBLICATION_UNRESOLVED_ATTEMPT_BLOCKED/i.test(msg)
+      const txOut =
+        err?.transactionOutcome ||
+        (isUnknown ? 'unknown_outcome' : /Pre-transaction failure/i.test(msg) ? 'confirmed_not_started' : 'confirmed_rollback')
       setPublicationOutcome({
-        status: 'failed',
+        status: isUnknown ? 'unknown_outcome' : 'failed',
+        transactionOutcome: txOut,
+        cleanupStatus: err?.cleanupStatus ?? (isUnknown ? 'preserved_unknown_outcome' : null),
+        unresolvedCleanupObligations: err?.unresolvedCleanupObligations,
         targetContext: snapshot.targetContext,
         targetProjectRef: snapshot.targetProjectRef,
-        publishOperationId: null,
+        publishOperationId: err?.publishOperationId ?? null,
         offersInserted: 0,
         offersUpdated: 0,
         offersSkipped: 0,
@@ -420,13 +455,186 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
         nonCatalogPublished: 0,
         deferredOffersRetained: snapshot.preflight?.deferredOffersCount ?? 0,
         failedOrConflictedCount: 1,
-        errors: [err.message]
+        errors: [msg]
       })
-      setPublishStatus(`Publication error (no automatic retry performed): ${err.message}`)
+      setPublishStatus(
+        isUnknown
+          ? `UNKNOWN TRANSACTION OUTCOME (no automatic retry performed): ${msg}`
+          : `Confirmed rollback / failure (zero uncommitted offers published): ${msg}`
+      )
     } finally {
       setIsPublishing(false)
       publishInFlightRef.current = false
     }
+  }
+
+  const runPreflightAndMaybePublish = async (opts?: {
+    isStep3SingleAction?: boolean
+    targetContextOverride?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+    authorizedOfferKeysOverride?: string[]
+  }) => {
+    if (publishInFlightRef.current || isPreflightingPublish || isPublishing) return
+    const targetCtx = opts?.targetContextOverride || publishTarget
+    const scopedKeys = opts?.authorizedOfferKeysOverride || selectedReadyOfferKeys
+    const authorizedSet = opts?.authorizedOfferKeysOverride ? new Set(opts.authorizedOfferKeysOverride) : null
+
+    publishInFlightRef.current = true
+    totalRunStartedAtRef.current = Date.now()
+    stageStartedAtRef.current = Date.now()
+    currentStageRef.current = 'preflight'
+    setPublishElapsedSec(0)
+    setStageElapsedSec(0)
+    setIsPreflightingPublish(true)
+    setPendingPublishConfirmation(null)
+    setPublicationOutcome(null)
+    setPubProgressState({
+      stage: 'preflight',
+      statusText: `Running read-only database & compatibility preflight (${targetCtx})...`,
+      percent: 5,
+      backendConfirmedAt: null
+    })
+    setPublishStatus(`Running automatic read-only preflight on ${targetCtx} (awaiting backend)...`)
+    setPreflightProgressStep('Checking target database, migration parity & catalog compatibility (awaiting backend)...')
+
+    let handedOffToCommit = false
+    try {
+      const result = await window.wifranExtractor.matching.publishApproved({
+        ...buildPublishPayloadBase(),
+        targetContext: targetCtx,
+        ...(scopedKeys.length > 0 ? { selectedOfferKeys: scopedKeys } : {}),
+        preflightOnly: true
+      })
+
+      if (result.preflight) {
+        setPreflightResult(result.preflight)
+      }
+
+      const preflightObj = result.preflight
+      const preflightPassed = Boolean(
+        result.success && (preflightObj?.ready ?? preflightObj?.preflightReady ?? true)
+      )
+
+      if (!preflightPassed) {
+        setPubProgressState({
+          stage: 'failed',
+          statusText: `Preflight BLOCKED (${targetCtx}) — zero database writes performed.`,
+          percent: 0,
+          outcomeClassification: 'confirmed_rollback',
+          backendConfirmedAt: new Date().toISOString()
+        })
+        setPublicationOutcome({
+          status: 'failed',
+          transactionOutcome: 'confirmed_not_started',
+          targetContext: targetCtx,
+          targetProjectRef: result.targetProjectRef ?? null,
+          publishOperationId: null,
+          offersInserted: 0,
+          offersUpdated: 0,
+          offersSkipped: 0,
+          productsCreated: 0,
+          existingProductLinksReused: 0,
+          nonCatalogPublished: 0,
+          deferredOffersRetained: preflightObj?.deferredOffersCount ?? 0,
+          failedOrConflictedCount: preflightObj?.blockingReasons?.length || 1,
+          errors: preflightObj?.blockingReasons || [result.message || 'Publication prerequisites not met.']
+        })
+        setPublishStatus(
+          `Preflight BLOCKED (${targetCtx}): ${preflightObj?.blockingReasons?.join(' | ') || result.message || 'Publication prerequisites not met.'}`
+        )
+        return
+      }
+
+      const resolvedProjectRef =
+        result.targetProjectRef ||
+        preflightObj?.schemaReport?.projectRef ||
+        (targetCtx === 'PRODUCTION_UI' ? 'swratbmclahjyekouned (Production)' : 'DEVELOPMENT_TEST')
+
+      const preflightEligible: string[] = Array.isArray(preflightObj?.eligibleOfferKeys)
+        ? preflightObj.eligibleOfferKeys
+        : scopedKeys
+
+      // Never silently expand authorized Step 3 scope
+      const scopeExpandedBeyondAuth = Boolean(
+        authorizedSet && preflightEligible.some((k) => !authorizedSet.has(k))
+      )
+      const unapprovedUpdates =
+        (preflightObj?.reconciliationSummary?.updateCandidateCount ?? 0) > 0 &&
+        !preflightObj?.reconciliationSummary?.entries?.every(
+          (e: any) => e.classification !== 'update_candidate' || approvedUpdateSourceIds[e.sourceOfferId]
+        )
+      const unapprovedConflicts =
+        (preflightObj?.reconciliationSummary?.duplicateConflictCount ?? 0) > 0 &&
+        !preflightObj?.reconciliationSummary?.entries?.every(
+          (e: any) => e.classification !== 'duplicate_conflict' || overrideConflictSourceIds[e.sourceOfferId]
+        )
+      const requiresMaterialOperatorDecision =
+        scopeExpandedBeyondAuth || unapprovedUpdates || unapprovedConflicts
+
+      const selectedCount =
+        offers.length > 0 && scopedKeys.length > 0
+          ? preflightEligible.length
+          : (preflightObj?.totalOffersToPublish ??
+            preflightObj?.reconciliationSummary?.newCount ??
+            publicationTriage.readyCount)
+
+      const authSnapshot = {
+        batchId,
+        targetContext: targetCtx,
+        targetProjectRef: resolvedProjectRef,
+        confirmationToken: result.confirmationToken ?? null,
+        scopeDigest: result.scopeDigest ?? null,
+        selectedOfferKeys: preflightEligible,
+        selectedOffersCount: selectedCount,
+        preflight: preflightObj,
+        scopeFingerprint: currentSelectionScopeFingerprint
+      }
+
+      if (opts?.isStep3SingleAction && !requiresMaterialOperatorDecision && authSnapshot.confirmationToken) {
+        // Step 3 authorization proceeds directly through preflight to publication without a routine Step 4 modal
+        handedOffToCommit = true
+        setIsPreflightingPublish(false)
+        setPreflightProgressStep(null)
+        await commitAuthorizedPublish(authSnapshot)
+        return
+      }
+
+      setPendingPublishConfirmation(authSnapshot)
+      setPublishStatus(
+        requiresMaterialOperatorDecision
+          ? `Preflight detected material changes (${targetCtx}) requiring explicit approval before commit.`
+          : `Read-only preflight PASSED for ${targetCtx}. Review Confirm Publication summary before executing.`
+      )
+    } catch (err: any) {
+      setPublishStatus(`Publication preflight error: ${err.message}`)
+    } finally {
+      setPreflightProgressStep(null)
+      setIsPreflightingPublish(false)
+      if (!handedOffToCommit) {
+        publishInFlightRef.current = false
+      }
+    }
+  }
+
+  const handleInitiatePublish = () => runPreflightAndMaybePublish({ isStep3SingleAction: false })
+
+  const handleCancelConfirmation = () => {
+    const token = pendingPublishConfirmation?.confirmationToken ?? null
+    setPendingPublishConfirmation(null)
+    setPublishStatus('Publication cancelled before confirmation. Zero database or storage mutations performed.')
+    if (token) {
+      window.wifranExtractor.matching.cancelPublishConfirmation?.({ confirmationToken: token }).catch(() => undefined)
+    }
+  }
+
+  const handleConfirmAndPublish = async () => {
+    if (!pendingPublishConfirmation || publishInFlightRef.current || isPublishing || isPreflightingPublish) return
+    if (pendingPublishConfirmation.scopeFingerprint !== currentSelectionScopeFingerprint) {
+      handleCancelConfirmation()
+      setPublishStatus('Stale confirmation invalidated due to state change. Please click Publish Ready Offers again.')
+      return
+    }
+    publishInFlightRef.current = true
+    await commitAuthorizedPublish(pendingPublishConfirmation)
   }
 
   const getLocalImageUrl = (filePath?: string | null) => {
@@ -566,6 +774,43 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     [offers, manifest, publishTarget]
   )
 
+  const hasUnverifiedLeafletMetadata = offers.some((o) => !isOfferMetadataAccepted(o))
+
+  useEffect(() => {
+    if (
+      !autoPublishAuthorization ||
+      isLoading ||
+      !manifest ||
+      consumedAutoPublishNonceRef.current === autoPublishAuthorization.nonce
+    ) {
+      return
+    }
+    consumedAutoPublishNonceRef.current = autoPublishAuthorization.nonce
+    onAutoPublishConsumed?.()
+
+    if (hasUnverifiedLeafletMetadata) {
+      setPublishStatus(
+        'Preflight BLOCKED: One or more leaflets have unverified metadata (retailer, dates, or geographic scope). Return to Step 3 to verify metadata first.'
+      )
+      return
+    }
+    const eligibleSet = new Set(eligibleReadyOffers.map((o) => o.batchOfferKey))
+    const scopedAuthorizedKeys = autoPublishAuthorization.authorizedReadyOfferKeys.filter((k) =>
+      eligibleSet.has(k)
+    )
+    if (scopedAuthorizedKeys.length === 0) {
+      setPublishStatus(
+        `No eligible Ready offers remain in authorized scope (${autoPublishAuthorization.targetContext}).`
+      )
+      return
+    }
+    void runPreflightAndMaybePublish({
+      isStep3SingleAction: true,
+      targetContextOverride: autoPublishAuthorization.targetContext,
+      authorizedOfferKeysOverride: scopedAuthorizedKeys
+    })
+  }, [autoPublishAuthorization, isLoading, manifest, hasUnverifiedLeafletMetadata, eligibleReadyOffers])
+
   if (isLoading) {
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-12 text-center text-slate-300">
@@ -587,14 +832,13 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
       r.executionStatus === 'outcome_unknown' ||
       r.executionStatus === 'cancelled'
   ).length
-  const hasUnverifiedLeafletMetadata = offers.some((o) => !isOfferMetadataAccepted(o))
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl space-y-6">
       <BatchWorkflowStepper
         currentStep={4}
         onStepClick={(step) => {
-          if (step <= 3) onBack()
+          if (step <= 3 && !isPublishing) onBack()
         }}
       />
 
@@ -622,8 +866,16 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
+            onClick={() => setShowLiveTraceDrawer(true)}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-semibold rounded-lg border border-slate-700 transition-all"
+          >
+            📋 Live Activity Trace
+          </button>
+          <button
+            type="button"
+            disabled={isPublishing}
             onClick={onBack}
-            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg transition-all"
+            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-xs font-semibold rounded-lg transition-all"
           >
             ← Back to Step 3: Matching &amp; Review
           </button>
@@ -911,28 +1163,26 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
           )}
 
           {/* Publication Preflight Readiness Breakdown */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px] bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
             <div>
-              <span className="text-slate-400">Ready to Publish Now:</span>{' '}
+              <span className="text-slate-400">Ready to Publish:</span>{' '}
               <strong className="text-emerald-300 font-mono">{publicationTriage.readyToPublishCount}</strong>
             </div>
             <div>
-              <span className="text-slate-400">Deferred (Needs Review / Blocked):</span>{' '}
-              <strong className="text-amber-300 font-mono">
-                {publicationTriage.needsReviewCount + publicationTriage.blockedCount + publicationTriage.deferredCount}
-              </strong>{' '}
-              <span className="text-[10px] text-slate-500">
-                ({publicationTriage.needsReviewCount} review · {publicationTriage.blockedCount} blocked
-                {publicationTriage.deferredCount > 0 ? ` · ${publicationTriage.deferredCount} deferred` : ''})
-              </span>
-            </div>
-            <div>
-              <span className="text-slate-400">Previously Published (Skipped):</span>{' '}
-              <strong className="text-cyan-300 font-mono">{publicationTriage.publishedCount}</strong>
+              <span className="text-slate-400">Needs Review (Held):</span>{' '}
+              <strong className="text-amber-300 font-mono">{publicationTriage.needsReviewCount}</strong>
             </div>
             <div>
               <span className="text-slate-400">Blocked / Excluded:</span>{' '}
               <strong className="text-rose-300 font-mono">{publicationTriage.blockedCount}</strong>
+            </div>
+            <div>
+              <span className="text-slate-400">Auto-Deferred:</span>{' '}
+              <strong className="text-slate-300 font-mono">{publicationTriage.deferredCount}</strong>
+            </div>
+            <div>
+              <span className="text-slate-400">Previously Published:</span>{' '}
+              <strong className="text-cyan-300 font-mono">{publicationTriage.publishedCount}</strong>
             </div>
           </div>
 
@@ -955,9 +1205,12 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
 
           {isPreflightingPublish && (
             <div className="p-3 bg-indigo-950/40 border border-indigo-700/80 rounded-lg text-xs text-indigo-200 space-y-1">
-              <div className="font-semibold">⏳ Running Read-Only Preflight &amp; Reconciliation (No database writes)</div>
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <span>⏳ Indeterminate Preflight Check (No database writes)</span>
+                <span className="font-mono text-[11px] text-indigo-300">Elapsed: {publishElapsedSec}s</span>
+              </div>
               <div className="text-[11px] text-indigo-300">
-                {preflightProgressStep || 'Checking target database, schema compatibility, existing offers, and scope...'}
+                {preflightProgressStep || 'Awaiting backend read-only database compatibility & reconciliation...'}
               </div>
             </div>
           )}
@@ -1048,13 +1301,17 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-400">Deferred offers:</span>{' '}
+                  <span className="text-slate-400">Held Back (Needs Review / Unpriced):</span>{' '}
                   <strong className="font-mono text-amber-300">
-                    {pendingPublishConfirmation.preflight?.deferredOffersCount ?? 0}
+                    {Math.max(
+                      0,
+                      (pendingPublishConfirmation.preflight?.deferredOffersCount ?? 0) -
+                        (pendingPublishConfirmation.preflight?.quarantinedOffersCount ?? 0)
+                    )}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-400">Blocked offers:</span>{' '}
+                  <span className="text-slate-400">Blocked / Quarantined:</span>{' '}
                   <strong className="font-mono text-rose-300">
                     {pendingPublishConfirmation.preflight?.quarantinedOffersCount ?? 0}
                   </strong>
@@ -1088,12 +1345,93 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
             </div>
           )}
 
+          {(isPublishing || pubProgressState) && (() => {
+            const isFailedOutcome = publicationOutcome?.status === 'failed'
+            const isUnknownOutcome =
+              publicationOutcome?.status === 'unknown_outcome' ||
+              pubProgressState?.stage === 'unknown_outcome'
+            const isConfirmedSuccess =
+              !isPublishing &&
+              !isPreflightingPublish &&
+              (publicationOutcome?.status === 'committed' || publicationOutcome?.status === 'noop')
+            const icon = isPublishing || isPreflightingPublish
+              ? '⏳'
+              : isUnknownOutcome
+                ? '⚠'
+                : isFailedOutcome || pubProgressState?.stage === 'failed'
+                  ? '✕'
+                  : isConfirmedSuccess
+                    ? '✓'
+                    : 'ℹ'
+            return (
+              <div className="p-3.5 bg-slate-950/90 border border-indigo-800/80 rounded-xl space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="text-indigo-200 flex items-center gap-2">
+                    <span>{icon}</span>
+                    <span>
+                      {pubProgressState?.statusText ||
+                        `Publishing to ${publishTarget}...`}
+                    </span>
+                  </strong>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-300">
+                    <span>Stage: {pubProgressState?.stage || 'working'} ({stageElapsedSec}s)</span>
+                    <span>Total: {publishElapsedSec}s</span>
+                    {pubProgressState?.totalCount != null && pubProgressState.totalCount > 0 && (
+                      <span>
+                        {pubProgressState.completedCount ?? 0}/{pubProgressState.totalCount}
+                      </span>
+                    )}
+                    <span>{pubProgressState?.percent ?? (isPublishing ? 10 : 100)}%</span>
+                  </div>
+                </div>
+                {(pubProgressState?.currentItemLabel || pubProgressState?.backendConfirmedAt) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 font-mono">
+                    <span>
+                      {pubProgressState.currentItemLabel
+                        ? `Current Item: ${pubProgressState.currentItemLabel}${pubProgressState.currentPageNumber != null ? ` (p.${pubProgressState.currentPageNumber})` : ''}`
+                        : pubProgressState.stage === 'completed'
+                          ? 'Publication completed'
+                          : pubProgressState.stage === 'failed'
+                            ? 'Publication failed'
+                            : pubProgressState.stage === 'unknown_outcome'
+                              ? 'Outcome unresolved — check reconciliation'
+                              : 'Awaiting backend item cursor...'}
+                    </span>
+                    <span>
+                      Last Backend Confirmation:{' '}
+                      {pubProgressState.backendConfirmedAt
+                        ? new Date(pubProgressState.backendConfirmedAt).toLocaleTimeString()
+                        : 'None yet (UI timer active)'}
+                    </span>
+                  </div>
+                )}
+                <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      isFailedOutcome || pubProgressState?.stage === 'failed'
+                        ? 'bg-rose-500'
+                        : isUnknownOutcome
+                          ? 'bg-amber-500'
+                          : 'bg-indigo-500'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(4, pubProgressState?.percent ?? 8))}%` }}
+                  />
+                </div>
+                {isPublishing && (
+                  <p className="text-[11px] text-amber-300/90">
+                    ⚠️ Publication commit in progress — navigation and cancellation are locked until database transaction &amp; rollback guards settle cleanly.
+                  </p>
+                )}
+              </div>
+            )
+          })()}
+
           {publicationOutcome && (
             <div
               className={`p-3.5 rounded-xl border text-xs space-y-2 ${
                 publicationOutcome.status === 'failed'
                   ? 'bg-rose-950/40 border-rose-700/80 text-rose-200'
-                  : publicationOutcome.status === 'partial_or_conflicted'
+                  : publicationOutcome.status === 'unknown_outcome' || publicationOutcome.status === 'partial_or_conflicted'
                     ? 'bg-amber-950/40 border-amber-700/80 text-amber-200'
                     : 'bg-emerald-950/35 border-emerald-700/80 text-emerald-200'
               }`}
@@ -1101,12 +1439,22 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <strong>
                   Publication Outcome ({publicationOutcome.targetContext}) — Status: {publicationOutcome.status}
+                  {publicationOutcome.transactionOutcome ? ` · ${publicationOutcome.transactionOutcome}` : ''}
+                  {publicationOutcome.reconciledAfterLostAck ? ' (Reconciled via Journal)' : ''}
                   {publicationOutcome.publishOperationId ? ` · Op ${publicationOutcome.publishOperationId}` : ''}
                 </strong>
                 {publicationOutcome.targetProjectRef && (
                   <span className="font-mono text-[10px]">Project: {publicationOutcome.targetProjectRef}</span>
                 )}
               </div>
+              {publicationOutcome.cleanupStatus && (
+                <div className="text-[11px] font-mono text-slate-300">
+                  Cleanup / Asset Status: {publicationOutcome.cleanupStatus}
+                  {publicationOutcome.unresolvedCleanupObligations && publicationOutcome.unresolvedCleanupObligations.length > 0
+                    ? ` (${publicationOutcome.unresolvedCleanupObligations.length} unresolved cleanup obligation(s))`
+                    : ''}
+                </div>
+              )}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] font-mono">
                 <span>Offers inserted: {publicationOutcome.offersInserted}</span>
                 <span>Offers updated: {publicationOutcome.offersUpdated}</span>
@@ -1117,6 +1465,32 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                 <span>Deferred offers retained: {publicationOutcome.deferredOffersRetained}</span>
                 <span>Failed or conflicted offers: {publicationOutcome.failedOrConflictedCount}</span>
               </div>
+              {publicationOutcome.performanceSummary && (() => {
+                const ps = publicationOutcome.performanceSummary!
+                const fmtSec = (ms?: number) => (ms != null ? `${(ms / 1000).toFixed(2)}s` : '—')
+                return (
+                  <div className="pt-2 border-t border-slate-700/60 space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-300">
+                      Publication Performance Summary
+                      {ps.examinedOffersCount != null && ps.authorizedOffersCount != null
+                        ? ` (Examined: ${ps.examinedOffersCount} · Authorized: ${ps.authorizedOffersCount})`
+                        : ''}
+                    </div>
+                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px] font-mono text-slate-300">
+                      <span>Total: {fmtSec(ps.totalDurationMs)}</span>
+                      <span>Preflight: {fmtSec(ps.preflightDurationMs)}</span>
+                      <span>Image Staging: {fmtSec(ps.storageStagingDurationMs)}</span>
+                      <span>Product Prep: {fmtSec(ps.productPrepDurationMs)}</span>
+                      <span>Offer TX: {fmtSec(ps.offerTxDurationMs)}</span>
+                      <span>Commit/Finalization: {fmtSec(ps.commitFinalizationDurationMs ?? ps.finalizationDurationMs)}</span>
+                      <span>Images Up/Reuse: {ps.imagesUploaded ?? ps.storageUploadCount ?? 0}/{ps.imagesReused ?? ps.storageDedupReuseCount ?? 0}</span>
+                      <span>SQL Round Trips: {ps.totalSqlRoundTrips ?? '—'}</span>
+                      <span>Avg/Offer: {ps.avgMsPerOffer != null ? `${ps.avgMsPerOffer}ms` : '—'}</span>
+                      <span>Throughput: {ps.offersPerMinute != null ? `${ps.offersPerMinute}/min` : '—'}</span>
+                    </div>
+                  </div>
+                )
+              })()}
               {publicationOutcome.errors && publicationOutcome.errors.length > 0 && (
                 <div className="text-[11px] text-rose-300">
                   Errors/Conflicts: {publicationOutcome.errors.join(' | ')}
@@ -1482,6 +1856,12 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
           </div>
         </div>
       )}
+      <LiveActivityTraceDrawer
+        isOpen={showLiveTraceDrawer}
+        onClose={() => setShowLiveTraceDrawer(false)}
+        batchId={batchId}
+        isRunning={isPublishing || isPreflightingPublish}
+      />
     </div>
   )
 }

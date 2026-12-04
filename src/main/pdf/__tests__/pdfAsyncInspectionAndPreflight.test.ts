@@ -149,7 +149,7 @@ describe('PDF Async Inspection Service & Mandatory Preflight Tests', () => {
       expect(preflight.error?.code).toBe('PREFLIGHT_INVALID_PAGE_RANGE');
     });
 
-    it('flags operator reauthorization required when budget cap is below estimated cost', async () => {
+    it('does not block preflight on legacy approvedMaxBudgetUsd input under fixed $2.50 per-leaflet policy', async () => {
       const inspection = await sharedPdfAsyncInspectionService.inspectPdf(testPdfPath);
 
       const preflight = await sharedExtractionPreflightService.validatePreflight({
@@ -168,13 +168,12 @@ describe('PDF Async Inspection Service & Mandatory Preflight Tests', () => {
         modelId: 'gemini-3.8-flash',
         tier: 'flex',
         renderDpi: 400,
-        approvedMaxBudgetUsd: 0.001 // Cap is extremely low ($0.001 < ~$0.11)
+        approvedMaxBudgetUsd: 0.001
       });
 
       expect(preflight.ok).toBe(true);
-      expect(preflight.canExecute).toBe(false);
-      expect(preflight.requiresOperatorReauthorization).toBe(true);
-      expect(preflight.reauthorizationReason).toContain('below minimum expected payable cost');
+      expect(preflight.canExecute).toBe(true);
+      expect(preflight.requiresOperatorReauthorization).toBe(false);
     });
   });
 

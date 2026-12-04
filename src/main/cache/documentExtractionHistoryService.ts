@@ -153,6 +153,18 @@ export class DocumentExtractionHistoryService {
     return this.indexFilePath
   }
 
+  public static isValidatedZeroOfferPageResult(parsedResult: any): boolean {
+    const pr = parsedResult?.pageResult
+    return Boolean(
+      pr &&
+        pr.ok === true &&
+        typeof pr.totalSourceCards === 'number' &&
+        pr.totalSourceCards === 0 &&
+        Array.isArray(pr.reconciledCards) &&
+        pr.reconciledCards.length === 0
+    )
+  }
+
   public static computePdfSha256(filePath: string): string | null {
     try {
       if (!fs.existsSync(filePath)) return null
@@ -312,16 +324,20 @@ export class DocumentExtractionHistoryService {
         reasonsSet.add(`Page ${rec.pageNumber}: staged draft missing on disk.`)
         continue
       }
+      let parsedResultForRec: any = null
       try {
         const parsedResult = JSON.parse(fs.readFileSync(rec.resultJsonPath, 'utf8'))
         if (!parsedResult?.pageResult?.ok) {
           reasonsSet.add(`Page ${rec.pageNumber}: historical page result did not complete cleanly.`)
           continue
         }
+        parsedResultForRec = parsedResult
       } catch {
         reasonsSet.add(`Page ${rec.pageNumber}: cached result JSON is unreadable/corrupt.`)
         continue
       }
+
+      const isZeroOfferPage = DocumentExtractionHistoryService.isValidatedZeroOfferPageResult(parsedResultForRec)
 
       try {
         const parsedDraft = JSON.parse(fs.readFileSync(rec.stagedDraftPath, 'utf8'))
@@ -331,7 +347,7 @@ export class DocumentExtractionHistoryService {
         }
         if (Array.isArray(parsedDraft.items)) {
           const matchingItems = parsedDraft.items.filter((it: any) => (it?.pageNumber || 1) === rec.pageNumber)
-          if (matchingItems.length === 0) {
+          if (matchingItems.length === 0 && !isZeroOfferPage) {
             reasonsSet.add(`Page ${rec.pageNumber}: staged draft has no extracted items for this page.`)
             continue
           }
@@ -790,8 +806,13 @@ export class DocumentExtractionHistoryService {
       try {
         const res = JSON.parse(fs.readFileSync(existing.resultJsonPath, 'utf8'))
         if (!res?.pageResult?.ok) return false
+        const isZeroOffer = DocumentExtractionHistoryService.isValidatedZeroOfferPageResult(res)
         const dr = JSON.parse(fs.readFileSync(existing.stagedDraftPath, 'utf8'))
-        if (Array.isArray(dr?.items) && !dr.items.some((it: any) => (it?.pageNumber || 1) === pageNum)) {
+        if (
+          !isZeroOffer &&
+          Array.isArray(dr?.items) &&
+          !dr.items.some((it: any) => (it?.pageNumber || 1) === pageNum)
+        ) {
           return false
         }
       } catch {
@@ -1035,8 +1056,9 @@ export class DocumentExtractionHistoryService {
           continue
         }
 
+        const isZeroOfferPage = DocumentExtractionHistoryService.isValidatedZeroOfferPageResult(parsedResult)
         const pageItems = draftItems.filter((it) => (it?.pageNumber || 1) === pageNumber)
-        if (pageItems.length === 0) {
+        if (pageItems.length === 0 && !isZeroOfferPage) {
           skippedIncompleteOrCorruptedCount++
           pageReports.push({
             workspacePath: wsPath,
@@ -1049,7 +1071,7 @@ export class DocumentExtractionHistoryService {
           continue
         }
 
-        // Verify crop artifact integrity on disk
+        // Verify crop artifact integrity on disk (not required for validated 0-offer pages)
         const cropPaths = Array.from(
           new Set(
             pageItems
@@ -1061,7 +1083,7 @@ export class DocumentExtractionHistoryService {
           )
         )
 
-        if (cropPaths.length === 0) {
+        if (cropPaths.length === 0 && !isZeroOfferPage) {
           skippedIncompleteOrCorruptedCount++
           pageReports.push({
             workspacePath: wsPath,

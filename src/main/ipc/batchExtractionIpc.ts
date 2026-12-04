@@ -292,11 +292,43 @@ export function registerBatchExtractionIpcHandlers(): void {
   });
 
   ipcMain.handle('batch:split', async (_event, input: {
-    originalBatchId: string;
+    originalBatchId?: string;
+    sourceBatchId?: string;
     selectedLeafletIds: string[];
     operatorId?: string;
   }) => {
     return await sharedBatchOrchestrationService.splitBatch(input);
+  });
+
+  ipcMain.handle('batch:reconcileSplitPair', async (_event, input: {
+    parentBatchId: string;
+    childBatchId: string;
+    transferredLeafletIds?: string[];
+  }) => {
+    try {
+      return await sharedBatchOrchestrationService.reconcileSplitBatchPair(input);
+    } catch (err: any) {
+      logError(`batch:reconcileSplitPair error: ${err.message}`);
+      throw err;
+    }
+  });
+
+  ipcMain.handle('batch:runDeterministicBatchRecovery', async (_event, input: {
+    batchId: string;
+    targetDatabaseContext?: DatabaseContext;
+  }) => {
+    try {
+      const dbContext: DatabaseContext = input.targetDatabaseContext || 'PRODUCTION_UI';
+      const supabase = resolveOptionalSupabaseClient(dbContext);
+      return await sharedBatchOrchestrationService.runDeterministicBatchRecovery({
+        batchId: input.batchId,
+        supabase,
+        databaseContext: dbContext
+      });
+    } catch (err: any) {
+      logError(`batch:runDeterministicBatchRecovery error: ${err.message}`);
+      throw err;
+    }
   });
 
   ipcMain.handle('batch:list', async () => {

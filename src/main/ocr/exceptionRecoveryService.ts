@@ -12,6 +12,12 @@ import { globalGeminiApiQueue } from './globalGeminiApiQueue';
 import { calculateGeminiCost } from '../../shared/utils/geminiPricingAndCostEstimator';
 import { summarizeBatchReviewTriage } from '../../shared/utils/reviewTriageClassifier';
 import { revalidateOfferItem } from '../../shared/utils/offerRevalidation';
+import {
+  applyAuthoritativeOfferNormalization,
+  clearResolvedQuantityConflictCodes,
+  hasExplicitTotalBoxWeightEvidence,
+  isDecomposedChildOffer
+} from '../../shared/utils/sharedOfferNormalization';
 import type { UnifiedBatchOffer } from '../../shared/types/batchExtraction';
 import type { MatchingRunManifest } from '../../shared/types/catalogMatching';
 
@@ -52,6 +58,8 @@ export interface HydrogenHighRecoveryResult {
   evidence?: Record<string, any>;
   recordedAttemptRequestIds?: string[];
   error?: string;
+  budgetPrevented?: boolean;
+  circuitBroken?: boolean;
 }
 
 /**
@@ -64,11 +72,41 @@ export interface HydrogenHighRecoveryResult {
  * 5. Non-grocery eligibility (household, electronics, toys, apparel eligible for publication without grocery weight).
  */
 export function deterministicOfferRepair(offer: any): DeterministicRepairResult {
-  const cloned = JSON.parse(JSON.stringify(offer));
+  const normRes = applyAuthoritativeOfferNormalization(offer);
+  const cloned = JSON.parse(JSON.stringify(normRes.normalizedOffer));
   const auditTrail: OfferAuditTrailEntry[] = [];
-  const rulesApplied: string[] = [];
+  const rulesApplied: string[] = [...normRes.rulesApplied];
+
+  // Respect independently verified operator corrections across all recovery paths.
+  // Only intervene if an older pending/conflicting baseline still carries contradictory un-repaired pack math.
+  const v3EvidenceConflicts: string[] = Array.isArray(cloned.canonical?.reconciled_v3?.evidence_conflicts)
+    ? cloned.canonical.reconciled_v3.evidence_conflicts.map(String)
+    : [];
+  const hasPendingPackContradiction =
+    cloned.status === 'pending' &&
+    v3EvidenceConflicts.includes('PROMO_QTY_VS_MFG_PACK_CONFLICT') &&
+    typeof cloned.each_size_value === 'number' &&
+    typeof cloned.total_content_value === 'number' &&
+    cloned.total_content_value > cloned.each_size_value;
+  if ((cloned.isOperatorModified || cloned.operatorEdited) && !hasPendingPackContradiction) {
+    return {
+      resolved: cloned.status === 'ready',
+      repairedOffer: cloned,
+      auditTrail: [],
+      rulesApplied: []
+    };
+  }
 
   const now = new Date().toISOString();
+  for (const m of normRes.mutations) {
+    auditTrail.push({
+      field: m.field,
+      previousValue: m.previousValue,
+      newValue: m.newValue,
+      reason: m.reason,
+      timestamp: now
+    });
+  }
   function recordChange(field: string, previousValue: any, newValue: any, reason: string) {
     if (JSON.stringify(previousValue) !== JSON.stringify(newValue)) {
       auditTrail.push({
@@ -81,16 +119,17 @@ export function deterministicOfferRepair(offer: any): DeterministicRepairResult 
     }
   }
 
+  const isDecomposedChild = isDecomposedChildOffer(cloned);
   const category = cloned.category || cloned.canonical?.product?.item_domain || 'unknown';
-  const titleEn = cloned.titleEn || cloned.canonical?.product?.product_name_en || '';
-  const titleAr = cloned.titleAr || cloned.canonical?.product?.product_name_ar || '';
-  const sizeOrWeight = cloned.sizeOrWeight || cloned.originalOcr?.sizeOrWeight || '';
+  const titleEn = cloned.titleEn || (!isDecomposedChild ? cloned.canonical?.product?.product_name_en : '') || '';
+  const titleAr = cloned.titleAr || (!isDecomposedChild ? cloned.canonical?.product?.product_name_ar : '') || '';
+  const sizeOrWeight = cloned.sizeOrWeight || (!isDecomposedChild ? cloned.originalOcr?.sizeOrWeight : '') || '';
   const promoNotes = cloned.promoNotes || '';
-  const promoBadge = cloned.canonical?.reconciled_v3?.source_card?.raw_text?.promo_badge_text || '';
-  const rawTextObj = cloned.canonical?.reconciled_v3?.source_card?.raw_text || {};
+  const rawTextObj = isDecomposedChild ? {} : (cloned.canonical?.reconciled_v3?.source_card?.raw_text || {});
+  const promoBadge = rawTextObj.promo_badge_text || '';
   const rawTitleEn = rawTextObj.title_en || '';
   const rawTitleAr = rawTextObj.title_ar || '';
-  const rawSizeText = rawTextObj.size_text || '';
+  const rawSizeText = isDecomposedChild ? String(cloned.sizeOrWeight || '') : (rawTextObj.size_text || '');
   const rawBadge = rawTextObj.promo_badge_text || '';
   const combinedText = `${titleEn} ${titleAr} ${rawTitleEn} ${rawTitleAr} ${rawSizeText} ${sizeOrWeight} ${promoNotes} ${promoBadge} ${rawBadge}`;
 
@@ -98,12 +137,13 @@ export function deterministicOfferRepair(offer: any): DeterministicRepairResult 
   // Rule 1: Non-Grocery Scope Eligibility
   // --------------------------------------------------------------------------
   const isNonGroceryDomain =
-    ['household', 'other_non_grocery', 'electronics', 'appliance', 'clothing', 'toys', 'beauty'].includes(category) ||
+    ['household', 'personal_care', 'other_non_grocery', 'electronics', 'appliance', 'clothing', 'toys', 'beauty', 'textiles_home'].includes(category) ||
     /doll|cricket|r\/c|stunt|car|microphone|cash register|track set|fishing game|toy|fryer|microwave|blender|oven|washer|refrigerator|scale|kettle|iron/i.test(titleEn);
 
   if (isNonGroceryDomain) {
     const prevDomain = cloned.category;
-    if (prevDomain === 'grocery' || !prevDomain) {
+    const preserveConsumableDomain = prevDomain === 'household' || prevDomain === 'personal_care';
+    if (!preserveConsumableDomain && (prevDomain === 'grocery' || !prevDomain)) {
       cloned.category = 'other_non_grocery';
       recordChange('category', prevDomain, 'other_non_grocery', 'classified_as_non_grocery_merchandise');
     }
@@ -133,42 +173,57 @@ export function deterministicOfferRepair(offer: any): DeterministicRepairResult 
   }
 
   // --------------------------------------------------------------------------
-  // Rule 2: Inner-Pack Count vs Total Box Weight (Mandatory Hide&Seek Pattern)
-  // When an offer title specifies total net weight (e.g. 540gm) and OCR/visual crop has
-  // multipack notation (e.g. 6x540g), resolve the semantic relationship:
-  // - Total box content: 540g
-  // - Inner packs: 6
-  // - Each inner pack: 540 / 6 = 90g
-  // - Pack quantity: 1 retail box (SAR 12.99 per box)
+  // Rule 2: Inner-Pack Count vs Total Box Weight (Structural Printed Evidence Only)
+  // Never infer total-box division from brand names alone; never divide standard NxM multipacks.
   // --------------------------------------------------------------------------
-  const multipackMatch = sizeOrWeight.match(/^(\d+)\s*x\s*(\d+(?:\.\d+)?)\s*([a-zA-Z\u0600-\u06FF]+)$/i);
-  const titleSizeMatch = combinedText.match(/\b(\d+(?:\.\d+)?)\s*(gm|g|gram|جرام|كجم|kg|ml|l|ltr|لتر)\b/i);
+  const multipackMatch = sizeOrWeight.match(/^(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(g|gm|gms|gram|grams|kg|ml|l|ltr|جم|جرام|كجم|مل|لتر)$/i);
+  const titleOnlyText = `${titleEn} ${titleAr} ${rawTitleEn} ${rawTitleAr}`.trim();
+  const titleSizeMatch = titleOnlyText.match(/\b(\d+(?:\.\d+)?)\s*(gm|gms|g|gram|grams|جرام|جم|غ|كجم|kg|ml|l|ltr|لتر)\b/i);
+  const v3Qty = isDecomposedChild ? null : cloned.canonical?.reconciled_v3?.quantity_and_promo;
 
-  if (multipackMatch && titleSizeMatch) {
+  if (!isDecomposedChild && multipackMatch && titleSizeMatch) {
     const packCount = parseInt(multipackMatch[1], 10);
     const multiWeight = parseFloat(multipackMatch[2]);
-    const multiUnit = multipackMatch[3].toLowerCase().startsWith('g') ? 'g' : multipackMatch[3];
+    const multiUnitRaw = multipackMatch[3].toLowerCase();
+    const multiUnit = /^(gm|gms|g|gram|grams|جم|جرام|غ)$/i.test(multiUnitRaw) ? 'g' : multiUnitRaw;
 
     const titleWeight = parseFloat(titleSizeMatch[1]);
-    const titleUnit = titleSizeMatch[2].toLowerCase().startsWith('g') ? 'g' : titleSizeMatch[2];
+    const titleUnitRaw = titleSizeMatch[2].toLowerCase();
+    const titleUnit = /^(gm|gms|g|gram|grams|جم|جرام|غ)$/i.test(titleUnitRaw) ? 'g' : titleUnitRaw;
 
-    // If multipack weight in OCR matches title weight (e.g. 6x540g vs title 540gm)
-    // Differentiate between total box weight (e.g. Hide&Seek 540g with 6 inner packs)
-    // and standard retail multipacks (e.g. Oreo 12x34g = 408g, Steviana 50x2.5g = 125g, KitKat 18x20.5g = 369g)
     if (packCount > 1 && multiWeight === titleWeight && multiUnit === titleUnit) {
-      const titleHasMultipackNotation = /\b\d+\s*[x×]\s*\d+(?:\.\d+)?/i.test(`${titleEn} ${titleAr}`);
+      const titleHasMultipackNotation = /\b\d+\s*[x×]\s*\d+(?:\.\d+)?/i.test(titleOnlyText);
+      const rawHasExplicitPerUnitEvidence =
+        /\b\d+\s*[x×]\s*\d+/i.test(rawSizeText) ||
+        /\d+\s*\+\s*\d+\s*free/i.test(rawSizeText) ||
+        (v3Qty &&
+          Number(v3Qty.each_size_value) === multiWeight &&
+          Number(v3Qty.manufacturer_pack_count) === packCount &&
+          !v3EvidenceConflicts.includes('PROMO_QTY_VS_MFG_PACK_CONFLICT'));
+      const explicitTotalNetBoxMarker = hasExplicitTotalBoxWeightEvidence({
+        titleOnlyText,
+        rawSizeText,
+        rawBadgeText: rawBadge,
+        multiWeight,
+        packCount,
+        titleHasMultipackNotation,
+        rawHasExplicitPerUnitEvidence,
+        evidenceConflicts: [...(cloned.conflictCodes || []), ...v3EvidenceConflicts],
+        retailerCheckoutMultibuyQty: v3Qty?.retailer_checkout_multibuy_qty ?? cloned.promo_condition_quantity ?? null
+      });
+
       let totalBoxContent: number;
       const innerPackCount = packCount;
       let eachInnerPackWeight: number;
 
-      if (titleHasMultipackNotation || (!/total|إجمالي|صافي/i.test(combinedText) && packCount > 1 && multiWeight < 100 && !/bourbon|hide.*seek/i.test(combinedText))) {
-        // Case B: Multipack of N individual inner units (e.g. 12 x 34g = 408g total)
-        eachInnerPackWeight = multiWeight;
-        totalBoxContent = Number((packCount * multiWeight).toFixed(2));
-      } else {
-        // Case A: Title explicitly states total box net weight (e.g. Hide&Seek 540g = 6 packs of 90g)
+      if (explicitTotalNetBoxMarker) {
+        // Verified structural total net box weight (e.g. single box printed 540g containing 6 inner packs of 90g)
         totalBoxContent = titleWeight;
         eachInnerPackWeight = Number((totalBoxContent / innerPackCount).toFixed(2));
+      } else {
+        // Standard retail multipack: N x M (e.g. 10x1100g, 24x200ml, 8x135g, 12x34g)
+        eachInnerPackWeight = multiWeight;
+        totalBoxContent = Number((packCount * multiWeight).toFixed(2));
       }
 
       recordChange('total_content_value', cloned.total_content_value, totalBoxContent, 'derived_multipack_total_content');
@@ -194,19 +249,30 @@ export function deterministicOfferRepair(offer: any): DeterministicRepairResult 
         qp.sale_basis = 'sealed_multipack';
         cloned.canonical.reconciled_v3.quantity_and_promo = qp;
 
-        // Clear PROMO_QTY_VS_MFG_PACK_CONFLICT
+        // Clear ONLY PROMO_QTY_VS_MFG_PACK_CONFLICT (preserve unrelated factual conflicts)
         const conflicts = cloned.canonical.reconciled_v3.evidence_conflicts || [];
         cloned.canonical.reconciled_v3.evidence_conflicts = conflicts.filter(
           (c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT'
         );
       }
 
-      // Clear quarantine reasons related to pack conflict
+      // Clear quarantine and blocking reasons strictly for pack conflict (keep unrelated factual conflicts)
       const qReasons = cloned.quarantineReasons || cloned.canonical?.publication_assessment_v3?.quarantineReasons || [];
-      const updatedQ = qReasons.filter(
-        (r: string) => r !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT' && r !== 'FACT_OR_PROMO_CONFLICT' && r !== 'V3_PARENT_OFFER_QUARANTINED'
+      const otherConflictSources = [
+        ...(cloned.conflictCodes || []),
+        ...(cloned.canonical?.reconciled_v3?.evidence_conflicts || [])
+      ];
+      const updatedQ = clearResolvedQuantityConflictCodes(
+        qReasons,
+        ['PROMO_QTY_VS_MFG_PACK_CONFLICT'],
+        otherConflictSources
       );
       cloned.quarantineReasons = updatedQ;
+      if (Array.isArray(cloned.blockingErrors)) {
+        cloned.blockingErrors = cloned.blockingErrors.filter(
+          (r: string) => r !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT'
+        );
+      }
       if (cloned.canonical?.publication_assessment_v3) {
         cloned.canonical.publication_assessment_v3.quarantineReasons = updatedQ;
       }
@@ -250,30 +316,76 @@ export function deterministicOfferRepair(offer: any): DeterministicRepairResult 
     rulesApplied.push('shared_promo_caption_aligned');
   }
 
-  // --------------------------------------------------------------------------
+  // Recompute active validation state & retire stale warnings once repaired (preserving genuine conflicts)
+  const postPassReval = revalidateOfferItem({
+    item: {
+      ...cloned,
+      priceAfter: cloned.priceAfter ?? cloned.promoPrice,
+      priceBefore: cloned.priceBefore ?? cloned.originalPrice
+    }
+  });
+  if (postPassReval.isValid) {
+    cloned.blockingErrors = [];
+    cloned.quarantineReasons = [];
+    cloned.conflictCodes = (postPassReval.conflictCodes || []).filter(
+      (c: string) => c !== 'MISSING_CRITICAL_IDENTITY_ATTRIBUTES'
+    );
+    cloned.warnings = (Array.isArray(cloned.warnings) ? cloned.warnings : []).filter(
+      (w: string) =>
+        !/^(?:MISSING_CRITICAL_IDENTITY_ATTRIBUTES|PROMO_QTY_VS_MFG_PACK_CONFLICT|FACT_OR_PROMO_CONFLICT|V3_PARENT_OFFER_QUARANTINED)$/i.test(
+          String(w)
+        )
+    );
+    if (postPassReval.v3RetentionMode) {
+      cloned.v3RetentionMode = postPassReval.v3RetentionMode;
+    }
+  } else {
+    cloned.blockingErrors = postPassReval.blockingErrors;
+    cloned.quarantineReasons = postPassReval.quarantineReasons;
+    cloned.conflictCodes = postPassReval.conflictCodes;
+    cloned.warnings = (Array.isArray(cloned.warnings) ? cloned.warnings : []).filter(
+      (w: string) => String(w) !== 'MISSING_CRITICAL_IDENTITY_ATTRIBUTES'
+    );
+  }
+
   // Final Evaluation: Can this offer be approved as READY?
-  // --------------------------------------------------------------------------
-  const remainingConflicts = cloned.canonical?.reconciled_v3?.evidence_conflicts || [];
+  const remainingConflicts = [
+    ...(cloned.canonical?.reconciled_v3?.evidence_conflicts || []),
+    ...(cloned.conflictCodes || [])
+  ];
   const remainingQuarantine = cloned.quarantineReasons || cloned.canonical?.publication_assessment_v3?.quarantineReasons || [];
   const hasCriticalConflict = remainingConflicts.some((c: string) =>
-    ['PRICE_ROLE_AMBIGUOUS', 'INVALID_OR_MISSING_OFFER_PRICE', 'EN_AR_WEIGHT_VOLUME_CONFLICT'].includes(c)
+    [
+      'PRICE_ROLE_AMBIGUOUS',
+      'INVALID_OR_MISSING_OFFER_PRICE',
+      'EN_AR_WEIGHT_VOLUME_CONFLICT',
+      'EN_AR_PACK_COUNT_CONFLICT',
+      'TEXT_VS_IMAGE_CONFLICT',
+      'INCOMPLETE_VISIBLE_ASSORTMENT',
+      'CROSS_SKU_GIFT_AMBIGUITY'
+    ].includes(String(c))
   );
   const priceValid = typeof cloned.priceAfter === 'number' && cloned.priceAfter > 0;
 
-  const resolved = !hasCriticalConflict && priceValid && remainingQuarantine.length === 0;
+  const resolved = postPassReval.isValid && !hasCriticalConflict && priceValid && remainingQuarantine.length === 0;
 
   if (resolved) {
     recordChange('status', cloned.status, 'ready', 'deterministic_repair_complete');
     cloned.status = 'ready';
     cloned.v3RetentionMode = 'reconciled_single_sku';
-    cloned.confirmConflictResolution = true;
     cloned.conflictCodes = (cloned.conflictCodes || []).filter(
-      (c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT' && c !== 'EN_AR_WEIGHT_VOLUME_CONFLICT' && c !== 'FACT_OR_PROMO_CONFLICT'
+      (c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT' && c !== 'FACT_OR_PROMO_CONFLICT'
     );
+    const postRepairReval = revalidateOfferItem({
+      item: cloned,
+      confirmConflictResolution: false
+    });
+    cloned.blockingErrors = postRepairReval.blockingErrors;
+    cloned.quarantineReasons = postRepairReval.quarantineReasons;
     if (cloned.canonical?.reconciled_v3) {
       cloned.canonical.reconciled_v3.retention_mode = 'reconciled_single_sku';
       cloned.canonical.reconciled_v3.evidence_conflicts = (cloned.canonical.reconciled_v3.evidence_conflicts || []).filter(
-        (c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT' && c !== 'EN_AR_WEIGHT_VOLUME_CONFLICT' && c !== 'FACT_OR_PROMO_CONFLICT'
+        (c: string) => c !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT' && c !== 'FACT_OR_PROMO_CONFLICT'
       );
     }
     if (cloned.canonical?.publication_assessment_v3) {
@@ -303,6 +415,7 @@ export interface HydrogenHighRecoveryOptions {
    * Default is FALSE (fails closed, preserving original evidence).
    */
   allowVertexStandardFallback?: boolean;
+  skipPrimaryOnCircuitOpen?: boolean;
   fallbackModel?: 'gemini-4-neon' | 'gemini-4-argon';
   maxSpendUsd?: number;
   currentSpentUsd?: number;
@@ -310,6 +423,8 @@ export interface HydrogenHighRecoveryOptions {
   customVertexClient?: any;
   batchId?: string;
   leafletId?: string;
+  documentId?: string | null;
+  fileFingerprint?: string | null;
   overallCapUsd?: number | null;
   explicitLedgerPath?: string;
 }
@@ -393,7 +508,7 @@ Return STRICT JSON:
   let response: any;
   let activeModelUsed = 'gemini-4-hydrogen';
   let activeTierUsed: 'flex' | 'standard' = 'flex';
-  const maxAttempts = options?.customClient ? 1 : 5;
+  const maxAttempts = options?.customClient ? 1 : (options?.skipPrimaryOnCircuitOpen ? 1 : 3);
   const recoveryStartMs = Date.now();
   const recoveryStartedAt = new Date(recoveryStartMs).toISOString();
   const recoverySessionId = `${options?.batchId || 'standalone'}:recovery:${offer.sourceOfferId || 'unknown'}:${recoveryStartMs}`;
@@ -446,6 +561,8 @@ Return STRICT JSON:
       batchId: options?.batchId || 'standalone',
       runId: recoverySessionId,
       leafletId: options?.leafletId || 'unknown',
+      documentId: options?.documentId ?? null,
+      fileFingerprint: options?.fileFingerprint ?? null,
       pageNumber: offer.pageNumber ?? 1,
       sourceOfferId: offer.sourceOfferId ?? null,
       sourceAnchor: `recovery:${offer.sourceOfferId || 'unknown'}`,
@@ -507,8 +624,30 @@ Return STRICT JSON:
     });
   };
 
+  if (options?.skipPrimaryOnCircuitOpen && !options?.allowVertexStandardFallback) {
+    return {
+      resolved: false,
+      repairedOffer: offer,
+      auditTrail: [],
+      durationMs: Math.max(1, Date.now() - recoveryStartMs),
+      startedAt: recoveryStartedAt,
+      completedAt: new Date().toISOString(),
+      providerUsed: 'gemini_developer',
+      modelUsed: activeModelUsed,
+      recordedAttemptRequestIds,
+      circuitBroken: true,
+      error: 'CIRCUIT_BREAKER_OPEN: Gemini Developer API capacity circuit breaker open; Vertex fallback not authorized.'
+    };
+  }
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const recEstUsd = estimateConservativeGeminiRequestCostUsd({
+    if (options?.skipPrimaryOnCircuitOpen) {
+      // Circuit breaker open: bypass primary Gemini Developer API and go straight to Vertex fallback
+      var circuitSkipPrimary = true;
+    } else {
+      var circuitSkipPrimary = false;
+    }
+    const recEstUsd = circuitSkipPrimary ? 0 : estimateConservativeGeminiRequestCostUsd({
       modelId: 'gemini-4-hydrogen',
       stageCategory: 'b2_selective_crop',
       requestPurpose: 'hydrogen_high_conflict_resolution',
@@ -518,15 +657,16 @@ Return STRICT JSON:
       promptCharLength: prompt.length,
       tierConfirmedAsFlex: false
     });
-    const recReserve = options?.batchId
-      ? sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+    const recReserve = !circuitSkipPrimary && options?.batchId
+      ? sharedGeminiCostLedgerService.reserveLeafletBudget({
           batchId: options.batchId,
           estimatedCostUsd: recEstUsd,
           operationName: `hydrogen_high_recovery:${offer.sourceOfferId || 'unknown'}:att${attempt}`,
           leafletId: options.leafletId ?? null,
+          documentId: options.documentId ?? null,
+          fileFingerprint: options.fileFingerprint ?? null,
           pageNumber: offer.pageNumber ?? null,
           isPrimaryB1: false,
-          overallCapUsd: options.overallCapUsd ?? options.maxSpendUsd ?? null,
           explicitLedgerPath: options.explicitLedgerPath
         })
       : { allowed: true as const, reservationId: undefined };
@@ -542,7 +682,8 @@ Return STRICT JSON:
         providerUsed: 'gemini_developer',
         modelUsed: activeModelUsed,
         recordedAttemptRequestIds,
-        error: recReserve.reason || 'AUXILIARY_AI_CAP_EXCEEDED: Budget cap reached before recovery attempt.'
+        budgetPrevented: true,
+        error: recReserve.reason || 'LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $2.50 budget limit reached before recovery attempt.'
       };
     }
 
@@ -550,6 +691,9 @@ Return STRICT JSON:
     const attStartIso = new Date(attStartMs).toISOString();
     let dispatched = false;
     try {
+      if (circuitSkipPrimary) {
+        throw new Error('CIRCUIT_BREAKER_OPEN_SKIP_PRIMARY');
+      }
       response = await globalGeminiApiQueue.enqueue(
         `EXCEPTION_RECOVERY:${offer.sourceOfferId || 'unknown'}:att${attempt}`,
         () => {
@@ -664,30 +808,17 @@ Return STRICT JSON:
         promptCharLength: prompt.length,
         tierConfirmedAsFlex: false
       });
-      if (options.maxSpendUsd !== undefined && options.currentSpentUsd !== undefined) {
-        if (options.currentSpentUsd + estimatedCostUsd > options.maxSpendUsd) {
-          return {
-            resolved: false,
-            repairedOffer: offer,
-            auditTrail: [],
-            durationMs: Math.max(1, Date.now() - recoveryStartMs),
-            startedAt: recoveryStartedAt,
-            completedAt: new Date().toISOString(),
-            recordedAttemptRequestIds,
-            error: `SPENDING_CAP_EXCEEDED: Vertex Standard fallback estimated cost ($${estimatedCostUsd}) exceeds remaining budget.`
-          };
-        }
-      }
 
       const fallbackReserve = options.batchId
-        ? sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+        ? sharedGeminiCostLedgerService.reserveLeafletBudget({
             batchId: options.batchId,
             estimatedCostUsd,
             operationName: `hydrogen_high_vertex_fallback:${offer.sourceOfferId || 'unknown'}`,
             leafletId: options.leafletId ?? null,
+            documentId: options.documentId ?? null,
+            fileFingerprint: options.fileFingerprint ?? null,
             pageNumber: offer.pageNumber ?? null,
             isPrimaryB1: false,
-            overallCapUsd: options.overallCapUsd ?? options.maxSpendUsd ?? null,
             explicitLedgerPath: options.explicitLedgerPath
           })
         : { allowed: true as const, reservationId: undefined };
@@ -701,7 +832,8 @@ Return STRICT JSON:
           startedAt: recoveryStartedAt,
           completedAt: new Date().toISOString(),
           recordedAttemptRequestIds,
-          error: fallbackReserve.reason || 'AUXILIARY_AI_CAP_EXCEEDED: Vertex Standard fallback blocked by auxiliary budget cap.'
+          budgetPrevented: true,
+          error: fallbackReserve.reason || 'LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $2.50 cap reached before Vertex Standard fallback.'
         };
       }
 
@@ -1020,20 +1152,42 @@ export function selectOffersForRecovery(params: {
   offers: UnifiedBatchOffer[];
   manifest?: MatchingRunManifest | null;
   excludedOfferIds?: Set<string>;
+  allowRetryPreviouslyAttempted?: boolean;
 }): {
   candidates: UnifiedBatchOffer[];
   skippedUnpricedCount: number;
   skippedReadyCount: number;
   skippedNeedsReviewCount: number;
+  skippedContradictionCount: number;
   diagnostics: string[];
 } {
-  const { offers, manifest, excludedOfferIds = new Set<string>() } = params;
+  const { offers, manifest, excludedOfferIds = new Set<string>(), allowRetryPreviouslyAttempted = false } = params;
   const triage = summarizeBatchReviewTriage({ offers, manifest: manifest ?? null });
+
+  const GENUINE_CONTRADICTION_CODES = new Set([
+    'TEXT_VS_IMAGE_CONFLICT',
+    'INCOMPLETE_VISIBLE_ASSORTMENT',
+    'CROSS_SKU_GIFT_AMBIGUITY',
+    'IMAGE_CROP_PACKAGE_CONFLICT',
+    'UNLABELED_SWATCH_OR_BOTTLE_VARIANTS'
+  ]);
+  const ACTIONABLE_RECOVERY_CODES = new Set([
+    'MISSING_UNIT_SIZE',
+    'EN_AR_WEIGHT_VOLUME_CONFLICT',
+    'EN_AR_PACK_COUNT_CONFLICT',
+    'PRICE_ROLE_AMBIGUOUS',
+    'INVALID_OR_MISSING_OFFER_PRICE',
+    'PACKAGING_SEMANTICS_AMBIGUOUS',
+    'PROMO_QTY_VS_MFG_PACK_CONFLICT',
+    'CONTRACT_V3_CONFLICT',
+    'MISSING_CRITICAL_IDENTITY_ATTRIBUTES'
+  ]);
 
   const candidates: UnifiedBatchOffer[] = [];
   let skippedUnpricedCount = 0;
   let skippedReadyCount = 0;
   let skippedNeedsReviewCount = 0;
+  let skippedContradictionCount = 0;
   const diagnostics: string[] = [];
 
   for (const offer of offers) {
@@ -1042,6 +1196,11 @@ export function selectOffersForRecovery(params: {
     const offerId = offer.sourceOfferId;
 
     if (!res) continue;
+
+    if (res.isPublished && !offer.publicationState?.needsUpdateReview) {
+      skippedReadyCount++;
+      continue;
+    }
 
     if (res.category === 'ready') {
       skippedReadyCount++;
@@ -1053,26 +1212,83 @@ export function selectOffersForRecovery(params: {
       continue;
     }
 
-    if (res.category === 'needs_review') {
+    const promoPrice = offer.promoPrice != null ? Number(offer.promoPrice) : NaN;
+    if (!Number.isFinite(promoPrice) || promoPrice <= 0) {
+      skippedUnpricedCount++;
+      continue;
+    }
+
+    if (
+      !allowRetryPreviouslyAttempted &&
+      ((offerId && excludedOfferIds.has(offerId)) ||
+        ((offer as any).lastAiRecoveryAttempt && !(offer as any).hasNewRecoveryEvidence))
+    ) {
+      diagnostics.push(`Offer ${offerId || key} previously attempted without new evidence; skipping repeat paid recovery.`);
+      continue;
+    }
+
+    // Evaluate actual unresolved reasons, source evidence, and expected benefit across both 'blocked' and 'needs_review'
+    const conflictCodes = [
+      ...(offer.conflictCodes || []),
+      ...(offer.quarantineReasons || []),
+      ...((offer as any).blockingErrors || [])
+    ].map(String);
+
+    const hasGenuineTextOrVisualContradiction =
+      conflictCodes.some((c) => GENUINE_CONTRADICTION_CODES.has(c)) ||
+      /TEXT_VS_IMAGE_CONFLICT|INCOMPLETE_VISIBLE_ASSORTMENT|CROSS_SKU_GIFT_AMBIGUITY/i.test(res.reasons.join(' '));
+    if (hasGenuineTextOrVisualContradiction) {
+      skippedContradictionCount++;
+      diagnostics.push(
+        `Offer ${offerId || key} carries genuine printed visual/text contradiction (${conflictCodes.filter((c) => GENUINE_CONTRADICTION_CODES.has(c)).join(', ') || res.diagnosticLabel}); excluded so AI does not invent resolutions.`
+      );
+      continue;
+    }
+
+    // Skip items whose only unresolved issue is leaflet-level metadata, identity-only catalog matching gap,
+    // valid unbranded commodities (e.g. loose fruit/veg per kg), or commercially valid non-grocery items
+    const allReasons = [...res.reviewReasons, ...res.blockingReasons];
+    const onlyMetadataGap =
+      allReasons.length > 0 &&
+      allReasons.every((r) => /metadata|retailer|validity dates|geographic scope/i.test(r));
+    const isCommercialValidNonGrocery =
+      res.assessment?.itemDomain &&
+      res.assessment.itemDomain !== 'grocery' &&
+      res.assessment.outcome === 'approved_non_catalog';
+    const hasCommercialConflict =
+      conflictCodes.some((c) => ACTIONABLE_RECOVERY_CODES.has(c) && c !== 'MISSING_CRITICAL_IDENTITY_ATTRIBUTES') ||
+      allReasons.some((r) =>
+        /missing.*(?:size|weight|volume|pack|price|unit|quantity|packaging)|en.*ar.*conflict|price conflict|quantity conflict|cannot be disambiguated/i.test(r)
+      );
+    const isIdentityOnlyGap =
+      !hasCommercialConflict &&
+      allReasons.length > 0 &&
+      allReasons.every((r) =>
+        /requires verification before publishing|missing.*identity|brand identity|unbranded|catalog|provisional/i.test(r)
+      );
+    const isValidUnbrandedCommodity =
+      !hasCommercialConflict &&
+      (!offer.brand || /^(unknown|unbranded|none)$/i.test(String(offer.brand).trim())) &&
+      Boolean(offer.sale_unit_type === 'kg' || offer.each_size_unit === 'kg' || (offer.each_size_value != null && offer.each_size_unit));
+
+    if (onlyMetadataGap || isCommercialValidNonGrocery || isIdentityOnlyGap || isValidUnbrandedCommodity) {
       skippedNeedsReviewCount++;
       continue;
     }
 
-    if (res.category === 'blocked') {
-      // Exclude unpriced promotional banners that got categorized as blocked due to missing price
-      const promoPrice = offer.promoPrice != null ? Number(offer.promoPrice) : NaN;
-      if (!Number.isFinite(promoPrice) || promoPrice <= 0) {
-        skippedUnpricedCount++;
-        continue;
-      }
+    const hasActionableCode = hasCommercialConflict;
 
-      if (offerId && excludedOfferIds.has(offerId)) {
-        diagnostics.push(`Offer ${offerId} previously attempted without resolution; skipping to prevent re-billing.`);
-        continue;
-      }
+    const hasVisualSourceEvidence = Boolean(
+      offer.offerCardCropPath || offer.productThumbCropPath || offer.originalPageImagePath
+    );
 
-      candidates.push(offer);
+    if (!hasActionableCode || (!hasVisualSourceEvidence && res.category === 'blocked')) {
+      skippedNeedsReviewCount++;
+      diagnostics.push(`Offer ${offerId || key} lacks expected crop recovery benefit (${res.diagnosticLabel}).`);
+      continue;
     }
+
+    candidates.push(offer);
   }
 
   return {
@@ -1080,6 +1296,7 @@ export function selectOffersForRecovery(params: {
     skippedUnpricedCount,
     skippedReadyCount,
     skippedNeedsReviewCount,
+    skippedContradictionCount,
     diagnostics
   };
 }

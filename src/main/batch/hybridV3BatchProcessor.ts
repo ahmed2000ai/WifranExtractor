@@ -37,11 +37,30 @@ import {
   generateOfferAndProductCrops
 } from '../ocr/hybrid/hybridCropGenerator';
 import { adaptV3DecompositionToOfflineMatching } from '../db/v3MatchingInputAdapter';
+import { decomposeV3OfferCard } from '../ocr/offerV3DecompositionEngine';
 import { detectSingleDayOfferException } from '../metadata/validityDateParser';
+import { applyAuthoritativeOfferNormalization } from '../../shared/utils/sharedOfferNormalization';
 import {
   DocumentExtractionHistoryService,
   sharedDocumentExtractionHistoryService
 } from '../cache/documentExtractionHistoryService';
+
+function hasValidatedZeroOfferPageArtifact(
+  resultsDir: string,
+  _checkpointsDir: string,
+  pageNumber: number
+): boolean {
+  const resultPath = path.join(resultsDir, `page_${pageNumber}.v3.json`);
+  if (!fs.existsSync(resultPath)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+    return DocumentExtractionHistoryService.isValidatedZeroOfferPageResult(parsed);
+  } catch {
+    return false;
+  }
+}
 import {
   CURRENT_HYBRID_COMPATIBILITY_PROFILE,
   computeDocumentIdFromFingerprint,
@@ -87,6 +106,7 @@ function annotateSingleDayOfferException(params: {
 
 export interface HybridV3LeafletRunInput {
   batchId?: string;
+  explicitLedgerPath?: string;
   ledgerSessionRunId?: string;
   onLedgerEntry?: (entry: GeminiUsageLedgerEntry) => void;
   leafletId: string;
@@ -257,7 +277,7 @@ function createExtendedStagedItem(params: {
     params.assortmentStatus === 'visual_multiple_variants' ||
     params.assortmentStatus === 'unsplit_assortment' ||
     params.assortmentStatus === 'ambiguous_alternatives' ||
-    params.v3RetentionMode === 'unsplit_non_catalog_candidate';
+    params.v3RetentionMode === 'unsplit_assortment';
 
   const formatAssorted = (text: string | null | undefined, lang: 'en' | 'ar'): string => {
     if (!text || !text.trim()) return '';
@@ -296,6 +316,35 @@ function createExtendedStagedItem(params: {
       ? 'product_thumb'
       : 'none';
 
+  const isPerWeight =
+    params.saleUnitType === 'kg' ||
+    params.promotionMechanic === 'weighed_per_kg' ||
+    Boolean(params.reconciled?.reconciledCard?.quantity_and_promo?.is_per_weight_pricing) ||
+    params.reconciled?.reconciledCard?.pricing?.price_basis === 'per_kg';
+
+  const normalizedFields = applyAuthoritativeOfferNormalization({
+    titleEn: finalTitleEn,
+    titleAr: finalTitleAr,
+    sizeOrWeight: params.sizeOrWeight,
+    inner_pack_count: isPerWeight ? null : params.innerPackCount,
+    each_size_value: isPerWeight ? null : params.eachSizeValue,
+    each_size_unit: isPerWeight ? null : params.eachSizeUnit,
+    total_content_value: isPerWeight ? null : params.totalContentValue,
+    total_content_unit: isPerWeight ? null : params.totalContentUnit,
+    free_units_text: params.freeUnitsText,
+    sale_unit_type: isPerWeight ? 'kg' : params.saleUnitType,
+    promotion_mechanic: params.promotionMechanic,
+    quantity_semantics: params.quantitySemantics,
+    price_basis: params.reconciled?.reconciledCard?.pricing?.price_basis ?? (isPerWeight ? 'per_kg' : null),
+    is_per_weight_pricing: isPerWeight,
+    assortment_status: params.assortmentStatus,
+    category: params.category,
+    originalOcr,
+    conflictCodes: params.conflictCodes,
+    quarantineReasons: itemLevelQuarantineReasons,
+    warnings: params.conflictCodes
+  }).normalizedOffer;
+
   return {
     id: params.itemId,
     sourceOfferId: params.sourceOfferId,
@@ -304,22 +353,22 @@ function createExtendedStagedItem(params: {
     isAiCorrected: false,
     operatorEditedFields: [],
     isOperatorModified: false,
-    titleEn: finalTitleEn,
-    titleAr: finalTitleAr,
+    titleEn: normalizedFields.titleEn ?? finalTitleEn,
+    titleAr: normalizedFields.titleAr ?? finalTitleAr,
     brand: params.brand,
-    sizeOrWeight: params.sizeOrWeight,
+    sizeOrWeight: normalizedFields.sizeOrWeight ?? params.sizeOrWeight,
     priceBefore: params.priceBefore,
     priceAfter: params.priceAfter,
     discountPercent,
     promoNotes: params.promoNotes,
-    inner_pack_count: params.innerPackCount,
-    each_size_value: params.eachSizeValue,
-    each_size_unit: params.eachSizeUnit,
-    total_content_value: params.totalContentValue,
-    total_content_unit: params.totalContentUnit,
-    free_units_text: params.freeUnitsText,
+    inner_pack_count: normalizedFields.inner_pack_count ?? null,
+    each_size_value: normalizedFields.each_size_value ?? null,
+    each_size_unit: normalizedFields.each_size_unit ?? null,
+    total_content_value: normalizedFields.total_content_value ?? null,
+    total_content_unit: normalizedFields.total_content_unit ?? null,
+    free_units_text: normalizedFields.free_units_text ?? params.freeUnitsText,
     customer_limit: params.customerLimit != null ? String(params.customerLimit) : null,
-    sale_unit_type: params.saleUnitType,
+    sale_unit_type: normalizedFields.sale_unit_type ?? params.saleUnitType,
     croppedEvidenceLocalPath: params.offerCardCropPath,
     productThumbLocalPath: params.productThumbCropPath,
     selectedImageSource,
@@ -583,7 +632,11 @@ export async function runHybridV3LeafletExtraction(
 
     let pageImagePath = resolvePageImagePath(input.workspacePath, pageNumber);
 
-    if (!input.forceReextract && checkpoint.completedPages.includes(pageNumber) && itemsByPage.has(pageNumber)) {
+    const isLocalCompletedPage =
+      !input.forceReextract &&
+      checkpoint.completedPages.includes(pageNumber) &&
+      (itemsByPage.has(pageNumber) || hasValidatedZeroOfferPageArtifact(resultsDir, checkpointDir, pageNumber));
+    if (isLocalCompletedPage) {
       reusedPageNumbers.push(pageNumber);
       continue;
     }
@@ -595,7 +648,8 @@ export async function runHybridV3LeafletExtraction(
         const histDraft = JSON.parse(fs.readFileSync(historicalRec.stagedDraftPath, 'utf8')) as StagedLeafletDraft;
         const histPageItems = (histDraft.items || []).filter((it) => (it.pageNumber || 1) === pageNumber);
         const histResult = JSON.parse(fs.readFileSync(historicalRec.resultJsonPath, 'utf8'));
-        if (histPageItems.length > 0 && histResult?.pageResult) {
+        const isZeroOfferHistorical = DocumentExtractionHistoryService.isValidatedZeroOfferPageResult(histResult);
+        if (histResult?.pageResult?.ok && (histPageItems.length > 0 || isZeroOfferHistorical)) {
           // Copy page artifact into current workspace so local artifacts stay self-contained
           fs.writeFileSync(
             path.join(resultsDir, `page_${pageNumber}.v3.json`),
@@ -703,7 +757,8 @@ export async function runHybridV3LeafletExtraction(
     }
 
     const prePageIntegrity = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(effectiveBatchId, {
-      overallCapUsd: input.overallCapUsd ?? input.approvedMaxBudgetUsd ?? null
+      overallCapUsd: input.overallCapUsd ?? input.approvedMaxBudgetUsd ?? null,
+      explicitLedgerPath: input.explicitLedgerPath
     });
     if (!prePageIntegrity.ledgerIntegrityValid) {
       const offersSoFar = persistStagedDraft();
@@ -734,33 +789,6 @@ export async function runHybridV3LeafletExtraction(
         safetyViolationsCount
       };
     }
-
-    if (
-      typeof input.approvedMaxBudgetUsd === 'number' &&
-      Number.isFinite(input.approvedMaxBudgetUsd) &&
-      input.approvedMaxBudgetUsd > 0 &&
-      checkpoint.totalCostUsd >= input.approvedMaxBudgetUsd
-    ) {
-      const offersSoFar = persistStagedDraft();
-      return {
-        ok: false,
-        cancelled: false,
-        error: `BUDGET_CAP_EXCEEDED: Authorized spending cap ($${input.approvedMaxBudgetUsd.toFixed(4)}) reached before page ${pageNumber} ($${checkpoint.totalCostUsd.toFixed(4)} spent).`,
-        pagesProcessed: checkpoint.completedPages.length,
-        completedPageNumbers: [...checkpoint.completedPages],
-        offersCount: offersSoFar,
-        estimatedCostUsd: Number(checkpoint.totalCostUsd.toFixed(6)),
-        pageResults,
-        safetyViolationsCount
-      };
-    }
-
-    const remainingLeafletBudgetUsd =
-      typeof input.approvedMaxBudgetUsd === 'number' &&
-      Number.isFinite(input.approvedMaxBudgetUsd) &&
-      input.approvedMaxBudgetUsd > 0
-        ? Math.max(0.0001, input.approvedMaxBudgetUsd - checkpoint.totalCostUsd)
-        : undefined;
 
     if (!fs.existsSync(pageImagePath) && input.waitForPageRender) {
       await input.waitForPageRender(pageNumber);
@@ -794,12 +822,15 @@ export async function runHybridV3LeafletExtraction(
       featureEnabled: true,
       runId: `${input.leafletId}_p${pageNumber}`,
       batchId: effectiveBatchId,
+      explicitLedgerPath: input.explicitLedgerPath,
       ledgerSessionRunId: effectiveSessionRunId,
       onLedgerEntry: (entry) => {
         collectedLedgerEntries.push(entry);
         input.onLedgerEntry?.(entry);
       },
       leafletId: input.leafletId,
+      documentId,
+      fileFingerprint: input.fileFingerprint ?? null,
       pageNumber,
       retailer: input.metadata.supermarketName || input.metadata.supermarketId || 'Unverified Retailer',
       retailerId: input.metadata.supermarketId || null,
@@ -813,8 +844,6 @@ export async function runHybridV3LeafletExtraction(
       disablePageContextVerification: input.disablePageContextVerification ?? true,
       enforceNonExpiredForPublication: input.enforceNonExpiredForPublication ?? false,
       publicationReferenceDateIso: input.publicationReferenceDateIso ?? null,
-      budgetPolicy: remainingLeafletBudgetUsd ? { maxSpendUsdPerJob: remainingLeafletBudgetUsd } : undefined,
-      overallCapUsd: input.overallCapUsd ?? input.approvedMaxBudgetUsd ?? null,
       provider,
       cacheStore
     });
@@ -865,15 +894,13 @@ export async function runHybridV3LeafletExtraction(
         }
       });
 
-      const isGlobalBudgetStop =
-        failErrMsg.includes('BUDGET_CAP_EXCEEDED') ||
-        failErrMsg.includes('OVERALL_BUDGET_CAP_REACHED') ||
-        failErrMsg.includes('SPENDING_CAP_EXCEEDED') ||
+      const isLeafletOrIntegrityStop =
+        failErrMsg.includes('LEAFLET_AI_CAP_EXCEEDED') ||
         failErrMsg.includes('FINANCIAL_INTEGRITY_HOLD') ||
         failErrMsg.includes('AUXILIARY_LEDGER_INTEGRITY_ERROR') ||
         failErrMsg.includes('SETTLEMENT_PERSISTENCE_FAILED') ||
         failErrMsg.includes('HYBRID_V3_NOT_AUTHORIZED');
-      if (isGlobalBudgetStop) {
+      if (isLeafletOrIntegrityStop) {
         break;
       }
       // Continue processing unrelated remaining target pages while retaining failed page checkpoint
@@ -1024,15 +1051,23 @@ export async function runHybridV3LeafletExtraction(
         // Parent retained for operator review / quarantine visibility (never silently dropped)
         const primarySku = card.sub_items[0];
         const qty = card.quantity_and_promo;
-        const packCount = qty.manufacturer_pack_count ?? 1;
-        const sizeLabel =
-          qty.each_size_value != null && qty.each_size_unit
+        const isPerWeight =
+          qty.sale_basis === 'weighed_per_kg' ||
+          qty.is_per_weight_pricing ||
+          card.pricing.price_basis === 'per_kg';
+        const packCount = isPerWeight ? 1 : (qty.manufacturer_pack_count ?? 1);
+        const sizeLabel = isPerWeight
+          ? null
+          : qty.each_size_value != null && qty.each_size_unit
             ? packCount > 1
               ? `${packCount}x${qty.each_size_value}${qty.each_size_unit}`
               : `${qty.each_size_value}${qty.each_size_unit}`
             : null;
-        const totalContentVal =
-          qty.each_size_value != null ? qty.each_size_value * packCount : null;
+        const totalContentVal = isPerWeight
+          ? null
+          : qty.each_size_value != null
+            ? qty.each_size_value * packCount
+            : null;
         const parentSingleDay = annotateSingleDayOfferException({
           promoNotes: card.pricing.promo_conditions,
           card,
@@ -1076,11 +1111,11 @@ export async function runHybridV3LeafletExtraction(
             priceBefore: card.pricing.original_price,
             priceAfter: card.pricing.promo_price,
             promoNotes: parentSingleDay.promoNotes,
-            innerPackCount: qty.manufacturer_pack_count,
-            eachSizeValue: qty.each_size_value,
-            eachSizeUnit: qty.each_size_unit,
+            innerPackCount: isPerWeight ? null : qty.manufacturer_pack_count,
+            eachSizeValue: isPerWeight ? null : qty.each_size_value,
+            eachSizeUnit: isPerWeight ? null : qty.each_size_unit,
             totalContentValue: totalContentVal,
-            totalContentUnit: qty.each_size_unit || null,
+            totalContentUnit: isPerWeight ? null : (qty.each_size_unit || null),
             freeUnitsText:
               qty.factory_bonus_paid_qty && qty.factory_bonus_free_qty
                 ? `${qty.factory_bonus_paid_qty}+${qty.factory_bonus_free_qty} Free`
@@ -1094,7 +1129,7 @@ export async function runHybridV3LeafletExtraction(
                 : qty.sale_basis === 'multi_buy_checkout'
                   ? 'checkout_multibuy'
                   : 'retail_promo_quantity',
-            saleUnitType: packCount > 1 ? 'pack' : 'piece',
+            saleUnitType: isPerWeight ? 'kg' : packCount > 1 ? 'pack' : 'piece',
             assortmentStatus: card.assortment.status,
             category: card.non_grocery_specs.domain,
             confidence: card.extraction_confidence,
@@ -1239,5 +1274,205 @@ export async function runHybridV3LeafletExtraction(
     pageResults,
     ledgerEntries: collectedLedgerEntries,
     safetyViolationsCount
+  };
+}
+
+/**
+ * Re-applies updated deterministic V3 compound card decomposition to already-extracted staged items
+ * using cached `hybrid_v3_results/page_*.v3.json` artifacts ($0.00 AI cost, preserves operator edits).
+ */
+export function redecomposeV3StagedItemsFromPageResults(params: {
+  items: StagedOfferItem[];
+  resultsDir: string;
+  supermarketId: string | null;
+}): { items: StagedOfferItem[]; decomposedParentsCount: number; createdChildrenCount: number } {
+  const { items, resultsDir, supermarketId } = params;
+  if (!Array.isArray(items) || items.length === 0 || !resultsDir || !fs.existsSync(resultsDir)) {
+    return { items, decomposedParentsCount: 0, createdChildrenCount: 0 };
+  }
+
+  const existingParentIdsWithChildren = new Set<string>();
+  for (const it of items) {
+    const anyIt = it as any;
+    const pId = anyIt.parentSourceOfferId || null;
+    if (pId && anyIt.decomposedChildIndex && pId !== (it.sourceOfferId || it.id)) {
+      existingParentIdsWithChildren.add(String(pId));
+    }
+  }
+
+  const pageJsonCache = new Map<number, HybridPageRunResult | null>();
+  const loadPageResult = (pageNumber: number): HybridPageRunResult | null => {
+    if (pageJsonCache.has(pageNumber)) return pageJsonCache.get(pageNumber) ?? null;
+    const pPath = path.join(resultsDir, `page_${pageNumber}.v3.json`);
+    if (!fs.existsSync(pPath)) {
+      pageJsonCache.set(pageNumber, null);
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pPath, 'utf8')) as any;
+      const unwrapped = (parsed?.pageResult ?? parsed) as HybridPageRunResult;
+      pageJsonCache.set(pageNumber, unwrapped);
+      return unwrapped;
+    } catch {
+      pageJsonCache.set(pageNumber, null);
+      return null;
+    }
+  };
+
+  const nextItems: StagedOfferItem[] = [];
+  let decomposedParentsCount = 0;
+  let createdChildrenCount = 0;
+
+  for (const item of items) {
+    const anyItem = item as any;
+    const srcId = String(item.sourceOfferId || item.id || '');
+    const isEligibleUnsplitParent =
+      !item.isOperatorModified &&
+      !anyItem.operatorEdited &&
+      !anyItem.decomposedChildIndex &&
+      !existingParentIdsWithChildren.has(srcId) &&
+      (anyItem.v3RetentionMode === 'unsplit_non_catalog_candidate' ||
+        anyItem.v3RetentionMode === 'quarantined_do_not_publish' ||
+        (item.priceAfter == null && (item as any).promoPrice == null));
+
+    if (!isEligibleUnsplitParent) {
+      nextItems.push(item);
+      continue;
+    }
+
+    const pageNumber = Number(item.pageNumber || 1);
+    const pageResult = loadPageResult(pageNumber);
+    const reconciled =
+      pageResult?.reconciledCards?.find(
+        (c) => c.sourceOfferId === srcId || srcId.endsWith(`_${c.sourceOfferId}`)
+      ) ?? null;
+    if (!reconciled || !reconciled.reconciledCard) {
+      nextItems.push(item);
+      continue;
+    }
+
+    const nextDecomp = decomposeV3OfferCard(reconciled.reconciledCard);
+    if (
+      !nextDecomp.decomposed ||
+      nextDecomp.children.length < 2 ||
+      nextDecomp.parent_offer_retention_mode === 'quarantined_do_not_publish'
+    ) {
+      nextItems.push(item);
+      continue;
+    }
+
+    const card = nextDecomp.normalized_card;
+    const conflictCodes = Array.from(
+      new Set([
+        ...(nextDecomp.conflict_codes || []),
+        ...(((card as any).quality?.reason_codes as string[] | undefined) || [])
+      ])
+    );
+    const matchingAdapted = adaptV3DecompositionToOfflineMatching(nextDecomp, {
+      enforceNonExpiredForPublication: false,
+      publicationReferenceDateIso: null
+    });
+    if (
+      matchingAdapted.matchableChildren.length < 2 ||
+      reconciled.overallStatus === 'held_unverified_p0_budget_or_failure'
+    ) {
+      nextItems.push(item);
+      continue;
+    }
+
+    const offerSquarePath = item.croppedEvidenceLocalPath || '';
+    const rawThumbPath = item.productThumbLocalPath || null;
+    const pageImagePath = anyItem.originalPageImagePath || '';
+    const cardBboxNorm = anyItem.sourceBboxNorm ?? (card.source_card as any).union_bbox_norm ?? null;
+    const childrenCount = matchingAdapted.matchableChildren.length;
+    const rawParentStatus = String(reconciled.overallStatus || '');
+
+    matchingAdapted.matchableChildren.forEach((child, idx) => {
+      const off = child.offerInput;
+      const imgGuard = canAttachProductImageToCatalogSku({
+        assortmentStatus: childrenCount > 1 ? 'multiple_variants' : card.assortment.status,
+        conflictCodes,
+        decomposedChildrenCount: childrenCount,
+        hasSeparateChildProductBox: false,
+        hasValidProductGraphicBox: Boolean(rawThumbPath)
+      });
+      const childSingleDay = annotateSingleDayOfferException({
+        promoNotes: off.promoNotes,
+        card,
+        conflictCodes
+      });
+      const childAnchor = computeOfferAnchorSignature({
+        sourcePage: pageNumber,
+        supermarketId,
+        titleEn: off.titleEn,
+        titleAr: off.titleAr,
+        brand: off.brand,
+        promoPrice: off.promoPrice,
+        originalPrice: off.originalPrice,
+        sizeOrWeight: off.sizeOrWeight,
+        bboxNorm: cardBboxNorm,
+        fallbackRawId: off.sourceOfferId
+      });
+
+      nextItems.push(
+        createExtendedStagedItem({
+          itemId: off.sourceOfferId,
+          sourceOfferId: off.sourceOfferId,
+          parentSourceOfferId: reconciled.sourceOfferId,
+          sourceDocumentId: anyItem.sourceDocumentId ?? null,
+          sourceOfferAnchor: childAnchor,
+          sourceBboxNorm: cardBboxNorm,
+          pageNumber,
+          titleEn: off.titleEn || null,
+          titleAr: off.titleAr || null,
+          brand: off.brand || null,
+          brandAr: off.brandAr || null,
+          brandEn: off.brandEn || null,
+          variantOrFlavor: off.variantOrFlavor || null,
+          sizeOrWeight: off.sizeOrWeight || null,
+          priceBefore: off.originalPrice,
+          priceAfter: off.promoPrice,
+          promoNotes: childSingleDay.promoNotes,
+          innerPackCount: off.inner_pack_count,
+          eachSizeValue: off.each_size_value,
+          eachSizeUnit: off.each_size_unit,
+          totalContentValue: off.total_content_value,
+          totalContentUnit: off.total_content_unit,
+          freeUnitsText: off.free_units_text,
+          customerLimit: off.customer_limit,
+          promoConditionQty: off.promo_condition_quantity ?? null,
+          promotionMechanic: off.promotion_mechanic ?? null,
+          quantitySemantics: off.quantity_semantics ?? null,
+          saleUnitType: off.sale_unit_type,
+          assortmentStatus: 'single_sku',
+          category: card.non_grocery_specs.domain,
+          confidence: card.extraction_confidence,
+          offerCardCropPath: offerSquarePath,
+          productThumbCropPath: rawThumbPath,
+          originalPageImagePath: pageImagePath,
+          imageSubjectScope: imgGuard.imageSubjectScope,
+          canUseProductThumbForCatalogSku: imgGuard.canUseForCatalogSku && !rawParentStatus.includes('quarantined'),
+          conflictCodes: childSingleDay.conflictCodes,
+          quarantineReasons: [],
+          v3RetentionMode: nextDecomp.parent_offer_retention_mode,
+          v3CropStatus: reconciled.cropStatus,
+          decomposedChildIndex: idx + 1,
+          decomposedChildrenCount: childrenCount,
+          reconciled: {
+            ...reconciled,
+            decomposition: nextDecomp
+          }
+        })
+      );
+    });
+
+    decomposedParentsCount++;
+    createdChildrenCount += childrenCount;
+  }
+
+  return {
+    items: nextItems,
+    decomposedParentsCount,
+    createdChildrenCount
   };
 }

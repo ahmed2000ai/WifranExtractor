@@ -1084,6 +1084,8 @@ export function createHybridGeminiLiveProvider(
         batchId: targetBatchId,
         runId: targetBatchId,
         leafletId: req.leafletId,
+        documentId: req.documentId ?? null,
+        fileFingerprint: req.fileFingerprint ?? null,
         pageNumber: req.pageNumber ?? null,
         sourceOfferId: req.sourceOfferId ?? null,
         sourceAnchor: resolvedSourceAnchor,
@@ -1245,6 +1247,8 @@ export function createHybridGeminiLiveProvider(
         batchId: targetBatchId,
         runId: targetBatchId,
         leafletId: req.leafletId,
+        documentId: req.documentId ?? null,
+        fileFingerprint: req.fileFingerprint ?? null,
         pageNumber: req.pageNumber ?? null,
         sourceOfferId: req.sourceOfferId ?? null,
         sourceAnchor: resolvedSourceAnchor,
@@ -1338,8 +1342,11 @@ export function createHybridGeminiLiveProvider(
     });
     let providerAuxReserveId: string | null = null;
     if (!req.preReservedAuxiliaryId && (targetBatchId !== 'standalone' || req.explicitLedgerPath)) {
-      const preStatus = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(targetBatchId, {
-        overallCapUsd: req.overallCapUsd ?? options.maxSpendUsd ?? null,
+      const preStatus = sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+        batchId: targetBatchId,
+        leafletId: req.leafletId,
+        documentId: req.documentId ?? null,
+        fileFingerprint: req.fileFingerprint ?? null,
         explicitLedgerPath: req.explicitLedgerPath
       });
       if (!preStatus.ledgerIntegrityValid) {
@@ -1350,7 +1357,7 @@ export function createHybridGeminiLiveProvider(
           httpAttempts: 0,
           recoverableTimeout: false,
           capacityUnavailable: false,
-          errorCode: 'AUXILIARY_AI_CAP_EXCEEDED',
+          errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
           errorMessage:
             preStatus.ledgerIntegrityError ||
             'FINANCIAL_INTEGRITY_HOLD: Cannot establish cost accounting integrity; refusing chargeable dispatch.',
@@ -1369,71 +1376,62 @@ export function createHybridGeminiLiveProvider(
           ledgerEntries: []
         };
       }
-      const limitingBudgetUsd = isAuxAttempt1
-        ? preStatus.overallRemainingUsd !== null
-          ? Math.min(preStatus.auxiliaryRemainingUsd, preStatus.overallRemainingUsd)
-          : preStatus.auxiliaryRemainingUsd
-        : preStatus.overallRemainingUsd;
-      if (limitingBudgetUsd !== null) {
-        const fitted1 = computeBudgetFittedMaxOutputTokens({
-          desiredMaxOutputTokens: effectiveMaxOutputTokens,
-          minSafeOutputTokens: minSafeAttempt1Tokens,
-          remainingBudgetUsd: limitingBudgetUsd,
-          modelId: model,
-          stageCategory: resolvedStageCategory,
-          requestPurpose: resolvedRequestPurpose,
-          thinkingLevel: effectiveAttemptThinkingLevel,
-          promptCharLength: promptText.length + sysInstruction.length,
-          imageByteLength,
-          tierConfirmedAsFlex: false
-        });
-        if (!fitted1.allowed) {
-          const deferByOverall =
-            preStatus.overallRemainingUsd !== null &&
-            (!isAuxAttempt1 || preStatus.overallRemainingUsd <= preStatus.auxiliaryRemainingUsd);
-          const deferReason = `${deferByOverall ? 'OVERALL_BUDGET_CAP_REACHED' : 'AUXILIARY_AI_CAP_EXCEEDED'}: ${fitted1.reason || 'Insufficient remaining authorized budget.'}`;
-          sharedGeminiCostLedgerService.recordAuxiliaryPreventedRequest(
-            targetBatchId,
-            req.explicitLedgerPath,
-            deferByOverall ? 'overall_cap' : 'auxiliary_cap',
-            deferReason
-          );
-          clearTimeout(timer);
-          options.abortSignal?.removeEventListener('abort', onAbort);
-          return {
-            ok: false,
-            httpAttempts: 0,
-            recoverableTimeout: false,
-            capacityUnavailable: false,
-            errorCode: deferByOverall ? 'SPENDING_CAP_EXCEEDED' : 'AUXILIARY_AI_CAP_EXCEEDED',
-            errorMessage: deferReason,
-            outcomeUnknown: false,
-            usageReported: false,
-            durationMs: 0,
-            model,
-            thinkingLevel,
-            tier,
-            apiProvider: options.client ? 'mock' : (isPrimaryVertex ? 'vertex_ai' : 'gemini_developer'),
-            fallbackActivated: false,
-            promptVersion,
-            schemaVersion,
-            promptSha256,
-            schemaSha256,
-            ledgerEntries: []
-          };
-        }
-        attempt1MaxOutputTokens = fitted1.maxOutputTokens;
-        estAttempt1Cost = fitted1.estimatedCostUsd;
+      const fitted1 = computeBudgetFittedMaxOutputTokens({
+        desiredMaxOutputTokens: effectiveMaxOutputTokens,
+        minSafeOutputTokens: minSafeAttempt1Tokens,
+        remainingBudgetUsd: preStatus.remainingUsd,
+        modelId: model,
+        stageCategory: resolvedStageCategory,
+        requestPurpose: resolvedRequestPurpose,
+        thinkingLevel: effectiveAttemptThinkingLevel,
+        promptCharLength: promptText.length + sysInstruction.length,
+        imageByteLength,
+        tierConfirmedAsFlex: false
+      });
+      if (!fitted1.allowed) {
+        const deferReason = `LEAFLET_AI_CAP_EXCEEDED: ${fitted1.reason || 'Insufficient remaining per-leaflet $2.50 budget.'}`;
+        sharedGeminiCostLedgerService.recordAuxiliaryPreventedRequest(
+          targetBatchId,
+          req.explicitLedgerPath,
+          'leaflet_cap',
+          deferReason
+        );
+        clearTimeout(timer);
+        options.abortSignal?.removeEventListener('abort', onAbort);
+        return {
+          ok: false,
+          httpAttempts: 0,
+          recoverableTimeout: false,
+          capacityUnavailable: false,
+          errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
+          errorMessage: deferReason,
+          outcomeUnknown: false,
+          usageReported: false,
+          durationMs: 0,
+          model,
+          thinkingLevel,
+          tier,
+          apiProvider: options.client ? 'mock' : (isPrimaryVertex ? 'vertex_ai' : 'gemini_developer'),
+          fallbackActivated: false,
+          promptVersion,
+          schemaVersion,
+          promptSha256,
+          schemaSha256,
+          ledgerEntries: []
+        };
       }
+      attempt1MaxOutputTokens = fitted1.maxOutputTokens;
+      estAttempt1Cost = fitted1.estimatedCostUsd;
 
-      const auxRes1 = sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+      const auxRes1 = sharedGeminiCostLedgerService.reserveLeafletBudget({
         batchId: targetBatchId,
         estimatedCostUsd: estAttempt1Cost,
         operationName: `live_provider:${resolvedRequestPurpose}:p${req.pageNumber}`,
         leafletId: req.leafletId,
+        documentId: req.documentId ?? null,
+        fileFingerprint: req.fileFingerprint ?? null,
         pageNumber: req.pageNumber,
         isPrimaryB1: !isAuxAttempt1,
-        overallCapUsd: req.overallCapUsd ?? options.maxSpendUsd ?? null,
         explicitLedgerPath: req.explicitLedgerPath
       });
       if (!auxRes1.allowed) {
@@ -1444,11 +1442,8 @@ export function createHybridGeminiLiveProvider(
           httpAttempts: 0,
           recoverableTimeout: false,
           capacityUnavailable: false,
-          errorCode:
-            auxRes1.blockedBy === 'auxiliary_cap' || auxRes1.blockedBy === 'ledger_corrupt'
-              ? 'AUXILIARY_AI_CAP_EXCEEDED'
-              : 'SPENDING_CAP_EXCEEDED',
-          errorMessage: auxRes1.reason || 'Budget cap reached before Gemini API call.',
+          errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
+          errorMessage: auxRes1.reason || 'Per-leaflet $2.50 budget cap reached before Gemini API call.',
           outcomeUnknown: false,
           usageReported: false,
           durationMs: 0,
@@ -1747,8 +1742,11 @@ export function createHybridGeminiLiveProvider(
     });
     let fallbackAuxReserveId: string | null = null;
     if (targetBatchId !== 'standalone' || req.explicitLedgerPath) {
-      const fbStatus = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(targetBatchId, {
-        overallCapUsd: req.overallCapUsd ?? options.maxSpendUsd ?? null,
+      const fbStatus = sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+        batchId: targetBatchId,
+        leafletId: req.leafletId,
+        documentId: req.documentId ?? null,
+        fileFingerprint: req.fileFingerprint ?? null,
         explicitLedgerPath: req.explicitLedgerPath
       });
       if (!fbStatus.ledgerIntegrityValid) {
@@ -1759,7 +1757,7 @@ export function createHybridGeminiLiveProvider(
           httpAttempts: 1,
           recoverableTimeout: false,
           capacityUnavailable: false,
-          errorCode: 'AUXILIARY_AI_CAP_EXCEEDED',
+          errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
           errorMessage:
             fbStatus.ledgerIntegrityError ||
             'FINANCIAL_INTEGRITY_HOLD: Integrity hold active; refusing provider failover.',
@@ -1780,14 +1778,10 @@ export function createHybridGeminiLiveProvider(
           ledgerEntries: [primaryLedger]
         };
       }
-      const fbLimitingUsd =
-        fbStatus.overallRemainingUsd !== null
-          ? Math.min(fbStatus.auxiliaryRemainingUsd, fbStatus.overallRemainingUsd)
-          : fbStatus.auxiliaryRemainingUsd;
       const fittedFb = computeBudgetFittedMaxOutputTokens({
         desiredMaxOutputTokens: effectiveMaxOutputTokens,
         minSafeOutputTokens: minSafeAttempt1Tokens,
-        remainingBudgetUsd: fbLimitingUsd,
+        remainingBudgetUsd: fbStatus.remainingUsd,
         modelId: model,
         stageCategory: resolvedStageCategory,
         requestPurpose: `${resolvedRequestPurpose}_fallback`,
@@ -1797,13 +1791,11 @@ export function createHybridGeminiLiveProvider(
         tierConfirmedAsFlex: false
       });
       if (!fittedFb.allowed) {
-        const deferByOverall =
-          fbStatus.overallRemainingUsd !== null && fbStatus.overallRemainingUsd <= fbStatus.auxiliaryRemainingUsd;
-        const deferReason = `${deferByOverall ? 'OVERALL_BUDGET_CAP_REACHED' : 'AUXILIARY_AI_CAP_EXCEEDED'}: ${fittedFb.reason || 'Insufficient remaining authorized budget before provider failover.'}`;
+        const deferReason = `LEAFLET_AI_CAP_EXCEEDED: ${fittedFb.reason || 'Insufficient remaining per-leaflet $2.50 budget before provider failover.'}`;
         sharedGeminiCostLedgerService.recordAuxiliaryPreventedRequest(
           targetBatchId,
           req.explicitLedgerPath,
-          deferByOverall ? 'overall_cap' : 'auxiliary_cap',
+          'leaflet_cap',
           deferReason
         );
         clearTimeout(timer);
@@ -1813,7 +1805,7 @@ export function createHybridGeminiLiveProvider(
           httpAttempts: 1,
           recoverableTimeout: false,
           capacityUnavailable: false,
-          errorCode: deferByOverall ? 'SPENDING_CAP_EXCEEDED' : 'AUXILIARY_AI_CAP_EXCEEDED',
+          errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
           errorMessage: deferReason,
           outcomeUnknown,
           finishReason: primaryLedger.finishReason ?? null,
@@ -1835,14 +1827,15 @@ export function createHybridGeminiLiveProvider(
       fallbackMaxOutputTokens = fittedFb.maxOutputTokens;
       fallbackEstUsd = fittedFb.estimatedCostUsd;
 
-      const auxFallbackRes = sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+      const auxFallbackRes = sharedGeminiCostLedgerService.reserveLeafletBudget({
         batchId: targetBatchId,
         estimatedCostUsd: fallbackEstUsd,
         operationName: `provider_fallback:${resolvedRequestPurpose}:p${req.pageNumber}`,
         leafletId: req.leafletId,
+        documentId: req.documentId ?? null,
+        fileFingerprint: req.fileFingerprint ?? null,
         pageNumber: req.pageNumber,
         isPrimaryB1: false,
-        overallCapUsd: req.overallCapUsd ?? options.maxSpendUsd ?? null,
         explicitLedgerPath: req.explicitLedgerPath
       });
       if (!auxFallbackRes.allowed) {
@@ -1853,11 +1846,8 @@ export function createHybridGeminiLiveProvider(
           httpAttempts: 1,
           recoverableTimeout: false,
           capacityUnavailable: false,
-          errorCode:
-            auxFallbackRes.blockedBy === 'auxiliary_cap' || auxFallbackRes.blockedBy === 'ledger_corrupt'
-              ? 'AUXILIARY_AI_CAP_EXCEEDED'
-              : 'SPENDING_CAP_EXCEEDED',
-          errorMessage: auxFallbackRes.reason || 'Auxiliary AI cap reached before provider failover.',
+          errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
+          errorMessage: auxFallbackRes.reason || 'Per-leaflet $2.50 AI cap reached before provider failover.',
           outcomeUnknown,
           finishReason: primaryLedger.finishReason ?? null,
           usageReported: primaryLedger.usageStatus === 'measured',

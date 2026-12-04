@@ -88,7 +88,6 @@ export function MultiPdfSelector({
   const [isInspectingFiles, setIsInspectingFiles] = useState(false);
   const [isInspectingDuplicates, setIsInspectingDuplicates] = useState(false);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
-  const [customBudgetInput, setCustomBudgetInput] = useState<string | null>(null);
   const [forceReextract, setForceReextract] = useState(false);
   const [duplicateInspection, setDuplicateInspection] = useState<{
     totalSelectedFiles: number;
@@ -420,12 +419,6 @@ export function MultiPdfSelector({
     extractionPipelineMode: 'hybrid_v3',
     tier: 'flex'
   });
-  const defaultBudgetString = costEstimate.maxAuthorizedTotalCapUsd.toFixed(4);
-  const displayedBudgetInput = customBudgetInput !== null ? customBudgetInput : defaultBudgetString;
-  const parsedBudgetCap = Number(displayedBudgetInput);
-  const budgetCapInvalid =
-    selectedFiles.length > 0 &&
-    (!Number.isFinite(parsedBudgetCap) || parsedBudgetCap <= 0);
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl space-y-4">
@@ -770,10 +763,11 @@ export function MultiPdfSelector({
                   {`Expected Normal Cost (~${costEstimate.expectedOffersPerPage} offers/page @ $${costEstimate.expectedNormalCostPerOfferLowUsd.toFixed(3)}–$${costEstimate.expectedNormalCostPerOfferHighUsd.toFixed(3)}/offer): $${costEstimate.expectedNormalLowUsd.toFixed(4)} – $${costEstimate.expectedNormalHighUsd.toFixed(4)} USD (B1 baseline ~$${costEstimate.b1BaselinePerOfferUsd.toFixed(3)}/offer)`}
                 </p>
                 <p className="text-[11px] text-slate-400">
-                  {`Hard Cap Range: $${costEstimate.totalEstimatedLowUsd.toFixed(4)} – $${costEstimate.totalEstimatedHighUsd.toFixed(4)} USD • ${costEstimate.modelId} Flex (${effectivePayablePages} payable page${effectivePayablePages === 1 ? '' : 's'}) covering 65K output headroom, B2 crops, recovery ($0.10 aux sub-cap), & auto catalog matching ($0.50 matching sub-cap) inside your single overall cap.`}
+                  {`Estimated Cost Range: $${costEstimate.totalEstimatedLowUsd.toFixed(4)} – $${costEstimate.totalEstimatedHighUsd.toFixed(4)} USD • ${costEstimate.modelId} Flex (${effectivePayablePages} payable page${effectivePayablePages === 1 ? '' : 's'}) • Informational estimate across extraction, crops, metadata, & matching.`}
                 </p>
                 <p className="text-[10px] text-slate-400">
-                  Selecting PDFs makes zero paid API calls. Your single Max Authorized Total Spending Cap governs ALL stages together (Primary B1 extraction + up to $0.10 Auxiliary AI + up to $0.50 Product Matching — never added on top; zero DB writes until Step 4).
+                  Selecting PDFs makes zero paid API calls. Each leaflet has a single cumulative lifetime AI allowance of{' '}
+                  <strong className="text-emerald-300">$2.50 USD</strong> across all AI stages combined (zero DB writes until Step 4).
                 </p>
               </div>
 
@@ -862,23 +856,12 @@ export function MultiPdfSelector({
                 </div>
 
                 <div className="flex flex-col items-end gap-1">
-                  <label htmlFor="batch-max-budget-input" className="text-[11px] text-amber-300 font-semibold">
-                    Max Authorized Total Spending Cap (USD)
-                  </label>
-                  <input
-                    id="batch-max-budget-input"
-                    aria-label="Maximum Authorized Spending Cap (USD)"
-                    type="number"
-                    min="0.0001"
-                    step="0.01"
-                    disabled={isExtracting}
-                    value={displayedBudgetInput}
-                    onChange={(e) => setCustomBudgetInput(e.target.value)}
-                    className="w-36 bg-slate-900 border border-slate-700 rounded px-2.5 py-1 text-right font-mono text-white text-xs focus:outline-none focus:border-indigo-500"
-                  />
-                  {budgetCapInvalid && (
-                    <span className="text-[10px] text-rose-400">Enter a spending cap &gt; $0.00</span>
-                  )}
+                  <span className="text-[11px] text-emerald-300 font-semibold">
+                    Per-Leaflet Fixed Maximum
+                  </span>
+                  <div className="px-2.5 py-1 bg-slate-900 border border-emerald-700/70 rounded font-mono text-emerald-300 text-xs font-bold">
+                    $2.50 / leaflet ({selectedFiles.length} leaflet{selectedFiles.length === 1 ? '' : 's'})
+                  </div>
                 </div>
               </div>
             </div>
@@ -909,7 +892,7 @@ export function MultiPdfSelector({
                 type="button"
                 onClick={() =>
                   onStartExtraction({
-                    approvedMaxBudgetUsd: parsedBudgetCap,
+                    approvedMaxBudgetUsd: Number((selectedFiles.length * 2.5).toFixed(2)),
                     targetDatabaseContext: effectiveTargetDb,
                     forceReextract,
                     b1ModelSelection: B1_MODEL_OPTIONS[selectedB1ModelKey],
@@ -920,7 +903,6 @@ export function MultiPdfSelector({
                   isExtracting ||
                   selectedFiles.length === 0 ||
                   hasPageSelectionErrors ||
-                  budgetCapInvalid ||
                   selectedFiles.some((f) => f.status === 'reading_pdf' || f.status === 'checking_history') ||
                   selectedFiles.some((f) => f.status === 'validation_failed')
                 }

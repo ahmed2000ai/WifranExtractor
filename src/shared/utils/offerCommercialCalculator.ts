@@ -8,6 +8,7 @@
  */
 
 import { detectItemDomainFromTitle } from './priceAndUnitNormalizer'
+import { parseAdditiveBonusExpression } from './unitEquivalence'
 
 export type CanonicalUnitCode =
   | 'kg'
@@ -16,6 +17,7 @@ export type CanonicalUnitCode =
   | 'ml'
   | 'piece'
   | 'pack'
+  | 'box'
   | 'diaper'
   | 'wash'
   | 'capsule'
@@ -30,6 +32,7 @@ const SUPPORTED_CANONICAL_UNITS = new Set<CanonicalUnitCode>([
   'ml',
   'piece',
   'pack',
+  'box',
   'diaper',
   'wash',
   'capsule',
@@ -80,6 +83,11 @@ const UNIT_ALIAS_MAP: Record<string, CanonicalUnitCode> = {
   packs: 'pack',
   عبوة: 'pack',
   باكيت: 'pack',
+  box: 'box',
+  boxes: 'box',
+  carton: 'box',
+  كرتون: 'box',
+  علبة: 'box',
   diaper: 'diaper',
   diapers: 'diaper',
   حفاضة: 'diaper',
@@ -105,6 +113,7 @@ const UNIT_ALIAS_MAP: Record<string, CanonicalUnitCode> = {
 const DISCRETE_COUNT_DENOMINATOR_UNITS = new Set<CanonicalUnitCode>([
   'piece',
   'pack',
+  'box',
   'diaper',
   'wash',
   'capsule',
@@ -113,11 +122,43 @@ const DISCRETE_COUNT_DENOMINATOR_UNITS = new Set<CanonicalUnitCode>([
   'roll'
 ])
 
+const NON_COMPARABLE_LENGTH_UNIT_ALIAS_MAP: Record<string, string> = {
+  m: 'm',
+  meter: 'm',
+  meters: 'm',
+  metre: 'm',
+  metres: 'm',
+  متر: 'm',
+  cm: 'cm',
+  centimeter: 'cm',
+  centimeters: 'cm',
+  centimetre: 'cm',
+  centimetres: 'cm',
+  سم: 'cm',
+  سنتيمتر: 'cm',
+  mm: 'mm',
+  millimeter: 'mm',
+  millimeters: 'mm',
+  millimetre: 'mm',
+  millimetres: 'mm',
+  ملم: 'mm',
+  ملمتر: 'mm',
+  in: 'inch',
+  inch: 'inch',
+  inches: 'inch',
+  بوصة: 'inch'
+}
+
+export function isLengthDimensionUnitCode(raw?: string | null): boolean {
+  if (!raw || typeof raw !== 'string') return false
+  return Boolean(NON_COMPARABLE_LENGTH_UNIT_ALIAS_MAP[raw.trim().toLowerCase()])
+}
+
 export function normalizeMeasurementUnitCode(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null
   const cleaned = raw.trim().toLowerCase()
   if (!cleaned) return null
-  return UNIT_ALIAS_MAP[cleaned] ?? cleaned
+  return UNIT_ALIAS_MAP[cleaned] ?? NON_COMPARABLE_LENGTH_UNIT_ALIAS_MAP[cleaned] ?? cleaned
 }
 
 export function isSupportedCanonicalUnitCode(raw?: string | null): raw is CanonicalUnitCode {
@@ -603,7 +644,7 @@ export function computeAuthoritativeUnitPricing(
   const hasReliableSingleUnitSemantics =
     !isPerWeightOrLoose &&
     packCount === null &&
-    saleUnitType === 'piece' &&
+    (saleUnitType === 'piece' || saleUnitType === 'box') &&
     offer.is_indivisible_sale_unit !== false &&
     (priceBasis === 'each' ||
       priceBasis === 'per_package' ||
@@ -637,7 +678,18 @@ export function computeAuthoritativeUnitPricing(
           factoryBonusPaidQty != null && factoryBonusFreeQty != null ? factoryBonusPaidQty + factoryBonusFreeQty : null
         const expectedBonusTotal = bonusIncludedCount ? eachDim.base * bonusIncludedCount : expectedTotal
         const bonusRatioDiff = Math.abs(totalDim.base - expectedBonusTotal) / Math.max(totalDim.base, expectedBonusTotal)
-        if (ratioDiff > 0.05 && bonusRatioDiff > 0.05) {
+        const additiveText = [
+          offer.sizeOrWeight,
+          offer.free_units_text,
+          offer.canonical?.reconciled_v3?.source_card?.raw_text?.size_text
+        ]
+          .filter(Boolean)
+          .join(' ')
+        const additiveParsed = parseAdditiveBonusExpression(additiveText)
+        const additiveMatches =
+          additiveParsed &&
+          Math.abs(totalDim.base - (expectedTotal + additiveParsed.bonusBaseValue)) / Math.max(totalDim.base, 1) <= 0.05
+        if (ratioDiff > 0.05 && bonusRatioDiff > 0.05 && !additiveMatches) {
           return suppressed('CONFLICTING_PACK_VS_TOTAL_MEASUREMENTS')
         }
       }
@@ -736,13 +788,27 @@ export function computeAuthoritativeUnitPricing(
     }
   }
 
+  const additiveBonusText = [
+    offer.sizeOrWeight,
+    offer.free_units_text,
+    offer.canonical?.reconciled_v3?.source_card?.raw_text?.size_text
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const additiveBonusParsed = parseAdditiveBonusExpression(additiveBonusText)
+
   // Packaged weight -> internal kg (4 decimals) & consumer comparison SAR / 100g
   if (eachVal && eachVal > 0 && (eachUnit === 'kg' || eachUnit === 'g')) {
     const perUnitKg = eachUnit === 'kg' ? eachVal : eachVal / 1000
-    const totalKg =
-      totalVal && totalUnit && (totalUnit === 'kg' || totalUnit === 'g') && packCount === null && factoryBonusPaidQty != null
-        ? (totalUnit === 'kg' ? totalVal : totalVal / 1000) * checkoutMultiplier
-        : perUnitKg * effectiveRetailContentUnits * checkoutMultiplier
+    const useExplicitTotalWeight =
+      totalVal &&
+      totalUnit &&
+      (totalUnit === 'kg' || totalUnit === 'g') &&
+      ((packCount === null && factoryBonusPaidQty != null) ||
+        (additiveBonusParsed && additiveBonusParsed.dimension === 'mass'))
+    const totalKg = useExplicitTotalWeight
+      ? (totalUnit === 'kg' ? totalVal : totalVal / 1000) * checkoutMultiplier
+      : perUnitKg * effectiveRetailContentUnits * checkoutMultiplier
     if (totalKg > 0) {
       const perKg = round4(promoPrice / totalKg)
       const per100g = round4(perKg / 10)
@@ -765,10 +831,15 @@ export function computeAuthoritativeUnitPricing(
   // Packaged volume -> internal liter (4 decimals) & consumer comparison SAR / 100ml
   if (eachVal && eachVal > 0 && (eachUnit === 'liter' || eachUnit === 'ml')) {
     const perUnitLiter = eachUnit === 'liter' ? eachVal : eachVal / 1000
-    const totalLiters =
-      totalVal && totalUnit && (totalUnit === 'liter' || totalUnit === 'ml') && packCount === null && factoryBonusPaidQty != null
-        ? (totalUnit === 'liter' ? totalVal : totalVal / 1000) * checkoutMultiplier
-        : perUnitLiter * effectiveRetailContentUnits * checkoutMultiplier
+    const useExplicitTotalVol =
+      totalVal &&
+      totalUnit &&
+      (totalUnit === 'liter' || totalUnit === 'ml') &&
+      ((packCount === null && factoryBonusPaidQty != null) ||
+        (additiveBonusParsed && additiveBonusParsed.dimension === 'volume'))
+    const totalLiters = useExplicitTotalVol
+      ? (totalUnit === 'liter' ? totalVal : totalVal / 1000) * checkoutMultiplier
+      : perUnitLiter * effectiveRetailContentUnits * checkoutMultiplier
     if (totalLiters > 0) {
       const perLiter = round4(promoPrice / totalLiters)
       const per100ml = round4(perLiter / 10)

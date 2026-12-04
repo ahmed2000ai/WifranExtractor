@@ -172,6 +172,7 @@ export function adaptV3DecompositionToOfflineMatching(
             ? 'manufacturer_multipack'
             : undefined,
       assortment_status: 'single_sku',
+      category: card.non_grocery_specs.domain,
       matchingEvidence: null,
       // Keep private evidence strictly out of adapter public images
       productThumbCropPath: null,

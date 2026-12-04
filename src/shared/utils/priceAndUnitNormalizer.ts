@@ -338,6 +338,12 @@ export function canonicalizeUnit(unitStr: string | null | undefined): CanonicalE
   // Sheet
   if (/^(sheet|sheets|منديل|مناديل)$/i.test(u)) return 'sheet';
 
+  // Length / Physical Dimensions (preserved separately from count/weight/volume)
+  if (/^(m|meter|meters|metre|metres|متر)$/i.test(u)) return 'm';
+  if (/^(cm|centimeter|centimeters|centimetre|centimetres|سم|سنتيمتر)$/i.test(u)) return 'cm';
+  if (/^(mm|millimeter|millimeters|millimetre|millimetres|ملم|ملمتر)$/i.test(u)) return 'mm';
+  if (/^(in|inch|inches|بوصة)$/i.test(u) || rawTrimmed === '"') return 'inch';
+
   return null;
 }
 

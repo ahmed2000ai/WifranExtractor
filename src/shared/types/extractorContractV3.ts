@@ -51,7 +51,9 @@ export type V3CanonicalOrExtendedUnit =
   | 'pcs'
   | 'roll'
   | 'sheet'
+  | 'm'
   | 'cm'
+  | 'mm'
   | 'inch'
   | 'gb'
   | 'tb';

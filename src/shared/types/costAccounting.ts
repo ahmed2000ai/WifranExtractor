@@ -77,6 +77,12 @@ export interface GeminiUsageLedgerEntry {
   attemptNumber?: number;
   logicalOperationId?: string | null;
   errorClassification?: string | null;
+  transferredFromBatchId?: string | null;
+  documentId?: string | null;
+  fileFingerprint?: string | null;
+  allocatedFromRequestId?: string | null;
+  allocationRepresentedOffers?: number;
+  allocationTotalOffers?: number;
 }
 
 export interface GeminiCostCategoryBreakdown {
@@ -99,9 +105,34 @@ export interface PerLeafletCostSummary {
   failedOrRetriedCallsCount: number;
   unknownCostCallsCount: number;
   measuredCostUsd: number;
+  reservedUsd?: number;
+  uncertainExposureUsd?: number;
+  totalExposureUsd?: number;
+  remainingUsd?: number;
+  capUsd?: number;
+  exhausted?: boolean;
+  documentId?: string | null;
+  fileFingerprint?: string | null;
   priorSessionsCostUsd: number;
   latestSessionCostUsd: number;
   categoryBreakdown: GeminiCostCategoryBreakdown;
+}
+
+export interface PerLeafletBudgetStatus {
+  leafletId: string | null;
+  documentId: string | null;
+  fileFingerprint: string | null;
+  capUsd: number;
+  measuredUsd: number;
+  reservedUsd: number;
+  uncertainExposureUsd: number;
+  totalExposureUsd: number;
+  remainingUsd: number;
+  exhausted: boolean;
+  preventedRequestsCount: number;
+  ledgerIntegrityValid: boolean;
+  ledgerIntegrityError: string | null;
+  lastStopReason: string | null;
 }
 
 export interface PerPageCostSummary {
@@ -147,8 +178,16 @@ export interface PerOfferCostAllocation {
   totalAllocatedCostUsd: number;
 }
 
-export const DEFAULT_AUXILIARY_AI_CAP_USD = 0.10;
-export const DEFAULT_MATCHING_AI_CAP_USD = 0.50;
+/**
+ * Single authoritative cumulative AI spending ceiling per distinct leaflet/document
+ * across its entire processing lifecycle (B1, metadata, B2, recovery, retries, matching).
+ */
+export const LEAFLET_AI_CAP_USD = 2.50;
+
+/** @deprecated Legacy informational constants retained only for backward compatibility with older historical records. */
+export const DEFAULT_AUXILIARY_AI_CAP_USD = LEAFLET_AI_CAP_USD;
+/** @deprecated Legacy informational constants retained only for backward compatibility with older historical records. */
+export const DEFAULT_MATCHING_AI_CAP_USD = LEAFLET_AI_CAP_USD;
 
 export type GeminiBudgetCategory = 'primary_b1' | 'auxiliary' | 'matching';
 
@@ -157,6 +196,8 @@ export interface BatchExtractionCostSummary {
   batchId: string;
   latestRunId: string | null;
   totalMeasuredCostUsd: number;
+  leafletCapUsd?: number;
+  perLeafletBudgets?: PerLeafletBudgetStatus[];
   categoryBreakdown: GeminiCostCategoryBreakdown;
   /**
    * Informational drill-down for failed/retried/recovery invocations.

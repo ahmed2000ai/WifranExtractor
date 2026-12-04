@@ -35,7 +35,6 @@ import {
   RequestExecutionStatus,
   RetryFailedPreflightSummary
 } from '../../shared/types/catalogMatching'
-import { DEFAULT_MATCHING_AI_CAP_USD } from '../../shared/types/costAccounting'
 import { UnifiedBatchOffer } from '../../shared/types/batchExtraction'
 import { BrandGroupingService, BrandGroup, DeduplicatedIdentityItem } from '../db/brandGroupingService'
 import { VerifiedMatchCacheService } from '../db/verifiedMatchCacheService'
@@ -44,7 +43,8 @@ import { getModelPricing, calculateGeminiCost } from '../ocr/geminiPricingTable'
 import {
   GeminiCostLedgerService,
   buildLedgerEntryFromProviderCall,
-  estimateConservativeGeminiRequestCostUsd
+  estimateConservativeGeminiRequestCostUsd,
+  type ProportionalParticipantWeight
 } from '../ocr/geminiCostLedgerService'
 import { arePackConfigsStrictlyCompatible } from '../../shared/utils/sizeCompatibility'
 import { TemporaryProductRegistry } from '../db/temporaryProductRegistry'
@@ -622,19 +622,14 @@ export class CatalogMatchingOrchestrator {
     supabase: SupabaseClient
     databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
     approvedByOperator: boolean
-    approvedMaxBudgetUsd: number
+    approvedMaxBudgetUsd?: number | null
     targetRequestKeys?: string[]
     flexTimeoutMs?: number
     progressCallback?: MatchingProgressListener
   }): Promise<MatchingRunManifest> {
-    if (
-      !params.approvedByOperator ||
-      typeof params.approvedMaxBudgetUsd !== 'number' ||
-      !Number.isFinite(params.approvedMaxBudgetUsd) ||
-      params.approvedMaxBudgetUsd <= 0
-    ) {
+    if (!params.approvedByOperator) {
       throw new Error(
-        'RETRY_AUTHORIZATION_REQUIRED: Retry Failed Only requires explicit operator authorization (approvedByOperator=true) and a positive approvedMaxBudgetUsd spend cap.'
+        'RETRY_AUTHORIZATION_REQUIRED: Retry Failed Only requires explicit operator action (approvedByOperator=true).'
       )
     }
 
@@ -650,12 +645,12 @@ export class CatalogMatchingOrchestrator {
       databaseContext: params.databaseContext || existing.matchingDatabaseContext,
       progressCallback: params.progressCallback,
       mode: 'retry_failed_only',
-      approvedMaxBudgetUsd: params.approvedMaxBudgetUsd,
+      approvedMaxBudgetUsd: params.approvedMaxBudgetUsd ?? null,
       flexTimeoutMs: params.flexTimeoutMs,
       targetRequestKeys: params.targetRequestKeys,
       retryAuthorization: {
         approvedByOperator: true,
-        approvedMaxBudgetUsd: params.approvedMaxBudgetUsd
+        approvedMaxBudgetUsd: params.approvedMaxBudgetUsd ?? 0
       }
     })
   }
@@ -1055,14 +1050,9 @@ export class CatalogMatchingOrchestrator {
     }
 
     if (mode === 'retry_failed_only') {
-      if (
-        !retryAuthorization?.approvedByOperator ||
-        typeof retryAuthorization.approvedMaxBudgetUsd !== 'number' ||
-        !Number.isFinite(retryAuthorization.approvedMaxBudgetUsd) ||
-        retryAuthorization.approvedMaxBudgetUsd <= 0
-      ) {
+      if (!retryAuthorization?.approvedByOperator) {
         throw new Error(
-          'RETRY_AUTHORIZATION_REQUIRED: Retry Failed Only requires explicit operator authorization and a positive approvedMaxBudgetUsd spend cap.'
+          'RETRY_AUTHORIZATION_REQUIRED: Retry Failed Only requires explicit operator confirmation.'
         )
       }
     }
@@ -1149,7 +1139,7 @@ export class CatalogMatchingOrchestrator {
     let runObservedCostUsd = 0
     let stopReason: string | null = null
     let manifestError: string | null = null
-    let runStopState: 'completed' | 'paused' | 'cancelled' | 'stopped_budget_cap' | 'failed' = 'completed'
+    let runStopState: 'completed' | 'paused' | 'cancelled' | 'failed' = 'completed'
 
     const saveCurrentManifest = (status: MatchingRunStatus): MatchingRunManifest => {
       this.recomputeProposalDecisionTotals(totals, proposals, requestRecords)
@@ -1213,6 +1203,10 @@ export class CatalogMatchingOrchestrator {
         control,
         overridePercent: 5
       })
+
+      if (supabase) {
+        await this.brandGroupingService.prefetchCatalogIndex(supabase)
+      }
 
       const brandGroups = this.brandGroupingService.groupOffersByBrand(offers)
       totals.uniqueIdentitiesCount = brandGroups.reduce((acc, g) => acc + g.uniqueIdentities.length, 0)
@@ -1485,31 +1479,90 @@ export class CatalogMatchingOrchestrator {
         }
 
         const reqRecord = requestRecords[entry.requestKey]
-        const nextEst = this.estimateSingleRequestCostUsd(entry.chunkItems.length, entry.candidates.length)
-
-        // Pre-request conservative estimated spend-cap check (overall batch cap AND $0.50 product matching cap)
         const ledgerSvcForBudget = new GeminiCostLedgerService(this.customBatchesBaseDir)
-        const auxReserve = ledgerSvcForBudget.reserveAuxiliaryBudget({
-          batchId,
-          estimatedCostUsd: nextEst.maxCostUsd,
-          operationName: `catalog_matching:${entry.brandKey}:${entry.requestKey}`,
-          budgetCategory: 'matching',
-          matchingCapUsd: DEFAULT_MATCHING_AI_CAP_USD,
-          overallCapUsd: typeof approvedMaxBudgetUsd === 'number' ? approvedMaxBudgetUsd : null
-        })
-        if (!auxReserve.allowed) {
-          runStopState = 'stopped_budget_cap'
-          const reasonDetail =
-            auxReserve.reason ||
-            `Remaining budget is below conservative next-request estimate ($${nextEst.maxCostUsd.toFixed(4)}).`
-          stopReason = reasonDetail.includes('ESTIMATED_SPEND_CAP_REACHED')
-            ? reasonDetail
-            : `ESTIMATED_SPEND_CAP_REACHED: ${reasonDetail}`
+        const manifestMetaMap = ledgerSvcForBudget.loadManifestLeafletMetaMap(batchId)
+        const buildParticipantsFromItems = (
+          chunkItems: DeduplicatedIdentityItem[]
+        ): ProportionalParticipantWeight[] => {
+          const counts = new Map<string, number>()
+          for (const item of chunkItems) {
+            for (const mo of item.memberOffers) {
+              const lid = mo.leafletId || 'batch'
+              counts.set(lid, (counts.get(lid) || 0) + 1)
+            }
+          }
+          return Array.from(counts.entries())
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([leafletId, offerCount]) => {
+              const meta = manifestMetaMap.get(leafletId)
+              return {
+                leafletId,
+                documentId: meta?.documentId ?? null,
+                fileFingerprint: meta?.fileFingerprint ?? null,
+                offerCount
+              }
+            })
+        }
+
+        let workingChunkItems = entry.chunkItems
+        let nextEst = this.estimateSingleRequestCostUsd(workingChunkItems.length, entry.candidates.length)
+        let activeMultiReserve: ReturnType<GeminiCostLedgerService['reserveMultiLeafletBudget']> | null = null
+        let participants = buildParticipantsFromItems(workingChunkItems)
+        const excludedBudgetReasons: string[] = []
+
+        // Enforce single $2.50 per-leaflet cap via deterministic proportional allocation;
+        // if any participant cannot cover its share, exclude unaffordable leaflets and rebuild for the rest.
+        while (workingChunkItems.length > 0 && participants.length > 0) {
+          nextEst = this.estimateSingleRequestCostUsd(workingChunkItems.length, entry.candidates.length)
+          const multiRes = ledgerSvcForBudget.reserveMultiLeafletBudget({
+            batchId,
+            totalEstimatedCostUsd: nextEst.maxCostUsd,
+            operationName: `catalog_matching:${entry.brandKey}:${entry.requestKey}`,
+            participants,
+            allocatedFromRequestId: entry.requestKey
+          })
+          if (multiRes.allowed) {
+            activeMultiReserve = multiRes
+            break
+          }
+          const blockedSet = new Set(multiRes.unaffordableLeafletIds)
+          if (blockedSet.size === 0) break
+          for (const lid of multiRes.unaffordableLeafletIds) {
+            if (multiRes.blockedReasons[lid]) {
+              excludedBudgetReasons.push(multiRes.blockedReasons[lid])
+            }
+          }
+          const rebuiltItems: DeduplicatedIdentityItem[] = []
+          for (const item of workingChunkItems) {
+            const eligibleMembers = item.memberOffers.filter((mo) => !blockedSet.has(mo.leafletId || 'batch'))
+            if (eligibleMembers.length > 0) {
+              rebuiltItems.push({ ...item, memberOffers: eligibleMembers })
+            }
+          }
+          workingChunkItems = rebuiltItems
+          participants = buildParticipantsFromItems(workingChunkItems)
+        }
+
+        if (!activeMultiReserve?.allowed || workingChunkItems.length === 0) {
+          const capReason =
+            excludedBudgetReasons.join(' | ') ||
+            `LEAFLET_AI_CAP_EXCEEDED: Participating leaflet(s) exhausted the $2.50 AI spending allowance.`
+          reqRecord.executionStatus = 'cancelled'
+          reqRecord.validated = false
+          reqRecord.finishedAt = new Date().toISOString()
+          reqRecord.error = {
+            code: 'LEAFLET_AI_CAP_EXCEEDED',
+            message: capReason,
+            isSystemic: false,
+            isUncertainOutcome: false,
+            httpStatus: null
+          }
+          saveCurrentManifest('running')
           this.emitRichProgress(progressCallback, {
             batchId,
             runId,
             phase: 'Saving checkpoint',
-            statusText: stopReason,
+            statusText: capReason,
             requests: requestRecords,
             currentBrand: entry.brandName,
             currentRequestKey: entry.requestKey,
@@ -1523,8 +1576,11 @@ export class CatalogMatchingOrchestrator {
             estimatedNextRequestCostUsd: nextEst.maxCostUsd,
             control
           })
-          break
+          continue
         }
+
+        const primaryAllocation = activeMultiReserve.allocations[0]
+        const primaryReserveId = primaryAllocation?.reservationId ?? null
 
         // Durable pre-dispatch checkpoint: mark request in_progress BEFORE wire call
         const reqStartedAtIso = new Date().toISOString()
@@ -1535,7 +1591,15 @@ export class CatalogMatchingOrchestrator {
         reqRecord.startedAt = reqStartedAtIso
         reqRecord.finishedAt = null
         reqRecord.attemptCount = (reqRecord.attemptCount || 0) + 1
-        reqRecord.error = null
+        reqRecord.error = excludedBudgetReasons.length > 0
+          ? {
+              code: 'PARTIAL_LEAFLET_AI_CAP_EXCEEDED',
+              message: excludedBudgetReasons.join(' | '),
+              isSystemic: false,
+              isUncertainOutcome: false,
+              httpStatus: null
+            }
+          : null
         saveCurrentManifest('running')
 
         this.emitRichProgress(progressCallback, {
@@ -1558,18 +1622,19 @@ export class CatalogMatchingOrchestrator {
         })
 
         try {
-          const firstMemberReq = entry.chunkItems[0]?.memberOffers[0]
+          const firstMemberReq = workingChunkItems[0]?.memberOffers[0]
           const evalResult = await this.geminiMatchingService.evaluateBatch({
             brandKey: entry.brandKey,
             brandName: entry.brandName,
             candidates: entry.candidates,
-            items: entry.chunkItems,
+            items: workingChunkItems,
             flexTimeoutMs,
             abortSignal: control.abortController.signal,
             batchId,
-            overallCapUsd: typeof approvedMaxBudgetUsd === 'number' ? approvedMaxBudgetUsd : null,
             explicitLedgerPath: ledgerSvcForBudget.resolveLedgerPath(batchId),
-            preReservedAttempt1Id: auxReserve.reservationId ?? null,
+            preReservedAttempt1Id: primaryReserveId,
+            participants,
+            preReservedAllocations: activeMultiReserve.allocations,
             requestKey: entry.requestKey,
             runId,
             leafletId: firstMemberReq?.leafletId || 'batch',
@@ -1605,7 +1670,7 @@ export class CatalogMatchingOrchestrator {
           totals.thinkingTokens += evalResult.usage.thinkingTokens
           totals.actualCostUsd = Number((totals.actualCostUsd + evalResult.usage.actualCostUsd).toFixed(8))
           runObservedCostUsd = Number((runObservedCostUsd + evalResult.usage.actualCostUsd).toFixed(8))
-          totals.geminiEvaluatedCount += entry.chunkItems.reduce((acc, c) => acc + c.memberOffers.length, 0)
+          totals.geminiEvaluatedCount += workingChunkItems.reduce((acc, c) => acc + c.memberOffers.length, 0)
 
           if (!benchmarkMetrics[entry.chunkSize]) {
             benchmarkMetrics[entry.chunkSize] = {
@@ -1622,7 +1687,7 @@ export class CatalogMatchingOrchestrator {
           }
           const bm = benchmarkMetrics[entry.chunkSize]
           bm.requestCount++
-          bm.itemCount += entry.chunkItems.length
+          bm.itemCount += workingChunkItems.length
           bm.inputTokens += evalResult.usage.inputTokens
           bm.outputTokens += evalResult.usage.outputTokens
           bm.thinkingTokens += evalResult.usage.thinkingTokens
@@ -1890,7 +1955,7 @@ export class CatalogMatchingOrchestrator {
                 }),
                 undefined,
                 {
-                  resolveReservationId: auxReserve.reservationId ?? null,
+                  resolveReservationId: activeMultiReserve?.allocations?.[0]?.reservationId ?? null,
                   reservedEstimatedCostUsd: nextEst.maxCostUsd
                 }
               )
@@ -2025,8 +2090,14 @@ export class CatalogMatchingOrchestrator {
           )
           if (!alreadySettledErrByMatchingService && !errObj?.settlementFailed && !errObj?.physicalAttemptDispatched) {
             try {
-              const firstMember = entry.chunkItems[0]?.memberOffers[0]
+              const firstMember = workingChunkItems[0]?.memberOffers[0]
               const ledgerSvc = new GeminiCostLedgerService(this.customBatchesBaseDir)
+              const activeResIds = (activeMultiReserve?.allocations || [])
+                .map((a) => a.reservationId)
+                .filter((id): id is string => Boolean(id))
+              if (activeResIds.length > 1) {
+                ledgerSvc.releaseMultiLeafletReservations(batchId, activeResIds.slice(1))
+              }
               ledgerSvc.recordEntry(
                 buildLedgerEntryFromProviderCall({
                   requestId: `${batchId}:match:${entry.requestKey}:a${reqRecord.attemptCount}:${runId}`,
@@ -2071,7 +2142,7 @@ export class CatalogMatchingOrchestrator {
                 }),
                 undefined,
                 {
-                  resolveReservationId: auxReserve.reservationId ?? null,
+                  resolveReservationId: activeResIds[0] ?? null,
                   reservedEstimatedCostUsd: nextEst.maxCostUsd
                 }
               )
@@ -2103,6 +2174,12 @@ export class CatalogMatchingOrchestrator {
         (r) => r.executionStatus === 'failed' || r.executionStatus === 'outcome_unknown'
       )
       const hasAnyCompleted = allReqs.some((r) => r.executionStatus === 'completed')
+      const hasBudgetCapStop =
+        Boolean(stopReason && /BUDGET|CAP/i.test(stopReason)) ||
+        allReqs.some((r) => Boolean(r.error?.code && /BUDGET|CAP/i.test(r.error.code)))
+      const hasUnresolvedRemaining = Object.values(proposals).some(
+        (p) => p.decision === 'unresolved' && p.operatorDecision === 'proposed'
+      )
 
       let finalStatus: MatchingRunStatus
       let finalPhase: MatchingRunPhase
@@ -2112,15 +2189,21 @@ export class CatalogMatchingOrchestrator {
       } else if (runStopState === 'cancelled') {
         finalStatus = 'cancelled'
         finalPhase = 'Cancelled'
-      } else if (runStopState === 'stopped_budget_cap') {
-        finalStatus = 'stopped_budget_cap'
-        finalPhase = 'Paused'
       } else if (runStopState === 'failed') {
         finalStatus = 'failed'
         finalPhase = 'Failed'
+      } else if (hasBudgetCapStop && hasUnresolvedRemaining) {
+        finalStatus = 'stopped_budget_cap'
+        finalPhase = 'Completed'
       } else if (hasAnyFailedOrUncertain) {
         finalStatus = hasAnyCompleted ? 'completed_with_failures' : 'failed'
         finalPhase = 'Failed'
+      } else if (totals.geminiRequestsCount === 0 && hasUnresolvedRemaining) {
+        finalStatus = 'completed_deterministic_only'
+        finalPhase = 'Completed'
+      } else if (hasUnresolvedRemaining) {
+        finalStatus = 'completed_with_warnings'
+        finalPhase = 'Completed'
       } else {
         finalStatus = 'completed'
         finalPhase = 'Completed'
@@ -2198,6 +2281,7 @@ export class CatalogMatchingOrchestrator {
       throw unexpectedErr
     } finally {
       this.activeRuns.delete(batchId)
+      this.brandGroupingService.clearPrefetchedCatalogIndex()
     }
   }
 
@@ -3203,17 +3287,11 @@ export class CatalogMatchingOrchestrator {
     offers: UnifiedBatchOffer[]
     supabase?: SupabaseClient | null
     databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+    dryRun?: boolean
   }): Promise<MatchingRunManifest> {
-    const { batchId, offers, supabase, databaseContext } = params
+    const { batchId, offers, supabase, databaseContext, dryRun = false } = params
     const existing = this.loadManifest(batchId)
     const nowIso = new Date().toISOString()
-
-    if (!supabase) {
-      if (existing) {
-        return this.revalidateSavedManifestProposals(existing, offers) || existing
-      }
-      throw new Error('CATALOG_MATCHING_CLIENT_UNAVAILABLE: Reference DB client unavailable for deterministic refresh.')
-    }
 
     const tempRegistry = new TemporaryProductRegistry(
       batchId,
@@ -3250,27 +3328,99 @@ export class CatalogMatchingOrchestrator {
       })
     }
 
+    const activeCacheService =
+      databaseContext === 'DEVELOPMENT_TEST' ? this.devCacheService : this.cacheService
     const groups = this.brandGroupingService.groupOffersByBrand(offers)
-    for (const group of groups) {
-      const retrieval = await this.brandGroupingService.retrieveBrandCandidates(supabase, group)
-      const candidateMap = new Map(retrieval.candidates.map((c) => [String(c.id), c]))
-      const unresolvedOrUnapproved = group.uniqueIdentities.filter((item) =>
-        item.memberOffers.some((o) => !proposals[o.batchOfferKey] || proposals[o.batchOfferKey].decision === 'unresolved')
-      )
-      if (unresolvedOrUnapproved.length > 0) {
-        const remaining = await this.resolveLocalZeroCostItems({
-          group,
-          candidates: retrieval.candidates,
-          candidateMap,
-          items: unresolvedOrUnapproved,
-          proposals,
-          totals,
-          tempRegistry,
-          supabase,
-          databaseContext
-        })
-        for (const unresItem of remaining) {
-          for (const off of unresItem.memberOffers) {
+
+    if (supabase) {
+      await this.brandGroupingService.prefetchCatalogIndex(supabase, { databaseContext })
+    }
+
+    try {
+      if (!supabase) {
+      // Offline / DB-unavailable deterministic pass: never assume catalog absence without DB lookup,
+      // but evaluate verified cache, identity sufficiency, and deterministic proposal reconciliation
+      // across all offers so zero-cost recovery covers the entire batch cleanly.
+      totals.uniqueIdentitiesCount = groups.reduce((acc, g) => acc + g.uniqueIdentities.length, 0)
+      for (const group of groups) {
+        for (const item of group.uniqueIdentities) {
+          const allProposed = item.memberOffers.every((o) => Boolean(proposals[o.batchOfferKey]))
+          if (allProposed) {
+            const firstKey = item.memberOffers[0]?.batchOfferKey
+            const firstProp = firstKey ? proposals[firstKey] : null
+            if (firstProp?.decision !== 'unresolved' || firstProp?.operatorDecision !== 'proposed') {
+              continue
+            }
+          }
+
+          const sufficiency = evaluateIdentitySufficiency(
+            item.normalizedAttrs,
+            item.memberOffers[0],
+            item.normalizedAttrs.evidenceAnnotation
+          )
+          if (!sufficiency.isSufficient) {
+            for (const off of item.memberOffers) {
+              if (proposals[off.batchOfferKey]?.operatorDecision && proposals[off.batchOfferKey].operatorDecision !== 'proposed') {
+                continue
+              }
+              proposals[off.batchOfferKey] = {
+                batchOfferKey: off.batchOfferKey,
+                sourceOfferId: off.sourceOfferId,
+                sourcePage: off.sourcePage,
+                leafletId: off.leafletId,
+                supermarketName: off.supermarketName,
+                decision: 'unresolved',
+                matchedProductId: null,
+                matchedProduct: null,
+                temporaryId: null,
+                confidence: 'low',
+                matchMethod: 'deterministic',
+                validationIssues: sufficiency.reasons.map((msg, idx) => ({
+                  severity: ((sufficiency.codes[idx] === 'UNKNOWN_BRAND' || sufficiency.codes[idx] === 'UNBRANDED_COMMODITY') &&
+                    !item.normalizedAttrs.hasBrandConflict &&
+                    !sufficiency.codes.includes('CONFLICTING_BRAND_EVIDENCE')
+                    ? 'info'
+                    : 'warning') as 'info' | 'warning',
+                  code: sufficiency.codes[idx] || 'INSUFFICIENT_IDENTITY',
+                  message: msg
+                })),
+                evidenceAnnotation: item.normalizedAttrs.evidenceAnnotation || null,
+                operatorDecision: 'proposed',
+                updatedAt: nowIso
+              }
+            }
+            continue
+          }
+
+          const cachedMatch = activeCacheService.lookupVerifiedMatch(item.normalizedAttrs)
+          if (cachedMatch) {
+            totals.cacheMatchesCount += item.memberOffers.length
+            for (const off of item.memberOffers) {
+              if (proposals[off.batchOfferKey]?.operatorDecision && proposals[off.batchOfferKey].operatorDecision !== 'proposed') {
+                continue
+              }
+              proposals[off.batchOfferKey] = {
+                batchOfferKey: off.batchOfferKey,
+                sourceOfferId: off.sourceOfferId,
+                sourcePage: off.sourcePage,
+                leafletId: off.leafletId,
+                supermarketName: off.supermarketName,
+                decision: 'existing',
+                matchedProductId: cachedMatch.approvedProductId,
+                matchedProduct: null,
+                ...(databaseContext ? { matchedDatabaseContext: databaseContext } : {}),
+                temporaryId: null,
+                confidence: 'high',
+                matchMethod: 'persistent_cache',
+                validationIssues: [],
+                operatorDecision: 'proposed',
+                updatedAt: nowIso
+              }
+            }
+            continue
+          }
+
+          for (const off of item.memberOffers) {
             if (!proposals[off.batchOfferKey]) {
               proposals[off.batchOfferKey] = {
                 batchOfferKey: off.batchOfferKey,
@@ -3288,7 +3438,7 @@ export class CatalogMatchingOrchestrator {
                   {
                     severity: 'info',
                     code: 'DETERMINISTIC_UNRESOLVED_CANDIDATES_EXIST',
-                    message: 'Brand has existing catalog candidates requiring manual review or AI matching.'
+                    message: 'Requires catalog candidate check or AI matching review.'
                   }
                 ],
                 operatorDecision: 'proposed',
@@ -3298,9 +3448,88 @@ export class CatalogMatchingOrchestrator {
           }
         }
       }
+    } else {
+      for (const group of groups) {
+        const retrieval = await this.brandGroupingService.retrieveBrandCandidates(supabase, group)
+        const candidateMap = new Map(retrieval.candidates.map((c) => [String(c.id), c]))
+        const unresolvedOrUnapproved = group.uniqueIdentities.filter((item) =>
+          item.memberOffers.some((o) => !proposals[o.batchOfferKey] || proposals[o.batchOfferKey].decision === 'unresolved')
+        )
+        if (unresolvedOrUnapproved.length > 0) {
+          const remaining = await this.resolveLocalZeroCostItems({
+            group,
+            candidates: retrieval.candidates,
+            candidateMap,
+            items: unresolvedOrUnapproved,
+            proposals,
+            totals,
+            tempRegistry,
+            supabase,
+            databaseContext
+          })
+          for (const unresItem of remaining) {
+            for (const off of unresItem.memberOffers) {
+              if (!proposals[off.batchOfferKey]) {
+                proposals[off.batchOfferKey] = {
+                  batchOfferKey: off.batchOfferKey,
+                  sourceOfferId: off.sourceOfferId,
+                  sourcePage: off.sourcePage,
+                  leafletId: off.leafletId,
+                  supermarketName: off.supermarketName,
+                  decision: 'unresolved',
+                  matchedProductId: null,
+                  matchedProduct: null,
+                  temporaryId: null,
+                  confidence: 'low',
+                  matchMethod: 'deterministic',
+                  validationIssues: [
+                    {
+                      severity: 'info',
+                      code: 'DETERMINISTIC_UNRESOLVED_CANDIDATES_EXIST',
+                      message: 'Brand has existing catalog candidates requiring manual review or AI matching.'
+                    }
+                  ],
+                  operatorDecision: 'proposed',
+                  updatedAt: nowIso
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
     const tempGroups = tempRegistry.getGroups()
+    const offerMapByKey = new Map(offers.map((o) => [o.batchOfferKey, o]))
+    for (const grp of Object.values(tempGroups)) {
+      if (grp.operatorDecision === 'approved' || grp.operatorDecision === 'rejected') continue
+      const memberKeys = Object.entries(proposals)
+        .filter(([, p]) => p.decision === 'temporary' && p.temporaryId === grp.temporaryId)
+        .map(([k]) => k)
+      if (memberKeys.length === 0) continue
+      const memberOffers = memberKeys.map((k) => offerMapByKey.get(k)).filter(Boolean) as UnifiedBatchOffer[]
+      if (memberOffers.length === 0) continue
+      const firstAttrs = this.brandGroupingService.extractNormalizedAttributes(memberOffers[0])
+      const allAgreeOnPack = memberOffers.every((mo) => {
+        const a = this.brandGroupingService.extractNormalizedAttributes(mo)
+        return (
+          a.eachSizeValue === firstAttrs.eachSizeValue &&
+          a.eachSizeUnit === firstAttrs.eachSizeUnit &&
+          a.innerPackCount === firstAttrs.innerPackCount
+        )
+      })
+      if (allAgreeOnPack) {
+        grp.eachSizeValue = firstAttrs.eachSizeValue
+        grp.eachSizeUnit = firstAttrs.eachSizeUnit
+        grp.innerPackCount = firstAttrs.innerPackCount
+        if (firstAttrs.saleUnitType) {
+          grp.saleUnitType = firstAttrs.saleUnitType
+        }
+        grp.brandKey = firstAttrs.brandKey
+        grp.brandNameEn = firstAttrs.brandNameEn
+        grp.brandNameAr = firstAttrs.brandNameAr
+      }
+    }
     this.applyDeterministicProposalReconciliation({
       proposals,
       temporaryProducts: tempGroups,
@@ -3309,13 +3538,20 @@ export class CatalogMatchingOrchestrator {
     })
     this.recomputeProposalDecisionTotals(totals, proposals, existing?.requests || {})
 
+    const detStatus: MatchingRunStatus =
+      totals.unresolvedCount > 0 && totals.geminiRequestsCount === 0
+        ? 'completed_deterministic_only'
+        : existing?.status && existing.status !== 'completed_deterministic_only'
+          ? existing.status
+          : 'completed'
+
     const nextManifest: MatchingRunManifest = {
       schemaVersion: '1.0',
       batchId,
       runId: existing?.runId || `det_${Date.now()}`,
       createdAt: existing?.createdAt || nowIso,
       updatedAt: nowIso,
-      status: existing?.status || 'completed',
+      status: detStatus,
       matchingDatabaseContext: databaseContext || existing?.matchingDatabaseContext || 'PRODUCTION_UI',
       model: existing?.model || 'gemini-4-hydrogen',
       thinkingLevel: existing?.thinkingLevel || 'MEDIUM',
@@ -3334,7 +3570,76 @@ export class CatalogMatchingOrchestrator {
       nonCatalogApprovals: existing?.nonCatalogApprovals || {}
     }
 
-    this.saveManifestAtomic(nextManifest)
+    if (!dryRun) {
+      this.saveManifestAtomic(nextManifest)
+    }
     return nextManifest
+    } finally {
+      this.brandGroupingService.clearPrefetchedCatalogIndex()
+    }
+  }
+
+  /**
+   * Computes conservative zero-spend authorization estimate for any remaining unresolved offers
+   * that would require paid Gemini AI review (without dispatching any API calls).
+   */
+  public estimatePaidMatchingRequirement(params: {
+    offers: UnifiedBatchOffer[]
+    manifest: MatchingRunManifest | null
+    availableMatchingBudgetUsd: number
+  }): {
+    unresolvedOffersRequiringAiCount: number
+    estimatedRequestCount: number
+    estimatedCostMinUsd: number
+    estimatedCostMaxUsd: number
+    availableMatchingBudgetUsd: number
+    additionalAuthorizationRequiredMinUsd: number
+    additionalAuthorizationRequiredMaxUsd: number
+  } {
+    const unresolvedOffers = params.offers.filter((offer) => {
+      const prop = params.manifest?.proposals?.[offer.batchOfferKey]
+      const approval = params.manifest?.nonCatalogApprovals?.[offer.batchOfferKey]
+      if (approval?.decision === 'approved') return false
+      if (!prop) return true
+      return prop.decision === 'unresolved' && prop.operatorDecision === 'proposed'
+    })
+    if (unresolvedOffers.length === 0) {
+      return {
+        unresolvedOffersRequiringAiCount: 0,
+        estimatedRequestCount: 0,
+        estimatedCostMinUsd: 0,
+        estimatedCostMaxUsd: 0,
+        availableMatchingBudgetUsd: Number(Math.max(0, params.availableMatchingBudgetUsd).toFixed(4)),
+        additionalAuthorizationRequiredMinUsd: 0,
+        additionalAuthorizationRequiredMaxUsd: 0
+      }
+    }
+
+    const groups = this.brandGroupingService.groupOffersByBrand(unresolvedOffers)
+    let minSum = 0
+    let maxSum = 0
+    let requestCount = 0
+    for (const g of groups) {
+      const n = g.uniqueIdentities.length
+      if (n === 0) continue
+      const chunks = Math.ceil(n / 30)
+      for (let c = 0; c < chunks; c++) {
+        const chunkItems = Math.min(30, n - c * 30)
+        const est = this.estimateSingleRequestCostUsd(chunkItems, 12, 'gemini-4-hydrogen')
+        minSum += est.minCostUsd
+        maxSum += est.maxCostUsd
+        requestCount += 1
+      }
+    }
+    const avail = Math.max(0, params.availableMatchingBudgetUsd)
+    return {
+      unresolvedOffersRequiringAiCount: unresolvedOffers.length,
+      estimatedRequestCount: requestCount,
+      estimatedCostMinUsd: Number(minSum.toFixed(4)),
+      estimatedCostMaxUsd: Number(maxSum.toFixed(4)),
+      availableMatchingBudgetUsd: Number(avail.toFixed(4)),
+      additionalAuthorizationRequiredMinUsd: Number(Math.max(0, minSum - avail).toFixed(4)),
+      additionalAuthorizationRequiredMaxUsd: Number(Math.max(0, maxSum - avail).toFixed(4))
+    }
   }
 }

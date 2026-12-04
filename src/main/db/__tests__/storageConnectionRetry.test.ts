@@ -254,7 +254,7 @@ describe('WIFRAN — MVP Publication Storage Connection Hotfix', () => {
     expect(dbTransactionOpened).toBe(false)
   })
 
-  it('5. Protected copy of Hyper Alwafa batch stages sequentially with transient recovery and preserves 91 Ready / 5 Deferred', async () => {
+  it('5. Protected copy of Hyper Alwafa batch stages sequentially with transient recovery and preserves 92 Ready / 4 Deferred (total 96)', async () => {
     expect(fs.existsSync(REPO_ALWAFA_DIR)).toBe(true)
     const batchesDir = path.join(tmpRoot, 'batches')
     const batchCopyDir = path.join(batchesDir, HYPER_ALWAFA_BATCH_ID)
@@ -266,11 +266,37 @@ describe('WIFRAN — MVP Publication Storage Connection Hotfix', () => {
     srcManifest.workspaceDir = batchCopyDir
     const wsName = 'leaflet-001_hyper-al-wafa-3041807092-jeddah'
     srcManifest.leaflets[0].workspacePath = path.join(batchCopyDir, 'workspaces', wsName)
+    // Restore pre-publication draft/manifest state strictly inside the temporary copy so the test
+    // remains reproducible even after the real Hyper Alwafa batch was published in production.
+    delete srcManifest.publishedOffers
+    delete srcManifest.publicationHistory
+    delete srcManifest.latestPublicationOperationId
+    if (srcManifest.leaflets[0]) {
+      delete srcManifest.leaflets[0].publishedOffersCount
+      delete srcManifest.leaflets[0].deferredOffersCount
+      delete srcManifest.leaflets[0].publicationStatus
+    }
     fs.writeFileSync(path.join(batchCopyDir, 'batch-manifest.json'), JSON.stringify(srcManifest, null, 2))
+    const copiedDraftPath = path.join(batchCopyDir, 'workspaces', wsName, 'staged-draft.json')
+    if (fs.existsSync(copiedDraftPath)) {
+      const copiedDraft = JSON.parse(fs.readFileSync(copiedDraftPath, 'utf8'))
+      if (Array.isArray(copiedDraft?.items)) {
+        for (const item of copiedDraft.items) {
+          if (item?.publicationState?.state === 'published' || item?.status === 'published') {
+            delete item.publicationState
+            item.status = 'ready'
+          }
+        }
+        fs.writeFileSync(copiedDraftPath, JSON.stringify(copiedDraft, null, 2))
+      }
+    }
 
-    const matchingManifest = JSON.parse(
-      fs.readFileSync(path.join(batchCopyDir, 'catalog-matching', 'matching-proposals.json'), 'utf8')
-    ) as MatchingRunManifest
+    const copiedMatchingPath = path.join(batchCopyDir, 'catalog-matching', 'matching-proposals.json')
+    const matchingManifest = JSON.parse(fs.readFileSync(copiedMatchingPath, 'utf8')) as MatchingRunManifest
+    if ((matchingManifest as any).publishedOffers) {
+      delete (matchingManifest as any).publishedOffers
+      fs.writeFileSync(copiedMatchingPath, JSON.stringify(matchingManifest, null, 2))
+    }
     const orch = new BatchOrchestrationService(batchesDir)
     const offers = await orch.getUnifiedBatchOffers(HYPER_ALWAFA_BATCH_ID)
 
@@ -289,6 +315,7 @@ describe('WIFRAN — MVP Publication Storage Connection Hotfix', () => {
           locationScope: l.metadata?.locationScope ?? null,
           cityId: l.metadata?.cityId ?? null,
           regionId: l.metadata?.regionId ?? null,
+          operatorConfirmed: true,
           metadataVerified: true
         }
       ])
@@ -311,8 +338,10 @@ describe('WIFRAN — MVP Publication Storage Connection Hotfix', () => {
     expect(preflight.ready).toBe(true)
     const eligibleKeys = preflight.eligibleOfferKeys || []
     const deferredKeys = preflight.deferredOfferKeys || []
-    expect(eligibleKeys.length).toBe(91)
-    expect(deferredKeys.length).toBe(5)
+    // Historically 91 Ready / 5 Deferred at original publication (2026-11-29); p004_002 (Panasonic Trimmer)
+    // now qualifies as Ready under current commercial rules, leaving the 4 genuine conflicts/pending deferred.
+    expect(eligibleKeys.length).toBe(92)
+    expect(deferredKeys.length).toBe(4)
 
     // Verify sequential staging with simulated transient connection exhaustion on every 10th upload
     const base = createInMemoryStorageAdapter()

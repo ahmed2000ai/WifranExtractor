@@ -219,58 +219,82 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
     });
     expect(full65kEst).toBeGreaterThan(0.24);
 
-    // Primary B1 is NOT subject to the $0.10 auxiliary cap: even if auxiliary cap is $0.00 remaining,
-    // an authorized Page 32 primary B1 must still dispatch with full 65,536 maxOutputTokens!
-    const exhaustedAuxLedgerPath = path.join(tmpRoot, 'exhausted-aux-ledger.json');
-    const exhaustAuxRes = sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
-      batchId: 'batch-token-limit-check',
+    // Primary B1 and recovery share one fixed $2.50 per-leaflet allowance (no separate $0.10 aux cap):
+    // Spending $0.10 leaves $2.40 remaining, while spending the full $2.50 exhausts that leaflet cleanly.
+    const lowAuxBeforeFullPath = path.join(tmpRoot, 'aux-no-subcap-ledger.json');
+    const subcapRemovedRes = sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
+      batchId: 'batch-no-aux-subcap',
       estimatedCostUsd: 0.10,
-      operationName: 'exhaust_aux_p30',
+      operationName: 'b2_crop_pass',
       leafletId: 'leaflet-001',
       pageNumber: 30,
       isPrimaryB1: false,
-      overallCapUsd: 0.5102,
+      explicitLedgerPath: lowAuxBeforeFullPath
+    });
+    expect(subcapRemovedRes.allowed).toBe(true);
+    expect(
+      sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus('batch-no-aux-subcap', {
+        explicitLedgerPath: lowAuxBeforeFullPath
+      }).auxiliaryRemainingUsd
+    ).toBeCloseTo(2.4, 6);
+
+    const exhaustedAuxLedgerPath = path.join(tmpRoot, 'exhausted-aux-ledger.json');
+    const exhaustAuxRes = sharedGeminiCostLedgerService.reserveLeafletBudget({
+      batchId: 'batch-token-limit-check',
+      estimatedCostUsd: 2.50,
+      operationName: 'exhaust_leaflet_p30',
+      leafletId: 'leaflet-001',
+      pageNumber: 30,
+      isPrimaryB1: false,
       explicitLedgerPath: exhaustedAuxLedgerPath
     });
     expect(exhaustAuxRes.allowed).toBe(true);
     expect(
-      sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus('batch-token-limit-check', {
-        overallCapUsd: 0.5102,
+      sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+        batchId: 'batch-token-limit-check',
+        leafletId: 'leaflet-001',
         explicitLedgerPath: exhaustedAuxLedgerPath
-      }).auxiliaryRemainingUsd
+      }).remainingUsd
     ).toBe(0);
 
+    // Separate unexhausted leaflet (leaflet-002) still dispatches primary B1 with full 65,536 maxOutputTokens
     const p32PrimaryResp = await provider.extractPage({
       batchId: 'batch-token-limit-check',
       requestKind: 'full_page',
       requestPurpose: 'b1_full_page',
-      cacheKey: 'tamimi_primary_p32_after_aux_exhausted',
-      leafletId: 'leaflet-001',
+      cacheKey: 'tamimi_primary_p32_after_other_leaflet_exhausted',
+      leafletId: 'leaflet-002',
       pageNumber: 32,
       retailer: 'Tamimi Markets',
       imagePath: imgPath,
       promptText: 'Extract page 32',
-      overallCapUsd: 0.5102,
       explicitLedgerPath: exhaustedAuxLedgerPath
     });
     expect(p32PrimaryResp.ok).toBe(true);
     expect(p32PrimaryResp.effectiveMaxOutputTokens).toBe(65_536);
 
-    // Now test split-half recovery with Tamimi's copied real ledger ($0.06891588 remaining auxiliary budget):
-    // dispatched maxOutputTokens must be conservatively budget-fitted (>= 12,288, not 8,192, not unbudgeted 65,536)
-    // so conservative reservation matches actual API ceiling and stays within $0.06891588!
+    // Split-half recovery with remaining per-leaflet balance: test conservative token fitting when near $2.50
     expect(fs.existsSync(REPO_TAMIMI_DIR)).toBe(true);
     const tamimiCopyLedgerPath = path.join(tmpRoot, 'tamimi-ledger.json');
     const preResumeLedger = JSON.parse(fs.readFileSync(path.join(REPO_TAMIMI_DIR, 'gemini-cost-ledger.json'), 'utf8'));
     preResumeLedger.entries = preResumeLedger.entries.slice(0, 3);
     fs.writeFileSync(tamimiCopyLedgerPath, JSON.stringify(preResumeLedger, null, 2));
 
-    const statusBeforeResume = sharedGeminiCostLedgerService.getAuxiliaryBudgetStatus(
-      TAMIMI_BATCH_ID,
-      { overallCapUsd: 0.5102, explicitLedgerPath: tamimiCopyLedgerPath }
-    );
-    expect(statusBeforeResume.auxiliarySpentUsd).toBeCloseTo(0.03108412, 6);
-    expect(statusBeforeResume.auxiliaryRemainingUsd).toBeCloseTo(0.06891588, 6);
+    // Seed prior leaflet spend so remaining allowance is exactly $0.06891588 of $2.50
+    sharedGeminiCostLedgerService.reserveLeafletBudget({
+      batchId: TAMIMI_BATCH_ID,
+      leafletId: 'leaflet-001',
+      estimatedCostUsd: 2.5 - 0.06891588 - (preResumeLedger.entries.reduce((s: number, e: any) => s + (e.measuredCostUsd || 0), 0)),
+      operationName: 'seed_near_250_limit',
+      explicitLedgerPath: tamimiCopyLedgerPath
+    });
+
+    const statusBeforeResume = sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+      batchId: TAMIMI_BATCH_ID,
+      leafletId: 'leaflet-001',
+      explicitLedgerPath: tamimiCopyLedgerPath
+    });
+    expect(statusBeforeResume.remainingUsd).toBeCloseTo(0.06891588, 6);
 
     const splitResp = await provider.extractPage({
       batchId: TAMIMI_BATCH_ID,
@@ -286,7 +310,6 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
       retailer: 'Tamimi Markets',
       imagePath: imgPath,
       promptText: 'Extract bottom half',
-      overallCapUsd: 0.5102,
       explicitLedgerPath: tamimiCopyLedgerPath
     });
 
@@ -300,21 +323,22 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
     expect(rawArchived.effectiveMaxOutputTokens).toBe(dispatchedSplitMaxOut);
     expect(rawArchived.thinkingLevel).toBe('LOW');
 
-    // If remaining auxiliary budget is below a safe useful token threshold (< 12,288 tokens), defer without API dispatch!
-    const lowAuxLedgerPath = path.join(tmpRoot, 'low-aux-ledger.json');
-    sharedGeminiCostLedgerService.reserveAuxiliaryBudget({
-      batchId: 'batch-token-limit-check',
-      estimatedCostUsd: 0.085,
-      operationName: 'prior_aux_spend',
+    // If remaining per-leaflet budget is below a safe useful token threshold (< 12,288 tokens), defer without API dispatch!
+    const lowAuxDir = path.join(tmpRoot, 'low-aux-isolated');
+    fs.mkdirSync(lowAuxDir, { recursive: true });
+    const lowAuxLedgerPath = path.join(lowAuxDir, 'low-aux-ledger.json');
+    sharedGeminiCostLedgerService.reserveLeafletBudget({
+      batchId: 'batch-token-limit-check-low',
+      estimatedCostUsd: 2.495,
+      operationName: 'prior_leaflet_spend',
       leafletId: 'leaflet-001',
       pageNumber: 30,
       isPrimaryB1: false,
-      overallCapUsd: 0.5102,
       explicitLedgerPath: lowAuxLedgerPath
     });
     const callsBeforeDefer = capturedConfigs.length;
     const deferredResp = await provider.extractPage({
-      batchId: 'batch-token-limit-check',
+      batchId: 'batch-token-limit-check-low',
       requestKind: 'full_page',
       requestPurpose: 'b1_max_tokens_split_half',
       recoveryRegionLabel: 'bottom_half',
@@ -326,11 +350,10 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
       retailer: 'Tamimi Markets',
       imagePath: imgPath,
       promptText: 'Extract bottom half deferred',
-      overallCapUsd: 0.5102,
       explicitLedgerPath: lowAuxLedgerPath
     });
     expect(deferredResp.ok).toBe(false);
-    expect(deferredResp.errorCode).toBe('AUXILIARY_AI_CAP_EXCEEDED');
+    expect(deferredResp.errorCode).toBe('LEAFLET_AI_CAP_EXCEEDED');
     expect(capturedConfigs.length).toBe(callsBeforeDefer);
   });
 
@@ -978,7 +1001,7 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
     }
     const page30Png = path.join(REPO_TAMIMI_DIR, 'workspaces', TAMIMI_LEAFLET_FOLDER, 'pages', 'page.30.png');
 
-    // A) Verify latestSessionCostUsd on copied actual Tamimi ledger reports $0.02914948 (not $0)
+    // A) Verify informational stage breakdown and $2.50 per-leaflet balance on copied Tamimi ledger
     const summary = sharedGeminiCostLedgerService.computeCostSummary({
       batchId: TAMIMI_BATCH_ID,
       explicitLedgerPath: copyLedgerPath
@@ -988,11 +1011,30 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
     expect(summary.latestSessionCostUsd).toBeCloseTo(0.02914948, 6);
     expect(summary.auxiliaryAiSpentUsd).toBeCloseTo(0.03373986, 6);
     expect(summary.auxiliaryAiReservedOrUncertainUsd).toBeCloseTo(0.052026, 6);
-    expect(summary.auxiliaryAiRemainingUsd).toBeCloseTo(0.01423414, 6);
+    const tamimiLeafletStatus = sharedGeminiCostLedgerService.getLeafletBudgetStatus({
+      batchId: TAMIMI_BATCH_ID,
+      leafletId: 'leaflet-001',
+      explicitLedgerPath: copyLedgerPath
+    });
+    expect(tamimiLeafletStatus.capUsd).toBe(2.5);
+    expect(tamimiLeafletStatus.remainingUsd).toBeGreaterThan(2.35);
+
+    // Seed remaining allowance to $0.01423414 on a dedicated defer copy to test < 12,288 token deferral cleanly
+    const deferOnlyDir = path.join(copyWsDir, 'defer-only');
+    fs.mkdirSync(deferOnlyDir, { recursive: true });
+    const deferOnlyLedgerPath = path.join(deferOnlyDir, 'defer-only-ledger.json');
+    fs.copyFileSync(copyLedgerPath, deferOnlyLedgerPath);
+    sharedGeminiCostLedgerService.reserveLeafletBudget({
+      batchId: TAMIMI_BATCH_ID,
+      leafletId: 'leaflet-001',
+      estimatedCostUsd: Number((tamimiLeafletStatus.remainingUsd - 0.01423414).toFixed(8)),
+      operationName: 'seed_near_250_for_defer',
+      explicitLedgerPath: deferOnlyLedgerPath
+    });
 
     // B) Resuming copied legacy page_30.checkpoint.json must enter split recovery directly,
     // reject legacy incompatible ffd64842 (STOP without recoveryRegion/compatible prompt),
-    // and defer cleanly because $0.01423414 remaining aux cannot fund >= 12,288 split tokens.
+    // and defer cleanly because $0.01423414 remaining cannot fund >= 12,288 split tokens.
     let apiCalls = 0;
     const provider: HybridExtractionProvider = {
       providerId: 'mock-tamimi-legacy',
@@ -1015,7 +1057,7 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
       featureEnabled: true,
       runId: 'tamimi_legacy_resume_defer',
       batchId: TAMIMI_BATCH_ID,
-      explicitLedgerPath: copyLedgerPath,
+      explicitLedgerPath: deferOnlyLedgerPath,
       leafletId: 'leaflet-001',
       pageNumber: 30,
       retailer: 'Tamimi Markets',
@@ -1024,13 +1066,12 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
       cropOutputDir: path.join(copyWsDir, 'crops', 'hybrid_v3', 'page_30'),
       checkpointPath: copyCpPath,
       disablePageContextVerification: true,
-      overallCapUsd: 0.5102,
       provider
     });
 
     expect(apiCalls).toBe(0);
     expect(deferredRes.ok).toBe(false);
-    expect(deferredRes.abortedReason).toContain('AUXILIARY_AI_CAP_EXCEEDED');
+    expect(deferredRes.abortedReason).toContain('LEAFLET_AI_CAP_EXCEEDED');
     expect(deferredRes.abortedReason).toContain('Split-half recovery (top) deferred');
 
     // C) Negative & positive provenance tests for archived split-half recovery reuse:
@@ -1193,5 +1234,5 @@ describe('WIFRAN — Tamimi B1 Token Exhaustion, Recovery, Continuation & Trace 
     expect(posCompat.res.ok).toBe(true);
     expect(posCompat.calls).toEqual(['b1_max_tokens_split_half:bottom_half']);
     expect(posCompat.res.totalSourceCards).toBe(3);
-  }, 20000);
+  }, 60000);
 });

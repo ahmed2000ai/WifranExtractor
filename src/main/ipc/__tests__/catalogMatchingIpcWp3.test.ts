@@ -30,18 +30,14 @@ describe('Catalog Matching IPC WP3 Fail-Closed Gates', () => {
     expect(registeredHandlers.has('matching:getRetryFailedSummary')).toBe(true)
     expect(registeredHandlers.has('matching:retryFailedOnly')).toBe(true)
 
+    // matching:start is governed by the fixed $2.50 per-leaflet allowance without obsolete budget authorization cap prompts
     const startHandler = registeredHandlers.get('matching:start')!
-    await expect(startHandler({ sender: {} }, 'batch_unconfirmed')).rejects.toThrow(
-      /MATCHING_PREFLIGHT_CONFIRMATION_REQUIRED/
-    )
-    await expect(
-      startHandler({ sender: {} }, { batchId: 'batch_unconfirmed', approvedByOperator: true, approvedMaxBudgetUsd: 0 })
-    ).rejects.toThrow(/MATCHING_PREFLIGHT_CONFIRMATION_REQUIRED/)
+    await expect(startHandler({ sender: {} }, 'missing_batch')).rejects.toThrow(/Batch not found/i)
 
     const retryHandler = registeredHandlers.get('matching:retryFailedOnly')!
     vi.spyOn(sharedBatchOrchestrationService, 'getUnifiedBatchOffers').mockResolvedValueOnce([] as any)
     await expect(
-      retryHandler({ sender: {} }, { batchId: 'missing_batch', approvedByOperator: false, approvedMaxBudgetUsd: 0.05 })
+      retryHandler({ sender: {} }, { batchId: 'missing_batch', approvedByOperator: false })
     ).rejects.toThrow(/RETRY_AUTHORIZATION_REQUIRED/)
 
     const pauseHandler = registeredHandlers.get('matching:pause')!

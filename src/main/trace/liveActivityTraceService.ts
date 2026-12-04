@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { BrowserWindow } from 'electron';
 
@@ -126,9 +127,11 @@ export class LiveActivityTraceService {
   constructor(customBatchesBaseDir?: string) {
     this.batchesBaseDir =
       customBatchesBaseDir ||
-      (process.env.WIFRAN_OFFLINE_UAT === '1'
-        ? path.join(process.cwd(), 'workspaces_uat', 'batches')
-        : path.join(process.cwd(), 'Extracts', 'batches'));
+      (process.env.VITEST === 'true'
+        ? path.join(os.tmpdir(), `wifran-vitest-${process.pid}`, 'batches')
+        : process.env.WIFRAN_OFFLINE_UAT === '1'
+          ? path.join(process.cwd(), 'workspaces_uat', 'batches')
+          : path.join(process.cwd(), 'Extracts', 'batches'));
   }
 
   public setBatchesBaseDir(dir: string): void {

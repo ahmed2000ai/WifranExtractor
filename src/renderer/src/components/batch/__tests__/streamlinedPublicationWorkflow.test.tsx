@@ -6,6 +6,7 @@ import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ProductMatchingReview } from '../ProductMatchingReview';
+import { UnifiedBatchPreview } from '../UnifiedBatchPreview';
 import { PublicationHistoryRecoveryPanel } from '../../settings/PublicationHistoryRecoveryPanel';
 import type { UnifiedBatchOffer } from '../../../../../shared/types/batchExtraction';
 import type { MatchingRunManifest } from '../../../../../shared/types/catalogMatching';
@@ -294,7 +295,7 @@ describe('Streamlined Step 4 Publication UI & Advanced Diagnostics', () => {
     render(<ProductMatchingReview batchId="batch-ui-flow" offers={[o1]} onBack={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', { name: /Publish 1 Ready Offers/i }));
 
-    expect(await screen.findByText(/Preflight BLOCKED \(PRODUCTION_UI\)/i)).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Preflight BLOCKED \(PRODUCTION_UI\)/i);
     expect(screen.queryByRole('dialog', { name: /Confirm Publication/i })).not.toBeInTheDocument();
     expect(publishApprovedFailMock).toHaveBeenCalledTimes(1);
 
@@ -308,5 +309,248 @@ describe('Streamlined Step 4 Publication UI & Advanced Diagnostics', () => {
     expect(screen.getByText(/No \(Read-Only\)/i)).toBeInTheDocument();
     fireEvent.click(diagBtn);
     expect(await screen.findByText(/dev-ref-001/i)).toBeInTheDocument();
+  });
+
+  it('executes Step 3 single-action publish end-to-end without routine Step 4 Confirm Publication dialog and locks scope to Step 3 Ready keys', async () => {
+    const o1 = buildOffer('batch-ui-flow:leaflet-001:1:o1', 'o1', 'Nadec Fresh Milk 1L');
+    const o2 = buildOffer('batch-ui-flow:leaflet-001:1:o2', 'o2', 'Nadec Missing Size Item');
+    o2.each_size_value = null;
+    o2.each_size_unit = null;
+    o2.sizeOrWeight = null;
+    o2.status = 'extracted';
+    const manifest = buildManifest([o1]);
+    const publishApprovedMock = vi.fn(async (req: any) => {
+      if (req.preflightOnly) {
+        return {
+          success: true,
+          preflightOnly: true,
+          confirmationToken: 'tok-step3-single-1',
+          scopeDigest: 'digest-step3-1',
+          targetProjectRef: 'swratbmclahjyekouned',
+          preflight: {
+            ready: true,
+            databaseContext: req.databaseContext || 'PRODUCTION_UI',
+            totalOffersToPublish: 1,
+            readyOffersToPublishCount: 1,
+            deferredOffersCount: 0,
+            alreadyPublishedOffersCount: 0,
+            eligibleOfferKeys: [o1.batchOfferKey],
+            existingProductMatchesCount: 0,
+            newProductsToCreateCount: 1,
+            unresolvedOffersCount: 0,
+            missingAttributesCount: 0,
+            schemaDependenciesMet: true,
+            schemaWarnings: [],
+            blockingReasons: [],
+            finalizedPublicationPlan: { planFingerprint: 'fp-single-action', entriesByOfferKey: {} }
+          }
+        };
+      }
+      return {
+        success: true,
+        targetProjectRef: 'swratbmclahjyekouned',
+        result: {
+          success: true,
+          databaseContext: req.targetContext || 'PRODUCTION_UI',
+          publishOperationId: 'op-step3-single-1',
+          transactionOutcome: 'confirmed_commit',
+          cleanupStatus: 'not_needed',
+          createdProductsCount: 1,
+          publishedOffersCount: 1,
+          skippedDuplicatesCount: 0,
+          conflictsCount: 0
+        }
+      };
+    });
+
+    (window as any).wifranExtractor = {
+      batch: {
+        getSummary: vi.fn(async () => ({
+          batchId: 'batch-ui-flow',
+          status: 'completed',
+          supermarketsRepresented: ['Danube'],
+          leaflets: [
+            {
+              leafletId: 'leaflet-001',
+              documentId: 'doc-ui-1',
+              fileName: 'danube-ui.pdf',
+              fileFingerprint: 'sha-ui-1',
+              status: 'completed',
+              pageCount: 1,
+              pagesProcessed: 1,
+              offersCount: 2,
+              metadata: {
+                supermarketId: 'sm-danube',
+                supermarketName: 'Danube',
+                supermarketNameAr: 'الدانوب',
+                locationScope: 'national',
+                locationLabel: 'National',
+                offerStartDate: '2026-11-20',
+                offerEndDate: '2026-12-05',
+                verified: true,
+                metadataStatus: 'operator_verified'
+              }
+            }
+          ],
+          totals: {
+            leafletsCount: 1,
+            totalOffersCount: 2,
+            totalPages: 1,
+            pagesProcessed: 1,
+            totalCostUsd: 0
+          }
+        })),
+        getUnifiedOffers: vi.fn(async () => [o1, o2])
+      },
+      matching: {
+        getStatus: vi.fn(async () => manifest),
+        estimate: vi.fn(async () => null),
+        getRetryFailedSummary: vi.fn(async () => null),
+        onProgress: vi.fn(() => () => {}),
+        publishApproved: publishApprovedMock,
+        getPublicationHistory: vi.fn(async () => []),
+        previewUndoLastPublish: vi.fn(async () => ({ targetOperation: null, blockedReasons: [] }))
+      },
+      config: {
+        verifySchemaReadiness: vi.fn(async (ctx: string) => ({
+          context: ctx,
+          projectRef: ctx === 'PRODUCTION_UI' ? 'swratbmclahjyekouned' : 'dev-ref-001',
+          connected: true,
+          connectivityVerified: true,
+          compatible: true,
+          hasMigration009: true,
+          hasMigration010: true,
+          hasSourceOfferUniqueIndex: true,
+          hasConsumerView: true,
+          hasRequiredColumns: true,
+          missingDependencies: []
+        }))
+      }
+    };
+
+    render(
+      <UnifiedBatchPreview
+        batchId="batch-ui-flow"
+        onBack={vi.fn()}
+        catalogSupermarkets={[{ id: 'sm-danube', name_en: 'Danube', name_ar: 'الدانوب', slug: 'danube' }]}
+      />
+    );
+
+    const step3Cta = await screen.findByRole('button', {
+      name: /Publish 1 Ready Offers to Production/i
+    });
+    fireEvent.click(step3Cta);
+
+    // Proceeds straight through preflight -> commit without popping a routine Step 4 Confirm Publication modal
+    expect(await screen.findByText(/Publication Outcome \(PRODUCTION_UI\) — Status: committed/i)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /Confirm Publication/i })).not.toBeInTheDocument();
+    expect(publishApprovedMock).toHaveBeenCalledTimes(2);
+    expect(publishApprovedMock.mock.calls[0][0].preflightOnly).toBe(true);
+    expect(publishApprovedMock.mock.calls[1][0].preflightOnly).toBe(false);
+    expect(publishApprovedMock.mock.calls[1][0].selectedOfferKeys).toEqual([o1.batchOfferKey]);
+  });
+
+  it('never displays ✓ on failed or unknown_outcome publication states and surfaces stage/total timers & item progress', async () => {
+    const o1 = buildOffer('batch-ui-flow:leaflet-001:1:o1', 'o1', 'Nadec Fresh Milk 1L');
+    const manifest = buildManifest([o1]);
+    const cbHolder: { progress?: (ev: any) => void; reject?: (err: any) => void } = {};
+
+    const publishApprovedMock = vi.fn(async (req: any) => {
+      if (req.preflightOnly) {
+        return {
+          success: true,
+          preflightOnly: true,
+          confirmationToken: 'tok-step3-single-1',
+          scopeDigest: 'digest-step3-1',
+          targetProjectRef: 'swratbmclahjyekouned',
+          preflight: {
+            ready: true,
+            databaseContext: 'PRODUCTION_UI',
+            totalOffersToPublish: 1,
+            readyOffersToPublishCount: 1,
+            deferredOffersCount: 0,
+            alreadyPublishedOffersCount: 0,
+            eligibleOfferKeys: [o1.batchOfferKey],
+            existingProductMatchesCount: 0,
+            newProductsToCreateCount: 1,
+            unresolvedOffersCount: 0,
+            missingAttributesCount: 0,
+            schemaDependenciesMet: true,
+            schemaWarnings: [],
+            blockingReasons: [],
+            finalizedPublicationPlan: { planFingerprint: 'fp-fail-ui', entriesByOfferKey: {} }
+          }
+        };
+      }
+      cbHolder.progress?.({
+        batchId: 'batch-ui-flow',
+        stage: 'storage_staging',
+        statusText: 'Staging offer crops to bucket...',
+        percent: 35,
+        completedCount: 1,
+        totalCount: 1,
+        currentItemLabel: 'Nadec Fresh Milk 1L',
+        currentPageNumber: 4,
+        backendConfirmedAt: '2026-12-03T12:00:00Z'
+      });
+      return new Promise((_, reject) => {
+        cbHolder.reject = reject;
+      });
+    });
+
+    (window as any).wifranExtractor = {
+      matching: {
+        getStatus: vi.fn(async () => manifest),
+        estimate: vi.fn(async () => null),
+        getRetryFailedSummary: vi.fn(async () => null),
+        onProgress: vi.fn(() => () => {}),
+        onPublicationProgress: vi.fn((cb: any) => {
+          cbHolder.progress = cb;
+          return () => {};
+        }),
+        publishApproved: publishApprovedMock,
+        getPublicationHistory: vi.fn(async () => []),
+        previewUndoLastPublish: vi.fn(async () => ({ targetOperation: null, blockedReasons: [] }))
+      },
+      config: {
+        verifySchemaReadiness: vi.fn(async () => ({
+          context: 'PRODUCTION_UI',
+          projectRef: 'swratbmclahjyekouned',
+          connected: true,
+          connectivityVerified: true,
+          compatible: true,
+          hasMigration009: true,
+          hasMigration010: true,
+          hasSourceOfferUniqueIndex: true,
+          hasConsumerView: true,
+          hasRequiredColumns: true,
+          missingDependencies: []
+        }))
+      }
+    };
+
+    render(<ProductMatchingReview batchId="batch-ui-flow" offers={[o1]} onBack={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Publish 1 Ready Offers/i }));
+    await screen.findByRole('dialog', { name: /Confirm Publication/i });
+    fireEvent.click(screen.getByRole('button', { name: /^Confirm & Publish$/i }));
+
+    expect(await screen.findByText(/Current Item: Nadec Fresh Milk 1L \(p\.4\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Stage: storage_staging/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total:/i)).toBeInTheDocument();
+
+    // Emit failed progress + unknown_outcome rejection -> publication panel shows ⚠ and NEVER ✓
+    cbHolder.progress?.({
+      batchId: 'batch-ui-flow',
+      stage: 'unknown_outcome',
+      statusText: 'PUBLICATION_OUTCOME_UNKNOWN: COMMIT ACK lost',
+      percent: 95,
+      outcomeClassification: 'unknown_outcome',
+      cleanupStatus: 'preserved_unknown_outcome'
+    });
+    cbHolder.reject?.(new Error('PUBLICATION_OUTCOME_UNKNOWN: COMMIT acknowledgment lost'));
+
+    expect(await screen.findByText(/Status: unknown_outcome/i)).toBeInTheDocument();
+    const progressHeading = screen.getByText('⚠').closest('strong');
+    expect(progressHeading?.textContent).not.toContain('✓');
   });
 });

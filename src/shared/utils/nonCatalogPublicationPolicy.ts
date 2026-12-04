@@ -833,9 +833,17 @@ export function assessOfferPublicationOutcome(params: {
     correctionReasons.push('V3 parent card is marked quarantined_do_not_publish and cannot enter consumer publication.')
   }
 
+  const hasValidTitleAndPriceForWarningPrune =
+    Boolean((offer.titleEn && offer.titleEn.trim().length >= 3) || (offer.titleAr && offer.titleAr.trim().length >= 3)) &&
+    typeof offer.promoPrice === 'number' &&
+    Number.isFinite(offer.promoPrice) &&
+    offer.promoPrice > 0
+  const filteredOfferWarnings = (Array.isArray(offer.warnings) ? offer.warnings : []).filter(
+    (w) => !(hasValidTitleAndPriceForWarningPrune && /MISSING_CRITICAL_IDENTITY_ATTRIBUTES/i.test(String(w)))
+  )
   const allSignalStrings = [
     ...knownConflictFlags,
-    ...(Array.isArray(offer.warnings) ? offer.warnings : []),
+    ...filteredOfferWarnings,
     ...(Array.isArray(offer.blockingErrors) ? offer.blockingErrors : []),
     ...(Array.isArray(canonical?.quality?.reason_codes) ? canonical.quality.reason_codes : [])
   ]
@@ -1320,11 +1328,31 @@ export function assessOfferPublicationOutcome(params: {
         quarantineReasons.length === 0))
 
   const isGeneralMerchandise =
-    itemDomain === 'electronics' || itemDomain === 'appliance' || itemDomain === 'other_non_grocery'
+    itemDomain === 'electronics' ||
+    itemDomain === 'appliance' ||
+    (itemDomain as string) === 'textiles_home' ||
+    itemDomain === 'other_non_grocery'
+  const hasNonGroceryBlockingIdentityConflict = Boolean(
+    hasProposalBrandConflict ||
+      proposal?.validationIssues?.some(
+        (i) =>
+          i.code === 'MISSING_PRODUCT_IDENTITY' ||
+          i.code === 'EVIDENCE_OVERLAY_ASSORTMENT' ||
+          i.code === 'MULTI_BRAND_ASSORTMENT' ||
+          i.code === 'AMBIGUOUS_UNSPECIFIED_MARINADE_OR_FLAVOR' ||
+          i.code === 'CONFLICTING_BRAND_EVIDENCE' ||
+          (!isExplicitAssortment && i.code === 'MULTI_OPTION_SLASH_TITLE')
+      )
+  )
+  const isHouseholdOrPersonalCareMerchandise =
+    (itemDomain === 'household' || itemDomain === 'personal_care') &&
+    !hasNonGroceryBlockingIdentityConflict &&
+    Number.isFinite(promoPrice) &&
+    promoPrice > 0 &&
+    quarantineReasons.length === 0
   const isSafeSizeOptional =
-    !hasUnresolvedProposalAmbiguity &&
-    !hasProposalBrandConflict &&
-    isGeneralMerchandise &&
+    !hasNonGroceryBlockingIdentityConflict &&
+    ((isGeneralMerchandise && !hasProposalBrandConflict) || isHouseholdOrPersonalCareMerchandise) &&
     Number.isFinite(promoPrice) &&
     promoPrice > 0 &&
     quarantineReasons.length === 0

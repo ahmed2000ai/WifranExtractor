@@ -22,6 +22,7 @@ interface CatalogMatchingWorkspaceProps {
   externalManifest?: MatchingRunManifest | null
   onManifestUpdated?: (manifest: MatchingRunManifest | null) => void
   onBatchUpdated?: () => Promise<void> | void
+  onInspectOffer?: (offer: UnifiedBatchOffer) => void
 }
 
 function formatDurationMs(ms: number): string {
@@ -37,7 +38,8 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
   targetDatabaseContext,
   externalManifest,
   onManifestUpdated,
-  onBatchUpdated
+  onBatchUpdated,
+  onInspectOffer
 }) => {
   const [manifest, setManifest] = useState<MatchingRunManifest | null>(externalManifest ?? null)
   const [retrySummary, setRetrySummary] = useState<RetryFailedPreflightSummary | null>(null)
@@ -51,6 +53,9 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
   const [elapsedTickMs, setElapsedTickMs] = useState<number>(0)
   const [reqElapsedTickMs, setReqElapsedTickMs] = useState<number>(0)
   const [controlFeedback, setControlFeedback] = useState<string | null>(null)
+  const [decisionFeedback, setDecisionFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null)
+  const [savingDecisionKey, setSavingDecisionKey] = useState<string | null>(null)
+  const [changingDecisionKeys, setChangingDecisionKeys] = useState<Record<string, boolean>>({})
   const [error, setError] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<'existing' | 'temporary' | 'unresolved' | 'cross_retailer'>('existing')
   const [inspectCropOffer, setInspectCropOffer] = useState<{
@@ -62,7 +67,15 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
     productThumbCropPath: string | null
     originalPageImagePath: string | null
   } | null>(null)
+  const [viewPageOffer, setViewPageOffer] = useState<{
+    title: string
+    retailer: string
+    sourceFileName: string
+    sourcePage: number
+    originalPageImagePath: string | null
+  } | null>(null)
   useEscapeToClose(Boolean(inspectCropOffer), () => setInspectCropOffer(null))
+  useEscapeToClose(Boolean(viewPageOffer), () => setViewPageOffer(null))
 
   useEffect(() => {
     if (externalManifest !== undefined) {
@@ -169,7 +182,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
     setRunStartClientMs(Date.now())
     setElapsedTickMs(0)
     setReqElapsedTickMs(0)
-    setProgressText('Resuming pending matching requests using Step 1 batch budget & $0.50 matching cap...')
+    setProgressText('Resuming pending matching requests under the fixed $2.50 per-leaflet AI limit...')
     setProgressPercent(5)
     try {
       const result = await window.wifranExtractor.matching.start({
@@ -198,7 +211,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
     setRunStartClientMs(Date.now())
     setElapsedTickMs(0)
     setReqElapsedTickMs(0)
-    setProgressText('Retrying failed/uncertain matching requests within batch overall & $0.50 matching cap...')
+    setProgressText('Retrying failed/uncertain matching requests under the fixed $2.50 per-leaflet AI limit...')
     setProgressPercent(5)
     try {
       const result = await window.wifranExtractor.matching.retryFailedOnly({
@@ -245,16 +258,42 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
     targetType?: 'catalog' | 'non_catalog'
     nonCatalogCategory?: NonCatalogEligibilityCategory | null
     operatorNotes?: string
+    label?: string
   }) => {
+    const key = params.batchOfferKey || params.temporaryId || 'decision'
+    setSavingDecisionKey(key)
+    setError(null)
+    setDecisionFeedback(null)
     try {
       const updated = await window.wifranExtractor.matching.saveDecision({
         batchId,
-        ...params
+        batchOfferKey: params.batchOfferKey,
+        temporaryId: params.temporaryId,
+        decision: params.decision,
+        linkedPermanentProductId: params.linkedPermanentProductId,
+        targetType: params.targetType,
+        nonCatalogCategory: params.nonCatalogCategory,
+        operatorNotes: params.operatorNotes
       })
       syncManifestState(updated)
+      setChangingDecisionKeys((prev) => ({ ...prev, [key]: false }))
+      const actionLabel =
+        params.decision === 'approved'
+          ? 'Approved and saved'
+          : params.decision === 'rejected'
+            ? 'Rejected and saved'
+            : 'Updated and saved'
+      setDecisionFeedback({
+        kind: 'success',
+        message: `✓ ${actionLabel}${params.label ? `: ${params.label}` : '.'}`
+      })
       await onBatchUpdated?.()
     } catch (err: any) {
-      setError(`Failed to save decision: ${err?.message || String(err)}`)
+      const msg = `Failed to save decision: ${err?.message || String(err)}`
+      setError(msg)
+      setDecisionFeedback({ kind: 'error', message: msg })
+    } finally {
+      setSavingDecisionKey(null)
     }
   }
 
@@ -270,6 +309,118 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
   const getLocalImageUrl = (filePath?: string | null) => {
     if (!filePath) return null
     return `local-file://get?path=${encodeURIComponent(filePath)}`
+  }
+
+  const openCropModalForOffer = (offer?: UnifiedBatchOffer | null, fallbackPage?: number, fallbackKey?: string) => {
+    setInspectCropOffer({
+      title: offer?.titleEn || offer?.titleAr || fallbackKey || 'Offer Crop',
+      retailer: offer?.supermarketName || 'Unknown Retailer',
+      sourcePage: offer?.sourcePage ?? fallbackPage ?? 0,
+      sourceOfferId: offer?.sourceOfferId || fallbackKey || '',
+      offerCardCropPath: offer?.offerCardCropPath || null,
+      productThumbCropPath: offer?.productThumbCropPath || null,
+      originalPageImagePath: offer?.originalPageImagePath || null
+    })
+  }
+
+  const openViewPageForOffer = (offer?: UnifiedBatchOffer | null, fallbackPage?: number, fallbackKey?: string) => {
+    setViewPageOffer({
+      title: offer?.titleEn || offer?.titleAr || fallbackKey || 'Leaflet Page',
+      retailer: offer?.supermarketName || 'Unknown Retailer',
+      sourceFileName: offer?.sourceFileName || 'Unknown leaflet PDF',
+      sourcePage: offer?.sourcePage ?? fallbackPage ?? 0,
+      originalPageImagePath: offer?.originalPageImagePath || null
+    })
+  }
+
+  const renderOfferEvidence = (
+    offer: UnifiedBatchOffer | undefined,
+    fallbackKey: string,
+    fallbackPage?: number | null
+  ) => {
+    const thumbUrl = getLocalImageUrl(offer?.productThumbCropPath || null)
+    const cardUrl = getLocalImageUrl(offer?.offerCardCropPath || null)
+    const pageNum = offer?.sourcePage ?? fallbackPage ?? null
+    const sizeText =
+      offer?.each_size_value != null && offer?.each_size_unit
+        ? `${offer.each_size_value} ${offer.each_size_unit}`
+        : offer?.sizeOrWeight || '—'
+    const packText = offer?.inner_pack_count != null ? `Pack ${offer.inner_pack_count}` : 'Pack —'
+    return (
+      <div className="flex items-start gap-2.5">
+        <div className="flex items-center gap-1.5 shrink-0">
+          {thumbUrl ? (
+            <img
+              src={thumbUrl}
+              alt={offer?.titleEn || offer?.titleAr || 'Product crop'}
+              className="w-12 h-12 object-contain bg-slate-950 rounded border border-slate-800"
+            />
+          ) : (
+            <div className="w-12 h-12 flex items-center justify-center bg-slate-950 rounded border border-slate-800 text-[9px] text-slate-600 text-center px-1">
+              No crop
+            </div>
+          )}
+          {cardUrl && (
+            <button
+              type="button"
+              onClick={() => openCropModalForOffer(offer, pageNum ?? undefined, fallbackKey)}
+              title="Expand offer-card crop"
+              className="group relative w-12 h-12 rounded border border-slate-700 hover:border-indigo-500 overflow-hidden bg-slate-950 shrink-0"
+            >
+              <img src={cardUrl} alt="Offer card crop" className="w-full h-full object-contain" />
+              <span className="absolute inset-x-0 bottom-0 bg-black/75 text-[8px] text-slate-200 text-center leading-tight py-0.5">
+                Card
+              </span>
+            </button>
+          )}
+        </div>
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="text-xs font-bold text-white truncate" title={offer?.titleAr || ''}>
+            {offer?.titleAr || '—'}
+          </div>
+          <div className="text-[11px] text-slate-300 truncate" title={offer?.titleEn || ''}>
+            {offer?.titleEn || '—'}
+          </div>
+          <div className="text-[10px] text-amber-300 flex flex-wrap gap-x-1.5 gap-y-0.5">
+            <span>Brand: {offer?.brand || '—'}</span>
+            {offer?.variantOrFlavor && <span>• Variant: {offer.variantOrFlavor}</span>}
+            <span>• {sizeText}</span>
+            <span>• {packText}</span>
+            <span>• Promo: {offer?.promoPrice != null ? `${offer.promoPrice} SAR` : '—'}</span>
+          </div>
+          <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span>
+              {offer?.supermarketName || '—'} • {offer?.sourceFileName || '—'}
+            </span>
+            <span className="font-mono text-sky-300 font-semibold">
+              {pageNum != null ? `p.${pageNum}` : 'p.—'}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+            <button
+              type="button"
+              onClick={() => openViewPageForOffer(offer, pageNum ?? undefined, fallbackKey)}
+              className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700"
+            >
+              View Leaflet Page
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (offer && onInspectOffer) {
+                  onInspectOffer(offer)
+                } else {
+                  openCropModalForOffer(offer, pageNum ?? undefined, fallbackKey)
+                }
+              }}
+              className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+            >
+              Inspect
+            </button>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   const proposals = manifest ? Object.values(manifest.proposals) : []
@@ -420,7 +571,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
             )}
           </div>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Automatic matching runs directly under your Step 1 Overall Cap &amp; $0.50 Matching Sub-Cap. Commercially safe non-catalog offers do not require per-item approval clicks.
+            Automatic matching shares each leaflet&apos;s fixed $2.50 cumulative AI allowance. Commercially safe non-catalog offers do not require per-item approval clicks.
           </p>
         </div>
 
@@ -465,6 +616,18 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
       {controlFeedback && (
         <div className="p-2.5 bg-amber-950/50 border border-amber-800 rounded-lg text-amber-200 text-xs">
           {controlFeedback}
+        </div>
+      )}
+
+      {decisionFeedback && (
+        <div
+          className={`p-2.5 rounded-lg border text-xs font-medium ${
+            decisionFeedback.kind === 'success'
+              ? 'bg-emerald-950/60 border-emerald-700 text-emerald-200'
+              : 'bg-rose-950/60 border-rose-800 text-rose-200'
+          }`}
+        >
+          {decisionFeedback.message}
         </div>
       )}
 
@@ -638,45 +801,142 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                 existingMatches.map((p) => {
                   const offer = offers.find((o) => o.batchOfferKey === p.batchOfferKey)
                   const cand = p.matchedProduct
+                  const candSizeText =
+                    cand?.sizeValue != null && cand?.sizeUnit ? `${cand.sizeValue} ${cand.sizeUnit}` : '—'
+                  const candPackText = cand?.packCount != null ? `Pack ${cand.packCount}` : 'Pack —'
+                  const isSaving = savingDecisionKey === p.batchOfferKey
+                  const isChanging = Boolean(changingDecisionKeys[p.batchOfferKey])
+                  const matchLabel = `${cand?.nameEn || cand?.nameAr || `Product #${p.matchedProductId}`} (#${p.matchedProductId})`
                   return (
                     <div
                       key={p.batchOfferKey}
-                      className="p-3 bg-slate-900 border border-slate-800 rounded-lg flex flex-wrap items-center justify-between gap-3"
+                      className="p-3 bg-slate-900 border border-slate-800 rounded-lg grid grid-cols-1 lg:grid-cols-[1fr_1fr_auto] gap-3 items-start"
                     >
-                      <div className="flex-1 min-w-[220px]">
-                        <div className="text-xs font-bold text-white">{offer?.titleAr || offer?.titleEn}</div>
-                        <div className="text-[11px] text-slate-400">{offer?.titleEn}</div>
-                        <div className="text-[10px] text-amber-300 mt-0.5">
-                          {offer?.brand || 'No brand'} • {offer?.each_size_value} {offer?.each_size_unit} • {offer?.supermarketName}
+                      <div className="min-w-0">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1.5">
+                          Extracted Offer
+                        </div>
+                        {renderOfferEvidence(offer, p.batchOfferKey, p.sourcePage)}
+                      </div>
+
+                      <div className="min-w-0 lg:border-l border-slate-800 lg:pl-3">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mb-1.5">
+                          Existing Catalog Product
+                        </div>
+                        <div className="flex items-start gap-2.5">
+                          {cand?.imageUrl ? (
+                            <img
+                              src={cand.imageUrl}
+                              alt={cand.nameEn || cand.nameAr || 'Catalog product'}
+                              className="w-12 h-12 object-contain bg-slate-950 rounded border border-slate-800 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-12 h-12 flex items-center justify-center bg-slate-950 rounded border border-slate-800 text-[9px] text-slate-600 text-center px-1 shrink-0">
+                              No image
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="text-xs font-bold text-cyan-300 truncate">
+                              {cand?.nameAr || '—'}
+                            </div>
+                            <div className="text-[11px] text-white font-semibold truncate">
+                              {cand?.nameEn || `Product #${p.matchedProductId}`}
+                            </div>
+                            <div className="text-[10px] text-slate-300 flex flex-wrap gap-x-1.5 gap-y-0.5">
+                              <span>Brand: {cand?.brand || '—'}</span>
+                              {cand?.variant && <span>• Variant: {cand.variant}</span>}
+                              <span>• {candSizeText}</span>
+                              <span>• {candPackText}</span>
+                            </div>
+                            <div className="text-[10px] flex flex-wrap items-center gap-1.5 pt-0.5">
+                              <span className="font-mono px-1.5 py-0.5 bg-cyan-950/70 border border-cyan-800/70 text-cyan-300 rounded">
+                                #{p.matchedProductId}
+                              </span>
+                              <span className="text-emerald-400 font-medium">
+                                {p.matchMethod} ({p.confidence})
+                              </span>
+                            </div>
+                          </div>
                         </div>
                       </div>
-                      <div className="flex-1 min-w-[200px] border-l border-slate-800 pl-3">
-                        <div className="text-xs font-bold text-cyan-300">
-                          {cand?.nameEn || cand?.nameAr || `Product #${p.matchedProductId}`} (#{p.matchedProductId})
-                        </div>
-                        <div className="text-[10px] text-emerald-400">
-                          {p.matchMethod} ({p.confidence})
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleDecision({ batchOfferKey: p.batchOfferKey, decision: 'approved' })}
-                          className={`px-2.5 py-1 text-[11px] font-semibold rounded ${
-                            p.operatorDecision === 'approved' ? 'bg-emerald-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
-                          }`}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDecision({ batchOfferKey: p.batchOfferKey, decision: 'rejected' })}
-                          className={`px-2.5 py-1 text-[11px] font-semibold rounded ${
-                            p.operatorDecision === 'rejected' ? 'bg-rose-700 text-white' : 'bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-300'
-                          }`}
-                        >
-                          Reject
-                        </button>
+
+                      <div className="flex flex-col items-end gap-1.5 shrink-0">
+                        {p.operatorDecision === 'approved' && !isChanging ? (
+                          <>
+                            <span className="px-2.5 py-1 text-[11px] font-semibold rounded bg-emerald-950/80 border border-emerald-700 text-emerald-300">
+                              ✓ Approved
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isSaving}
+                              onClick={() =>
+                                setChangingDecisionKeys((prev) => ({ ...prev, [p.batchOfferKey]: true }))
+                              }
+                              className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+                            >
+                              Change Decision
+                            </button>
+                          </>
+                        ) : p.operatorDecision === 'rejected' && !isChanging ? (
+                          <>
+                            <span className="px-2.5 py-1 text-[11px] font-semibold rounded bg-rose-950/80 border border-rose-700 text-rose-300">
+                              ✕ Rejected
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isSaving}
+                              onClick={() =>
+                                setChangingDecisionKeys((prev) => ({ ...prev, [p.batchOfferKey]: true }))
+                              }
+                              className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+                            >
+                              Change Decision
+                            </button>
+                          </>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isSaving}
+                              onClick={() =>
+                                void handleDecision({
+                                  batchOfferKey: p.batchOfferKey,
+                                  decision: 'approved',
+                                  linkedPermanentProductId: p.matchedProductId || undefined,
+                                  label: matchLabel
+                                })
+                              }
+                              className="px-2.5 py-1 text-[11px] font-semibold rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white"
+                            >
+                              {isSaving ? 'Saving...' : 'Approve'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSaving}
+                              onClick={() =>
+                                void handleDecision({
+                                  batchOfferKey: p.batchOfferKey,
+                                  decision: 'rejected',
+                                  label: matchLabel
+                                })
+                              }
+                              className="px-2.5 py-1 text-[11px] font-semibold rounded bg-slate-800 hover:bg-rose-950 hover:text-rose-300 disabled:opacity-40 text-slate-300"
+                            >
+                              Reject
+                            </button>
+                            {isChanging && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setChangingDecisionKeys((prev) => ({ ...prev, [p.batchOfferKey]: false }))
+                                }
+                                className="px-2 py-1 text-[10px] font-semibold rounded bg-slate-900 hover:bg-slate-800 text-slate-400"
+                              >
+                                Cancel
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                   )
@@ -691,7 +951,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                 <p className="text-xs text-slate-500 italic py-4 text-center">No new provisional product groups identified.</p>
               ) : (
                 temporaryGroups.map((grp) => (
-                  <div key={grp.temporaryId} className="p-3 bg-slate-900 border border-indigo-950 rounded-lg space-y-2">
+                  <div key={grp.temporaryId} className="p-3 bg-slate-900 border border-indigo-950 rounded-lg space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <span className="font-mono text-[11px] px-2 py-0.5 bg-indigo-950 border border-indigo-800 text-indigo-300 rounded font-semibold">
@@ -703,7 +963,13 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => void handleDecision({ temporaryId: grp.temporaryId, decision: 'approved' })}
+                          onClick={() =>
+                            void handleDecision({
+                              temporaryId: grp.temporaryId,
+                              decision: 'approved',
+                              label: grp.productNameEn || grp.temporaryId
+                            })
+                          }
                           className={`px-2.5 py-1 text-[11px] font-semibold rounded ${
                             grp.operatorDecision === 'approved' ? 'bg-emerald-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                           }`}
@@ -712,7 +978,13 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleDecision({ temporaryId: grp.temporaryId, decision: 'rejected' })}
+                          onClick={() =>
+                            void handleDecision({
+                              temporaryId: grp.temporaryId,
+                              decision: 'rejected',
+                              label: grp.productNameEn || grp.temporaryId
+                            })
+                          }
                           className="px-2.5 py-1 text-[11px] font-semibold rounded bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-400"
                         >
                           Reject
@@ -721,6 +993,16 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                     </div>
                     <div className="text-[11px] text-slate-400">
                       {grp.eachSizeValue || 'N/A'} {grp.eachSizeUnit || ''} (Pack {grp.innerPackCount || 1}) • {grp.retailers.join(', ') || 'N/A'} • {grp.sourceOfferKeys.length} offer(s)
+                    </div>
+                    <div className="space-y-2 pt-1 border-t border-slate-800/80">
+                      {grp.sourceOfferKeys.map((offerKey) => {
+                        const memberOffer = offers.find((o) => o.batchOfferKey === offerKey)
+                        return (
+                          <div key={offerKey} className="p-2 bg-slate-950/70 border border-slate-800/80 rounded">
+                            {renderOfferEvidence(memberOffer, offerKey, memberOffer?.sourcePage)}
+                          </div>
+                        )
+                      })}
                     </div>
                   </div>
                 ))
@@ -747,8 +1029,8 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                       key={p.batchOfferKey}
                       className="p-3 bg-slate-900 border border-amber-950 rounded-lg flex items-start justify-between gap-3 flex-wrap"
                     >
-                      <div className="space-y-1 flex-1 min-w-[240px]">
-                        <div className="text-xs font-bold text-white">{offer?.titleEn || offer?.titleAr || p.batchOfferKey}</div>
+                      <div className="space-y-1.5 flex-1 min-w-[260px]">
+                        {renderOfferEvidence(offer, p.batchOfferKey, p.sourcePage)}
                         <div className="text-[11px] text-slate-300">
                           Identity: <span className="font-mono text-amber-300">{assessment.catalogMatchStatus}</span> • {assessment.unresolvedReason}
                         </div>
@@ -775,7 +1057,8 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                                 batchOfferKey: p.batchOfferKey,
                                 decision: 'approved',
                                 targetType: 'non_catalog',
-                                nonCatalogCategory: assessment.category
+                                nonCatalogCategory: assessment.category,
+                                label: offer?.titleEn || offer?.titleAr || p.batchOfferKey
                               })
                             }
                             className={`px-2.5 py-1 text-[10px] rounded font-semibold ${
@@ -794,7 +1077,8 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                               batchOfferKey: p.batchOfferKey,
                               decision: 'rejected',
                               targetType: 'non_catalog',
-                              nonCatalogCategory: assessment.category
+                              nonCatalogCategory: assessment.category,
+                              label: offer?.titleEn || offer?.titleAr || p.batchOfferKey
                             })
                           }
                           className="px-2.5 py-1 text-[10px] rounded font-semibold bg-slate-800 hover:bg-rose-950 hover:text-rose-300 text-slate-300"
@@ -848,6 +1132,32 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
                 />
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {viewPageOffer && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4" onClick={() => setViewPageOffer(null)}>
+          <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 max-w-4xl w-full space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+              <div className="text-xs font-bold text-white">
+                {viewPageOffer.retailer} • {viewPageOffer.sourceFileName} • p.{viewPageOffer.sourcePage} — {viewPageOffer.title}
+              </div>
+              <button type="button" onClick={() => setViewPageOffer(null)} className="text-xs text-slate-400 hover:text-white">
+                ✕ Close
+              </button>
+            </div>
+            {getLocalImageUrl(viewPageOffer.originalPageImagePath) ? (
+              <img
+                src={getLocalImageUrl(viewPageOffer.originalPageImagePath)!}
+                alt={`Leaflet Page ${viewPageOffer.sourcePage}`}
+                className="max-h-[75vh] object-contain bg-slate-950 rounded border border-slate-800 mx-auto"
+              />
+            ) : (
+              <div className="py-12 text-center text-xs text-slate-500 italic">
+                Original rendered page unavailable for p.{viewPageOffer.sourcePage}.
+              </div>
+            )}
           </div>
         </div>
       )}

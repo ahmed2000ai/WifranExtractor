@@ -605,6 +605,134 @@ export async function recordJournalMutation(params: {
   return effectiveSeq + 1
 }
 
+export interface BatchJournalMutationEntry {
+  tableName: string
+  recordPk: string | number
+  mutationType: 'insert' | 'update' | 'delete'
+  preState: Record<string, any> | null
+  postState: Record<string, any> | null
+  reusedExisting?: boolean
+  metadata?: Record<string, any>
+}
+
+export async function recordJournalMutationsBatch(params: {
+  client: SqlQueryable
+  publishOperationId: string
+  sequenceNo: number
+  hasSchemaVersionCol?: boolean
+  skipSequenceLookup?: boolean
+  entries: BatchJournalMutationEntry[]
+}): Promise<number> {
+  if (!params.entries || params.entries.length === 0) {
+    return params.sequenceNo
+  }
+
+  let effectiveSeq = params.sequenceNo
+  if (!params.skipSequenceLookup) {
+    const seqRes = await params.client.query<{ next_seq: number }>(
+      `SELECT GREATEST($2::integer, COALESCE(MAX(sequence_no), 0) + 1)::integer AS next_seq
+       FROM public.publication_journal_mutations
+       WHERE publish_operation_id = $1`,
+      [params.publishOperationId, params.sequenceNo]
+    )
+    effectiveSeq = Number(seqRes.rows[0]?.next_seq || params.sequenceNo)
+  }
+
+  let hasSchemaVersionCol = params.hasSchemaVersionCol
+  if (typeof hasSchemaVersionCol !== 'boolean') {
+    const hasSchemaVerRes = await params.client
+      .query<{ has_col: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = 'publication_journal_mutations' AND column_name = 'journal_schema_version'
+         ) AS has_col`
+      )
+      .catch(() => ({ rows: [{ has_col: false }] }))
+    hasSchemaVersionCol = Boolean(hasSchemaVerRes.rows[0]?.has_col)
+  }
+
+  const CHUNK_SIZE = 250
+  for (let i = 0; i < params.entries.length; i += CHUNK_SIZE) {
+    const chunk = params.entries.slice(i, i + CHUNK_SIZE)
+    const seqs: number[] = []
+    const tables: string[] = []
+    const pks: string[] = []
+    const mutTypes: string[] = []
+    const preStates: Array<string | null> = []
+    const postStates: Array<string | null> = []
+    const postHashes: Array<string | null> = []
+    const reusedFlags: boolean[] = []
+    const metadatas: string[] = []
+
+    for (const entry of chunk) {
+      seqs.push(effectiveSeq++)
+      tables.push(entry.tableName)
+      pks.push(String(entry.recordPk))
+      mutTypes.push(entry.mutationType)
+      preStates.push(entry.preState ? JSON.stringify(entry.preState) : null)
+      postStates.push(entry.postState ? JSON.stringify(entry.postState) : null)
+      postHashes.push(computeRowStateHash(entry.postState))
+      reusedFlags.push(Boolean(entry.reusedExisting))
+      metadatas.push(JSON.stringify(entry.metadata || {}))
+    }
+
+    await params.client.query(
+      `INSERT INTO public.publication_journal_mutations (
+        publish_operation_id,
+        sequence_no,
+        table_schema,
+        table_name,
+        record_pk,
+        mutation_type,
+        capture_source,
+        pre_state,
+        post_state,
+        post_state_hash,
+        reused_existing,
+        metadata${hasSchemaVersionCol ? ', journal_schema_version' : ''}
+      )
+      SELECT
+        $1::uuid,
+        u.seq,
+        'public',
+        u.tbl,
+        u.pk,
+        u.mtype,
+        'application_tx',
+        u.pre_st,
+        u.post_st,
+        u.post_hash,
+        u.reused,
+        u.meta${hasSchemaVersionCol ? ", 'wifran.journal/2.0'" : ''}
+      FROM UNNEST(
+        $2::integer[],
+        $3::text[],
+        $4::text[],
+        $5::text[],
+        $6::jsonb[],
+        $7::jsonb[],
+        $8::text[],
+        $9::boolean[],
+        $10::jsonb[]
+      ) AS u(seq, tbl, pk, mtype, pre_st, post_st, post_hash, reused, meta)`,
+      [
+        params.publishOperationId,
+        seqs,
+        tables,
+        pks,
+        mutTypes,
+        preStates,
+        postStates,
+        postHashes,
+        reusedFlags,
+        metadatas
+      ]
+    )
+  }
+
+  return effectiveSeq
+}
+
 export async function listPublicationHistory(params: {
   client: SqlQueryable
   limit?: number

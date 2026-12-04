@@ -304,7 +304,7 @@ export class ExtractionPreflightService {
       totalPayablePages += l.payablePages.length;
     });
 
-    // 5. Calculate final payable-page count and spending cap
+    // 5. Calculate informational estimates under fixed $2.50 per-leaflet policy
     const costEstimate = estimateBatchApiCost({
       targetPageCount: totalPayablePages,
       extractionPipelineMode: pipelineMode,
@@ -312,38 +312,20 @@ export class ExtractionPreflightService {
       tier
     });
 
-    const approvedMaxBudgetUsd =
-      typeof input.approvedMaxBudgetUsd === 'number' &&
-      Number.isFinite(input.approvedMaxBudgetUsd) &&
-      input.approvedMaxBudgetUsd > 0
-        ? Number(input.approvedMaxBudgetUsd.toFixed(4))
-        : costEstimate.maxAuthorizedTotalCapUsd;
-
-    // 6. Operator authorization check
-    let requiresOperatorReauthorization = false;
-    let reauthorizationReason: string | undefined;
-
-    if (
-      totalPayablePages > 0 &&
-      typeof input.approvedMaxBudgetUsd === 'number' &&
-      input.approvedMaxBudgetUsd < costEstimate.totalEstimatedLowUsd
-    ) {
-      requiresOperatorReauthorization = true;
-      reauthorizationReason = `Approved spending cap ($${input.approvedMaxBudgetUsd.toFixed(4)}) is below minimum expected payable cost ($${costEstimate.totalEstimatedLowUsd.toFixed(4)}).`;
-    }
+    const fixedBatchInfoCapUsd = Number((preflightLeaflets.length * 2.5).toFixed(2));
 
     return {
       ok: true,
-      canExecute: !requiresOperatorReauthorization,
-      requiresOperatorReauthorization,
-      reauthorizationReason,
+      canExecute: true,
+      requiresOperatorReauthorization: false,
+      reauthorizationReason: undefined,
       totalSelectedPages,
       totalReusablePages,
       totalPayablePages,
       estimatedCostLowUsd: costEstimate.totalEstimatedLowUsd,
       estimatedCostHighUsd: costEstimate.totalEstimatedHighUsd,
-      maxAuthorizedCapUsd: costEstimate.maxAuthorizedTotalCapUsd,
-      approvedMaxBudgetUsd,
+      maxAuthorizedCapUsd: fixedBatchInfoCapUsd,
+      approvedMaxBudgetUsd: fixedBatchInfoCapUsd,
       renderDpi,
       modelId,
       tier,

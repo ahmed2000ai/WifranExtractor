@@ -144,18 +144,6 @@ export function ImportPage({ resetTrigger }: ImportPageProps = {}): JSX.Element 
         return
       }
 
-      if (preflight.requiresOperatorReauthorization) {
-        const confirmAuth = window.confirm(
-          `Scope/Budget Update:\n${preflight.reauthorizationReason}\n\nProceed with spending cap $${preflight.maxAuthorizedCapUsd.toFixed(4)} USD?`
-        )
-        if (!confirmAuth) {
-          if (extractionAttemptTokenRef.current === attemptToken) {
-            setIsBatchExtracting(false)
-          }
-          return
-        }
-      }
-
       const manifest = await window.wifranExtractor.batch.create({
         files: evaluated.map(({ file: f, evalSel }) => ({
           path: f.path,

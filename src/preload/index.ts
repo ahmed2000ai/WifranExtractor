@@ -285,6 +285,15 @@ const api = {
     clearActiveSession: (): Promise<any> => ipcRenderer.invoke('batch:clearActiveSession'),
     split: (input: { sourceBatchId: string; selectedLeafletIds: string[] }): Promise<any> =>
       ipcRenderer.invoke('batch:split', input),
+    reconcileSplitPair: (input: {
+      parentBatchId: string;
+      childBatchId: string;
+      transferredLeafletIds?: string[];
+    }): Promise<any> => ipcRenderer.invoke('batch:reconcileSplitPair', input),
+    runDeterministicBatchRecovery: (input: {
+      batchId: string;
+      targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+    }): Promise<any> => ipcRenderer.invoke('batch:runDeterministicBatchRecovery', input),
     getTrace: (batchId: string, limit?: number): Promise<any[]> =>
       ipcRenderer.invoke('batch:getTrace', batchId, limit),
     exportTrace: (batchId: string, format?: 'json' | 'jsonl'): Promise<string> =>
