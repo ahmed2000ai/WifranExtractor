@@ -18,6 +18,7 @@ export type CanonicalUnitCode =
   | 'piece'
   | 'pack'
   | 'box'
+  | 'tray'
   | 'diaper'
   | 'wash'
   | 'capsule'
@@ -33,6 +34,7 @@ const SUPPORTED_CANONICAL_UNITS = new Set<CanonicalUnitCode>([
   'piece',
   'pack',
   'box',
+  'tray',
   'diaper',
   'wash',
   'capsule',
@@ -81,13 +83,18 @@ const UNIT_ALIAS_MAP: Record<string, CanonicalUnitCode> = {
   قطعة: 'piece',
   pack: 'pack',
   packs: 'pack',
+  pk: 'pack',
   عبوة: 'pack',
   باكيت: 'pack',
   box: 'box',
   boxes: 'box',
   carton: 'box',
+  cartons: 'box',
   كرتون: 'box',
   علبة: 'box',
+  tray: 'tray',
+  trays: 'tray',
+  طبق: 'tray',
   diaper: 'diaper',
   diapers: 'diaper',
   حفاضة: 'diaper',
@@ -114,6 +121,7 @@ const DISCRETE_COUNT_DENOMINATOR_UNITS = new Set<CanonicalUnitCode>([
   'piece',
   'pack',
   'box',
+  'tray',
   'diaper',
   'wash',
   'capsule',
@@ -121,6 +129,134 @@ const DISCRETE_COUNT_DENOMINATOR_UNITS = new Set<CanonicalUnitCode>([
   'sheet',
   'roll'
 ])
+
+export type LoyaltyRequirementState = 'required' | 'not_required' | 'unknown'
+
+export interface NormalizedLoyaltyEligibility {
+  loyaltyRequirement: LoyaltyRequirementState
+  /**
+   * Authoritative offer-level value written to nullable offers.loyalty_requirement:
+   * - null: no explicit offer-level statement -> inherits offer_sources.default_loyalty_requirement
+   * - 'unknown': explicitly uncertain or conflicting offer-level evidence -> stays 'unknown'
+   * - 'required' | 'not_required': explicit offer-level override
+   */
+  offerLoyaltyRequirement: LoyaltyRequirementState | null
+  isLoyaltyRequired: boolean
+  loyaltyProgramName: string | null
+  verifiedNonMemberPrice: number | null
+}
+
+const LOYALTY_KEYWORD_REGEX =
+  /\b(?:iktissab|share|myclub|panda\s*plus|tamimi\s*rewards?|loyalty|member(?:s)?\s*(?:price|only)|club\s*card)\b|اكتساب|إكتساب|بطاقة\s*(?:الولاء|العائلة|شير|العضوية)|للأعضاء|أعضاء/i
+
+/**
+ * Resolves 3-state loyalty eligibility (`required` | `not_required` | `unknown`)
+ * deterministically from explicit evidence without defaulting unknown -> not_required,
+ * while distinguishing missing offer-level data (`offerLoyaltyRequirement: null`)
+ * from explicitly uncertain or conflicting offer evidence (`'unknown'`).
+ */
+export function normalizeLoyaltyEligibility(offer: Record<string, any>): NormalizedLoyaltyEligibility {
+  const canonical = (offer.canonical || {}) as Record<string, any>
+  const rawReq = String(
+    offer.loyalty_requirement ??
+      offer.loyaltyRequirement ??
+      canonical?.eligibility?.loyalty?.requirement ??
+      ''
+  )
+    .trim()
+    .toLowerCase()
+
+  const rawProgram =
+    offer.loyalty_program_name ??
+    offer.loyaltyProgramName ??
+    offer.canonical?.price_terms?.loyalty_program_name ??
+    offer.canonical?.reconciled_v3?.quantity_and_promo?.loyalty_program_name ??
+    offer.canonical?.reconciled_v3?.source_card?.loyalty_program_name ??
+    offer.canonical?.eligibility?.loyalty?.program_id ??
+    null
+  const loyaltyProgramName =
+    typeof rawProgram === 'string' && rawProgram.trim() ? rawProgram.trim() : null
+
+  const explicitFlag =
+    offer.loyalty_required ??
+    offer.is_loyalty_required ??
+    offer.canonical?.price_terms?.loyalty_required ??
+    offer.canonical?.reconciled_v3?.quantity_and_promo?.loyalty_required ??
+    offer.canonical?.reconciled_v3?.source_card?.is_loyalty_page ??
+    null
+
+  const combinedText = [
+    offer.promoNotes,
+    offer.promo_notes,
+    offer.condition_text,
+    offer.canonical?.promotion?.condition_text,
+    offer.canonical?.price_terms?.promo_conditions
+  ]
+    .filter(Boolean)
+    .join(' ')
+
+  const rawNonMember =
+    offer.verified_non_member_price ??
+    offer.verifiedNonMemberPrice ??
+    offer.canonical?.price_terms?.verified_current_non_member_price ??
+    null
+  const parsedNonMember =
+    rawNonMember != null && Number.isFinite(Number(rawNonMember)) && Number(rawNonMember) > 0
+      ? Number(Number(rawNonMember).toFixed(2))
+      : null
+
+  const hasPositiveLoyaltyEvidence =
+    rawReq === 'required' ||
+    explicitFlag === true ||
+    offer.promotion_mechanic === 'loyalty_required' ||
+    offer.promotion_mechanic === 'loyalty_price' ||
+    Boolean(loyaltyProgramName) ||
+    LOYALTY_KEYWORD_REGEX.test(combinedText)
+
+  const hasNegativeLoyaltyEvidence = rawReq === 'not_required' || explicitFlag === false
+  const hasExplicitUncertainty =
+    rawReq === 'unknown' ||
+    /\b(?:may\s+require|possibly\s+loyalty)\b/i.test(combinedText) ||
+    (hasPositiveLoyaltyEvidence && hasNegativeLoyaltyEvidence)
+
+  if (hasExplicitUncertainty) {
+    return {
+      loyaltyRequirement: 'unknown',
+      offerLoyaltyRequirement: 'unknown',
+      isLoyaltyRequired: false,
+      loyaltyProgramName,
+      verifiedNonMemberPrice: null
+    }
+  }
+
+  if (hasPositiveLoyaltyEvidence) {
+    return {
+      loyaltyRequirement: 'required',
+      offerLoyaltyRequirement: 'required',
+      isLoyaltyRequired: true,
+      loyaltyProgramName,
+      verifiedNonMemberPrice: parsedNonMember
+    }
+  }
+
+  if (hasNegativeLoyaltyEvidence) {
+    return {
+      loyaltyRequirement: 'not_required',
+      offerLoyaltyRequirement: 'not_required',
+      isLoyaltyRequired: false,
+      loyaltyProgramName: null,
+      verifiedNonMemberPrice: null
+    }
+  }
+
+  return {
+    loyaltyRequirement: 'unknown',
+    offerLoyaltyRequirement: null,
+    isLoyaltyRequired: false,
+    loyaltyProgramName: null,
+    verifiedNonMemberPrice: null
+  }
+}
 
 const NON_COMPARABLE_LENGTH_UNIT_ALIAS_MAP: Record<string, string> = {
   m: 'm',
@@ -484,6 +620,72 @@ function toDimensionBase(value: number, unit: CanonicalUnitCode): { dim: 'mass' 
   return null
 }
 
+export function resolveDuplicateDiscreteCountSemantics(params: {
+  eachVal: number | null
+  eachUnit: CanonicalUnitCode | null
+  packCount: number | null
+  totalVal: number | null
+  totalUnit: CanonicalUnitCode | null
+  rawText: string
+}): {
+  mode: 'normal' | 'single_pack_deduplicated' | 'explicit_nested_multipack' | 'ambiguous_suppress'
+  effectiveUnitsPerRetailPack: number | null
+} {
+  const { eachVal, eachUnit, packCount, totalVal, totalUnit, rawText } = params
+  if (
+    eachVal == null ||
+    eachVal <= 1 ||
+    !eachUnit ||
+    !DISCRETE_COUNT_DENOMINATOR_UNITS.has(eachUnit) ||
+    packCount == null ||
+    packCount <= 1 ||
+    eachVal !== packCount
+  ) {
+    return { mode: 'normal', effectiveUnitsPerRetailPack: null }
+  }
+
+  const normalizedRaw = normalizeArabicDigitsForMath(rawText || '').toLowerCase()
+  const nestedRegex = new RegExp(`\\b${eachVal}\\s*[x×*]\\s*${eachVal}\\b`, 'i')
+  if (nestedRegex.test(normalizedRaw)) {
+    return {
+      mode: 'explicit_nested_multipack',
+      effectiveUnitsPerRetailPack: eachVal * packCount
+    }
+  }
+
+  const anyMultiFactorRegex = /\b\d+\s*[x×*]\s*\d+\b/i
+  if (totalVal != null && totalUnit === eachUnit) {
+    if (Math.abs(totalVal - eachVal) <= 0.01) {
+      return {
+        mode: 'single_pack_deduplicated',
+        effectiveUnitsPerRetailPack: eachVal
+      }
+    }
+    if (Math.abs(totalVal - eachVal * packCount) <= 0.01 && anyMultiFactorRegex.test(normalizedRaw)) {
+      return {
+        mode: 'explicit_nested_multipack',
+        effectiveUnitsPerRetailPack: totalVal
+      }
+    }
+    return { mode: 'ambiguous_suppress', effectiveUnitsPerRetailPack: null }
+  }
+
+  // If explicit single-pack count wording exists without an N x N multiplier, treat equal numbers as single N-piece pack
+  const singlePackRegex = new RegExp(
+    `\\b${eachVal}\\s*(?:pcs?|pieces?|packs?|eggs?|sheets?|rolls?|diapers?|capsules?|حبة|حبات|قطع|قطعة|بيضة|بيض|منديل|رول|لفة|حفاضة)\\b`,
+    'i'
+  )
+  if (!anyMultiFactorRegex.test(normalizedRaw) && singlePackRegex.test(normalizedRaw)) {
+    return {
+      mode: 'single_pack_deduplicated',
+      effectiveUnitsPerRetailPack: eachVal
+    }
+  }
+
+  // Equal duplicate discrete count (e.g. 6 pieces & inner_pack_count=6) without explicit nested multiplier: suppress unsafe /36 division
+  return { mode: 'ambiguous_suppress', effectiveUnitsPerRetailPack: null }
+}
+
 export function computeAuthoritativeUnitPricing(
   offer: Record<string, any>,
   promoPrice: number,
@@ -507,10 +709,15 @@ export function computeAuthoritativeUnitPricing(
     factoryBonusFreeQty
   })
 
+  const isUniformSizeAssortment = Boolean(
+    offer.is_uniform_size_across_variants === true ||
+      offer.canonical?.assortment?.is_uniform_size === true ||
+      offer.canonical?.reconciled_v3?.source_card?.raw_text?.is_uniform_size_across_variants === true
+  )
   if (!Number.isFinite(promoPrice) || promoPrice <= 0) {
     return suppressed('NON_POSITIVE_PRICE')
   }
-  if (isAssortment) {
+  if (isAssortment && !isUniformSizeAssortment) {
     return suppressed('UNRESOLVED_ASSORTMENT')
   }
   if (isHeterogeneousBundle) {
@@ -644,7 +851,7 @@ export function computeAuthoritativeUnitPricing(
   const hasReliableSingleUnitSemantics =
     !isPerWeightOrLoose &&
     packCount === null &&
-    (saleUnitType === 'piece' || saleUnitType === 'box') &&
+    (saleUnitType === 'piece' || saleUnitType === 'box' || saleUnitType === 'tray') &&
     offer.is_indivisible_sale_unit !== false &&
     (priceBasis === 'each' ||
       priceBasis === 'per_package' ||
@@ -663,12 +870,43 @@ export function computeAuthoritativeUnitPricing(
     return suppressed('UNKNOWN_PACK_COUNT')
   }
 
+  const duplicateDiscreteCheck = resolveDuplicateDiscreteCountSemantics({
+    eachVal,
+    eachUnit,
+    packCount: resolvedPackCount,
+    totalVal,
+    totalUnit,
+    rawText: [
+      offer.titleEn ?? offer.title_en,
+      offer.titleAr ?? offer.title_ar,
+      offer.sizeOrWeight,
+      offer.size_text,
+      offer.canonical?.reconciled_v3?.source_card?.raw_text?.size_text
+    ]
+      .filter(Boolean)
+      .join(' ')
+  })
+
+  if (duplicateDiscreteCheck.mode === 'ambiguous_suppress') {
+    return suppressed('AMBIGUOUS_DUPLICATE_DISCRETE_COUNT')
+  }
+
+  const extraValRaw =
+    offer.factory_bonus_extra_value != null && offer.factory_bonus_extra_value !== ''
+      ? Number(offer.factory_bonus_extra_value)
+      : null
+  const extraUnitNorm = normalizeMeasurementUnitCode(offer.factory_bonus_extra_unit) as CanonicalUnitCode | null
+  const extraDim =
+    extraValRaw != null && Number.isFinite(extraValRaw) && extraValRaw > 0 && extraUnitNorm
+      ? toDimensionBase(extraValRaw, extraUnitNorm)
+      : null
+
   // Validate total_content against each_size and resolvedPackCount
   if (eachVal !== null && eachUnit && totalVal !== null && totalUnit) {
     const eachDim = toDimensionBase(eachVal, eachUnit)
     const totalDim = toDimensionBase(totalVal, totalUnit)
     if (eachDim && totalDim) {
-      if (eachDim.dim !== totalDim.dim) {
+      if (eachDim.dim !== totalDim.dim || (extraDim && extraDim.dim !== eachDim.dim)) {
         return suppressed('CONFLICTING_MEASUREMENT_DIMENSIONS')
       }
       if (resolvedPackCount !== null) {
@@ -676,7 +914,11 @@ export function computeAuthoritativeUnitPricing(
         const ratioDiff = Math.abs(totalDim.base - expectedTotal) / Math.max(totalDim.base, expectedTotal)
         const bonusIncludedCount =
           factoryBonusPaidQty != null && factoryBonusFreeQty != null ? factoryBonusPaidQty + factoryBonusFreeQty : null
-        const expectedBonusTotal = bonusIncludedCount ? eachDim.base * bonusIncludedCount : expectedTotal
+        const expectedBonusTotal = extraDim
+          ? eachDim.base * (factoryBonusPaidQty ?? resolvedPackCount) + extraDim.base
+          : bonusIncludedCount
+            ? eachDim.base * bonusIncludedCount
+            : expectedTotal
         const bonusRatioDiff = Math.abs(totalDim.base - expectedBonusTotal) / Math.max(totalDim.base, expectedBonusTotal)
         const additiveText = [
           offer.sizeOrWeight,
@@ -687,14 +929,21 @@ export function computeAuthoritativeUnitPricing(
           .join(' ')
         const additiveParsed = parseAdditiveBonusExpression(additiveText)
         const additiveMatches =
-          additiveParsed &&
-          Math.abs(totalDim.base - (expectedTotal + additiveParsed.bonusBaseValue)) / Math.max(totalDim.base, 1) <= 0.05
+          Boolean(extraDim && bonusRatioDiff <= 0.05) ||
+          Boolean(
+            additiveParsed &&
+              Math.abs(totalDim.base - (expectedTotal + additiveParsed.bonusBaseValue)) / Math.max(totalDim.base, 1) <= 0.05
+          )
         if (ratioDiff > 0.05 && bonusRatioDiff > 0.05 && !additiveMatches) {
           return suppressed('CONFLICTING_PACK_VS_TOTAL_MEASUREMENTS')
         }
       }
     } else if (eachUnit !== totalUnit) {
       return suppressed('CONFLICTING_COUNT_UNITS')
+    } else if (duplicateDiscreteCheck.mode === 'single_pack_deduplicated') {
+      if (Math.abs(totalVal - eachVal) > 0.01) {
+        return suppressed('CONFLICTING_PACK_VS_TOTAL_COUNTS')
+      }
     } else if (resolvedPackCount !== null) {
       const expectedCount = eachVal * resolvedPackCount
       const countDiff = Math.abs(totalVal - expectedCount) / Math.max(totalVal, expectedCount)
@@ -778,7 +1027,7 @@ export function computeAuthoritativeUnitPricing(
 
   // Compute effective manufacturer retail quantity accounting cleanly for bonus packs without double-counting
   let effectiveRetailContentUnits = effectivePackCount
-  if (factoryBonusPaidQty != null && factoryBonusFreeQty != null) {
+  if (!extraDim && factoryBonusPaidQty != null && factoryBonusFreeQty != null) {
     const bonusIncludedFlag =
       Boolean(offer.bonus_already_included_in_inner_count) ||
       Boolean(offer.canonical?.promotion?.bonus_already_included_in_inner_count) ||
@@ -805,10 +1054,15 @@ export function computeAuthoritativeUnitPricing(
       totalUnit &&
       (totalUnit === 'kg' || totalUnit === 'g') &&
       ((packCount === null && factoryBonusPaidQty != null) ||
+        Boolean(extraDim && extraDim.dim === 'mass') ||
         (additiveBonusParsed && additiveBonusParsed.dimension === 'mass'))
+    const computedBonusKg =
+      extraDim && extraDim.dim === 'mass'
+        ? (perUnitKg * effectiveRetailContentUnits + extraDim.base / 1000) * checkoutMultiplier
+        : perUnitKg * effectiveRetailContentUnits * checkoutMultiplier
     const totalKg = useExplicitTotalWeight
       ? (totalUnit === 'kg' ? totalVal : totalVal / 1000) * checkoutMultiplier
-      : perUnitKg * effectiveRetailContentUnits * checkoutMultiplier
+      : computedBonusKg
     if (totalKg > 0) {
       const perKg = round4(promoPrice / totalKg)
       const per100g = round4(perKg / 10)
@@ -836,10 +1090,15 @@ export function computeAuthoritativeUnitPricing(
       totalUnit &&
       (totalUnit === 'liter' || totalUnit === 'ml') &&
       ((packCount === null && factoryBonusPaidQty != null) ||
+        Boolean(extraDim && extraDim.dim === 'volume') ||
         (additiveBonusParsed && additiveBonusParsed.dimension === 'volume'))
+    const computedBonusLiters =
+      extraDim && extraDim.dim === 'volume'
+        ? (perUnitLiter * effectiveRetailContentUnits + extraDim.base / 1000) * checkoutMultiplier
+        : perUnitLiter * effectiveRetailContentUnits * checkoutMultiplier
     const totalLiters = useExplicitTotalVol
       ? (totalUnit === 'liter' ? totalVal : totalVal / 1000) * checkoutMultiplier
-      : perUnitLiter * effectiveRetailContentUnits * checkoutMultiplier
+      : computedBonusLiters
     if (totalLiters > 0) {
       const perLiter = round4(promoPrice / totalLiters)
       const per100ml = round4(perLiter / 10)
@@ -867,8 +1126,12 @@ export function computeAuthoritativeUnitPricing(
   if (!Number.isInteger(eachVal)) {
     return suppressed('FRACTIONAL_DISCRETE_COUNT')
   }
-  const countUnitCandidate = eachUnit
-  const totalUnits = eachVal * effectiveRetailContentUnits * checkoutMultiplier
+  const countUnitCandidate: CanonicalUnitCode = eachUnit === 'egg' ? 'piece' : eachUnit
+  const unitsPerPack =
+    duplicateDiscreteCheck.mode === 'single_pack_deduplicated' && duplicateDiscreteCheck.effectiveUnitsPerRetailPack
+      ? duplicateDiscreteCheck.effectiveUnitsPerRetailPack
+      : eachVal * effectiveRetailContentUnits
+  const totalUnits = unitsPerPack * checkoutMultiplier
   if (totalUnits > 1 || countUnitCandidate !== 'piece') {
     const perCount = round4(promoPrice / totalUnits)
     return {

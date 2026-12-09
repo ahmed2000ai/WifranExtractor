@@ -131,6 +131,18 @@ export class CatalogMatchingOrchestrator {
     return join(this.getMatchingDir(batchId), 'matching-proposals.json')
   }
 
+  public getLegacyWprManifestPath(batchId: string): string {
+    const base =
+      this.customBatchesBaseDir ||
+      join(
+        process.cwd(),
+        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
+          ? 'workspaces_uat/batches'
+          : 'Extracts/batches'
+      )
+    return join(base, batchId, 'catalog-matching-manifest.json')
+  }
+
   public getRequestArtifactDir(batchId: string): string {
     return join(this.getMatchingDir(batchId), 'requests')
   }
@@ -166,7 +178,13 @@ export class CatalogMatchingOrchestrator {
   }
 
   public loadManifest(batchId: string): MatchingRunManifest | null {
-    const path = this.getManifestPath(batchId)
+    const primaryPath = this.getManifestPath(batchId)
+    const fallbackWprPath = this.getLegacyWprManifestPath(batchId)
+    const path = existsSync(primaryPath)
+      ? primaryPath
+      : existsSync(fallbackWprPath)
+        ? fallbackWprPath
+        : primaryPath
     if (!existsSync(path)) return null
     try {
       const raw = readFileSync(path, 'utf8')
@@ -403,6 +421,10 @@ export class CatalogMatchingOrchestrator {
       mkdirSync(dir, { recursive: true })
     }
     this.atomicWriteJson(this.getManifestPath(manifest.batchId), manifest)
+    const legacyWprPath = this.getLegacyWprManifestPath(manifest.batchId)
+    if ((manifest as any).wprSessionId || existsSync(legacyWprPath)) {
+      this.atomicWriteJson(legacyWprPath, manifest)
+    }
   }
 
   private saveRequestArtifactAtomic(
@@ -2608,6 +2630,10 @@ export class CatalogMatchingOrchestrator {
     if (!manifest || !manifest.proposals || !Array.isArray(offers) || offers.length === 0) {
       return manifest
     }
+    if ((manifest as any).wprSessionId) {
+      // WPR v2.0 reconciled manifests preserve their validated proposals & temporaryProducts untouched
+      return manifest
+    }
     const nextProposals: Record<string, MatchingProposal> = { ...manifest.proposals }
     const nextTemporaryProducts: Record<string, TemporaryProductGroup> = {}
     for (const [tid, grp] of Object.entries(manifest.temporaryProducts || {})) {
@@ -2667,8 +2693,9 @@ export class CatalogMatchingOrchestrator {
       const candAsTemp: TemporaryProductGroup = {
         temporaryId: String(cand.id),
         brandKey: candBrand.brandKey,
-        brandNameAr: candBrand.brandNameAr,
-        brandNameEn: candBrand.brandNameEn || rawCandBrand || null,
+        brandNameAr: candBrand.brandNameAr || (candBrand.brandKey === attrs.brandKey ? attrs.brandNameAr : null),
+        brandNameEn:
+          candBrand.brandNameEn || rawCandBrand || (candBrand.brandKey === attrs.brandKey ? attrs.brandNameEn : null),
         productNameAr: cand.nameAr || '',
         productNameEn: cand.nameEn || '',
         variantOrFlavor: cand.variant || null,

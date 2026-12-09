@@ -20,10 +20,13 @@ import { normalizeArabicText, normalizeEnglishText } from '../../shared/utils/te
 import { canonicalizeUnit } from '../../shared/utils/priceAndUnitNormalizer'
 import { arePackConfigsStrictlyCompatible } from '../../shared/utils/sizeCompatibility'
 import { evaluateIdentitySufficiency } from './productIdentityPolicy'
+import { isEpochMismatch, type SystemRuntimeEpochState } from '../resolution/wprSessionEpochGuard'
 
 export interface CacheStore {
   version: '1.0'
   environment: 'production' | 'development'
+  resetGeneration?: number | null
+  catalogEpochId?: string | null
   records: Record<string, PersistentVerifiedMatchRecord>
 }
 
@@ -241,12 +244,61 @@ export class VerifiedMatchCacheService {
   }
 
   /**
+   * Clears cached permanent product links if the database `system_runtime_state`
+   * epoch (`reset_generation` / `catalog_epoch_id`) has advanced.
+   */
+  public syncWithSystemRuntimeEpoch(liveState: SystemRuntimeEpochState): {
+    invalidated: boolean
+    clearedCount: number
+  } {
+    if (!liveState.exists) {
+      return { invalidated: false, clearedCount: 0 }
+    }
+    const store = this.loadStore()
+    const existingCount = Object.keys(store.records).length
+    const isUninitializedEmptyStore =
+      existingCount === 0 && store.resetGeneration == null && store.catalogEpochId == null
+    if (isUninitializedEmptyStore) {
+      this.store = {
+        ...store,
+        resetGeneration: liveState.resetGeneration,
+        catalogEpochId: liveState.catalogEpochId
+      }
+      this.persistStore()
+      return { invalidated: false, clearedCount: 0 }
+    }
+    if (isEpochMismatch(store.resetGeneration, store.catalogEpochId, liveState)) {
+      this.store = {
+        version: '1.0',
+        environment: this.environment,
+        resetGeneration: liveState.resetGeneration,
+        catalogEpochId: liveState.catalogEpochId,
+        records: {}
+      }
+      this.persistStore()
+      return { invalidated: true, clearedCount: existingCount }
+    }
+    if (
+      store.resetGeneration !== liveState.resetGeneration ||
+      store.catalogEpochId !== liveState.catalogEpochId
+    ) {
+      store.resetGeneration = liveState.resetGeneration
+      store.catalogEpochId = liveState.catalogEpochId
+      this.persistStore()
+    }
+    return { invalidated: false, clearedCount: 0 }
+  }
+
+  /**
    * Clear the entire cache for testing or maintenance.
    */
   public clear(): void {
+    const prev = this.store
     this.store = {
       version: '1.0',
       environment: this.environment,
+      resetGeneration: prev?.resetGeneration ?? null,
+      catalogEpochId: prev?.catalogEpochId ?? null,
       records: {}
     }
     this.persistStore()

@@ -658,6 +658,8 @@ export interface CatalogPublicationResult {
   sourceOfferIdByKey?: Record<string, string>
   publishedOfferIdByKey?: Record<string, string>
   productIdByKey?: Record<string, string | null>
+  resetGeneration?: number | null
+  catalogEpochId?: string | null
   storageSummary?: {
     uploaded: number
     reused: number

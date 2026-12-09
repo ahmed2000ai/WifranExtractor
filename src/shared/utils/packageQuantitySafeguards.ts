@@ -822,3 +822,51 @@ export function validateCatalogMatchingWithPackageSafeguards(
     reason: 'Package configuration and size verified compatible.'
   }
 }
+
+export function evaluateOfferCommercialSafeguards(offer: Record<string, any>): {
+  suppressUnitPrice: boolean
+  reasons: string[]
+  exactComparisonBlocked: boolean
+} {
+  const reasons: string[] = []
+  const eachVal = offer.each_size_value != null ? Number(offer.each_size_value) : null
+  const eachUnit = String(offer.each_size_unit || '').trim().toLowerCase()
+  const packCount =
+    offer.inner_pack_count != null
+      ? Number(offer.inner_pack_count)
+      : offer.manufacturer_pack_count != null
+        ? Number(offer.manufacturer_pack_count)
+        : null
+  const totalVal = offer.total_content_value != null ? Number(offer.total_content_value) : null
+  const rawText = [
+    offer.titleEn || offer.title_en || '',
+    offer.titleAr || offer.title_ar || '',
+    offer.sizeOrWeight || offer.size_text || ''
+  ].join(' ')
+
+  if (
+    eachVal != null &&
+    eachVal > 1 &&
+    packCount != null &&
+    packCount === eachVal &&
+    ['piece', 'pcs', 'pc', 'pack', 'egg', 'eggs', 'sheet', 'roll', 'diaper', 'capsule', 'حبة', 'قطعة'].includes(eachUnit)
+  ) {
+    const nestedRegex = new RegExp(`\\b${eachVal}\\s*[x×*]\\s*${eachVal}\\b`, 'i')
+    if (!nestedRegex.test(rawText) && totalVal !== null && totalVal !== eachVal) {
+      reasons.push('AMBIGUOUS_DUPLICATE_DISCRETE_COUNT')
+    }
+  }
+
+  const assortStatus = String(offer.assortment_status || '').toLowerCase()
+  const exactComparisonBlocked =
+    reasons.length > 0 ||
+    ['explicit_assortment', 'visual_multiple_variants', 'multiple_variants', 'ambiguous_alternatives', 'unknown_insufficient_evidence'].includes(
+      assortStatus
+    )
+
+  return {
+    suppressUnitPrice: reasons.length > 0,
+    reasons,
+    exactComparisonBlocked
+  }
+}

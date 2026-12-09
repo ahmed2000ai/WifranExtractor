@@ -38,6 +38,39 @@ const METER_BONUS_OR_SINGLE_REGEX =
   /(?:^|\b)(\d+(?:\.\d+)?)\s*(?:m|meter|meters|متر)(?:\s*\+\s*(\d+(?:\.\d+)?)\s*(?:m|meter|meters|متر))?(?:\s*(?:free|مجانا|مجاناً))?(?:$|\b)/i
 
 /**
+ * Formats SQL DATE / ISO date values as a calendar YYYY-MM-DD string without local-timezone day shifts.
+ * node-postgres returns SQL DATE columns as local-midnight Date objects, so calling .toISOString() directly
+ * in UTC+ timezones (e.g., Asia/Riyadh UTC+03) shifts dates backward by one calendar day.
+ */
+/** Returns current Saudi Arabia (Asia/Riyadh) calendar date as YYYY-MM-DD without UTC day-shift. */
+export function getCurrentRiyadhDateIso(): string {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' })
+}
+
+export function formatCalendarDateOnly(v: unknown): string | null {
+  if (v === null || v === undefined || v === '') return null
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) return null
+    if (v.getHours() === 0 && v.getMinutes() === 0 && v.getSeconds() === 0) {
+      const y = v.getFullYear()
+      const m = String(v.getMonth() + 1).padStart(2, '0')
+      const d = String(v.getDate()).padStart(2, '0')
+      return `${y}-${m}-${d}`
+    }
+    if (v.getUTCHours() === 0 && v.getUTCMinutes() === 0 && v.getUTCSeconds() === 0) {
+      return v.toISOString().slice(0, 10)
+    }
+    return v.toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' })
+  }
+  const s = String(v).trim()
+  if (!s) return null
+  if (/^\d{4}-\d{2}-\d{2}T.*Z$/i.test(s)) {
+    return new Date(s).toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' })
+  }
+  return s.length >= 10 ? s.slice(0, 10) : s
+}
+
+/**
  * Identifies decomposed child offers so parent-card quantities are never copied over child-specific sizes.
  */
 export function isDecomposedChildOffer(item: Record<string, any> | null | undefined): boolean {
@@ -506,6 +539,8 @@ export function applyAuthoritativeOfferNormalization<T extends Record<string, an
       out.total_content_unit = additive.eachUnit
       out.sale_unit_type = additive.packCount > 1 ? 'pack' : 'piece'
       out.free_units_text = `+${additive.bonusValue}${additive.bonusUnit}`
+      out.factory_bonus_extra_value = additive.bonusValue
+      out.factory_bonus_extra_unit = additive.bonusUnit
       out.factory_bonus_paid_qty = null
       out.factory_bonus_free_qty = null
       out.sizeOrWeight = rawSizeText || sizeOrWeight
@@ -548,6 +583,38 @@ export function applyAuthoritativeOfferNormalization<T extends Record<string, an
       out.warnings = out.warnings.filter((w: string) => w !== 'PROMO_QTY_VS_MFG_PACK_CONFLICT')
     }
     rulesApplied.push('bonded_multipack_count_resolved')
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. Indivisible Egg Tray Normalization (1 tray = 30 eggs, never 30 trays or 30x30=900)
+  // --------------------------------------------------------------------------
+  const isEggOffer = /\b(?:egg|eggs)\b|بيض/i.test(titleOnly) && !/\beggplant\b|باذنجان/i.test(titleOnly)
+  if (isEggOffer && !/\b30\s*[x×*]\s*30\b/i.test(`${titleOnly} ${rawSizeText}`)) {
+    const ev = Number(out.each_size_value || 0)
+    const ipc = Number(out.inner_pack_count || 0)
+    const eu = String(out.each_size_unit || '').toLowerCase()
+    const isCountUnit = !eu || eu === 'piece' || eu === 'pcs' || eu === 'pc' || eu === 'egg' || eu === 'tray'
+    const hasExplicitTrayCue = /\btray\b|طبق/i.test(`${titleOnly} ${rawSizeText}`) || out.sale_unit_type === 'tray'
+    if (
+      isCountUnit &&
+      ((ev === 1 && ipc > 1) || (ev > 1 && ipc === ev) || (ev > 1 && (ipc === 1 || ipc === 0) && hasExplicitTrayCue))
+    ) {
+      const eggCount = ev > 1 ? ev : ipc
+      record('sale_unit_type', out.sale_unit_type, 'tray', 'egg_tray_normalized_as_indivisible_tray')
+      record('inner_pack_count', out.inner_pack_count, 1, 'egg_tray_single_tray_count')
+      record('each_size_value', out.each_size_value, eggCount, 'egg_tray_eggs_per_tray')
+      out.sale_unit_type = 'tray'
+      out.inner_pack_count = 1
+      out.each_size_value = eggCount
+      out.each_size_unit = 'piece'
+      out.total_content_value = eggCount
+      out.total_content_unit = 'piece'
+      out.is_indivisible_sale_unit = true
+      if (!out.price_basis || out.price_basis === 'per_pack') {
+        out.price_basis = 'per_item'
+      }
+      rulesApplied.push('indivisible_egg_tray_normalized')
+    }
   }
 
   return { normalizedOffer: out as T, mutations, rulesApplied }

@@ -442,6 +442,61 @@ declare global {
         onProgress: (callback: (event: import('../shared/types/catalogMatching').MatchingProgressEvent) => void) => () => void
         onPublicationProgress?: (callback: (event: import('../shared/types/catalogMatching').PublicationProgressEvent) => void) => () => void
       }
+      productResolution: {
+        getSession: (batchId: string) => Promise<import('../shared/types/productResolutionV2').WprResolutionSessionState | null>
+        exportBatches: (input: {
+          batchId: string
+          regenerate?: boolean
+          excludeAlreadyPublished?: boolean
+          databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+          allowOfflineEmptyCatalog?: boolean
+        }) => Promise<import('../shared/types/productResolutionV2').WprResolutionSessionState>
+        downloadBatchZip: (input: {
+          batchId: string
+          resBatchId: string
+        }) => Promise<{ canceled: boolean; savedPath: string | null; sha256?: string }>
+        downloadAllZips: (input: {
+          batchId: string
+        }) => Promise<{ canceled: boolean; savedPaths: string[] }>
+        importJsonFiles: (input: {
+          batchId: string
+          files: Array<{ fileName: string; rawJsonText: string }>
+          allowConflictReplacement?: boolean
+          databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+        }) => Promise<{
+          results: Array<{
+            fileName: string
+            outcome: 'accepted' | 'idempotent_replay' | 'rejected'
+            resBatchId: string | null
+            errors: string[]
+            warnings: string[]
+          }>
+          session: import('../shared/types/productResolutionV2').WprResolutionSessionState | null
+        }>
+        selectAndImportJsonFiles: (input: {
+          batchId: string
+          allowConflictReplacement?: boolean
+          databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+        }) => Promise<{
+          canceled: boolean
+          results: Array<{
+            fileName: string
+            outcome: 'accepted' | 'idempotent_replay' | 'rejected'
+            resBatchId: string | null
+            errors: string[]
+            warnings: string[]
+          }>
+          session: import('../shared/types/productResolutionV2').WprResolutionSessionState | null
+        }>
+        reconcile: (input: {
+          batchId: string
+          databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+        }) => Promise<{
+          session: import('../shared/types/productResolutionV2').WprResolutionSessionState
+          matchingManifest: import('../shared/types/catalogMatching').MatchingRunManifest
+          reconciliation: import('../shared/types/productResolutionV2').WprReconciliationSummary
+        }>
+      }
     }
   }
 }

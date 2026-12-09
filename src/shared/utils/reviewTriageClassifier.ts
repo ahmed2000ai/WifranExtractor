@@ -230,6 +230,10 @@ export function classifyOfferReviewTriage(params: {
     'INCOMPLETE_VISIBLE_ASSORTMENT',
     'WEIGHT_RANGE_UNPAIRED'
   ])
+  const isWprNonItemExcluded = Boolean(
+    (proposal as any)?.wprResolution?.status === 'non_item' ||
+      (proposal as any)?.wprResolution?.autoExcludedNonItem
+  )
   const sanitizedConflictCodes = (Array.isArray(offer.conflictCodes) ? offer.conflictCodes : []).filter(
     (code) => !CURRENCY_CONFLICT_CODE_REGEX.test(String(code)) && !NON_BLOCKING_ASSORTMENT_CODES.has(String(code))
   )
@@ -246,7 +250,8 @@ export function classifyOfferReviewTriage(params: {
         (code) =>
           !CURRENCY_CONFLICT_CODE_REGEX.test(String(code)) &&
           !NON_BLOCKING_ASSORTMENT_CODES.has(String(code)) &&
-          code !== 'NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE'
+          code !== 'NON_GROCERY_OUT_OF_DEFAULT_CONSUMER_SCOPE' &&
+          !(isWprNonItemExcluded && code === 'NON_ITEM_PROMOTION')
       )
     ])
   )
@@ -346,13 +351,14 @@ export function classifyOfferReviewTriage(params: {
     }
   } else if (proposal.decision === 'temporary') {
     const tempGroup = proposal.temporaryId ? temporaryProducts?.[proposal.temporaryId] : null
+    const isWprMapped = Boolean((proposal as any).wprResolution && !(proposal as any).wprResolution.requiresExceptionalReview)
     if (!tempGroup) {
       blockingReasons.push(`Missing provisional product group (${proposal.temporaryId || 'none'}).`)
       technicalReasons.push(`Missing temporary product group (${proposal.temporaryId || 'none'}).`)
     } else if (tempGroup.operatorDecision === 'rejected') {
       blockingReasons.push('Provisional product was rejected by operator.')
       technicalReasons.push(`Provisional product group ${tempGroup.temporaryId} rejected.`)
-    } else {
+    } else if (!isWprMapped) {
       const hasValidTempName = Boolean((tempGroup.productNameEn || tempGroup.productNameAr || '').trim())
       const isWeighted = String(offer.sale_unit_type || tempGroup.saleUnitType || '').toLowerCase() === 'kg'
       const isItemPricedOrMerchandise =
@@ -376,9 +382,10 @@ export function classifyOfferReviewTriage(params: {
       // default to Ready without mandatory manual confirmation.
     }
   } else if (proposal.decision === 'existing') {
+    const wprMetaForTriage = (proposal as any).wprResolution
     if (!proposal.matchedProductId) {
       reviewReasons.push('Existing match is missing catalog product ID.')
-    } else if (proposal.confidence === 'low') {
+    } else if (proposal.confidence === 'low' && (!wprMetaForTriage || wprMetaForTriage.requiresExceptionalReview)) {
       reviewReasons.push('Low-confidence catalog match requires confirmation.')
     }
     const warningIssues = (proposal.validationIssues || []).filter(
@@ -387,7 +394,7 @@ export function classifyOfferReviewTriage(params: {
     for (const issue of warningIssues) {
       if (issue.severity === 'error') {
         blockingReasons.push(`${issue.code}: ${issue.message}`)
-      } else {
+      } else if (!wprMetaForTriage || wprMetaForTriage.requiresExceptionalReview) {
         reviewReasons.push(`${issue.code}: ${issue.message}`)
       }
     }
@@ -435,6 +442,12 @@ export function classifyOfferReviewTriage(params: {
   if (isPublished) {
     category = 'ready'
     diagnosticKind = 'published'
+  } else if (isWprNonItemExcluded) {
+    category = 'deferred'
+    diagnosticKind = 'unpriced_banner_deferred'
+    blockingReasons.length = 0
+    reviewReasons.length = 0
+    informationalNotices.push('Automatically excluded non-item promotion (WPR v2.0; zero manual review required).')
   } else if (isUnpricedBanner) {
     category = 'deferred'
     diagnosticKind = 'unpriced_banner_deferred'

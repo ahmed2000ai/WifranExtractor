@@ -253,15 +253,31 @@ async function findMatchingCatalogProduct(
     variantOrFlavor?: string | null;
   }
 ): Promise<Record<string, any> | null> {
-  const candidatesRes = await pgClient.query(
-    `SELECT * FROM public.products
-     WHERE (name_en = $1 OR name_ar = $2)
-       AND LOWER(btrim(COALESCE(brand_name, ''))) = LOWER(btrim(COALESCE($3, '')))
-       AND COALESCE(is_active, true) = true
-       AND COALESCE(verification_status, 'verified') <> 'rejected'
-     LIMIT 25`,
-    [params.nameEn || '', params.nameAr || '', params.brandName || '']
+  const prodColsRes = await pgClient.query<{ column_name: string }>(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'products'`
   );
+  const hasBrandNameCol = prodColsRes.rows.some((r) => r.column_name === 'brand_name');
+  const candidatesRes = hasBrandNameCol
+    ? await pgClient.query(
+        `SELECT * FROM public.products
+         WHERE (name_en = $1 OR name_ar = $2)
+           AND LOWER(btrim(COALESCE(brand_name, ''))) = LOWER(btrim(COALESCE($3, '')))
+           AND COALESCE(is_active, true) = true
+           AND COALESCE(verification_status, 'verified') <> 'rejected'
+         LIMIT 25`,
+        [params.nameEn || '', params.nameAr || '', params.brandName || '']
+      )
+    : await pgClient.query(
+        `SELECT p.*, b.name_en AS brand_name
+         FROM public.products p
+         LEFT JOIN public.brands b ON b.id = p.brand_id
+         WHERE (p.name_en = $1 OR p.name_ar = $2)
+           AND LOWER(btrim(COALESCE(b.name_en, ''))) = LOWER(btrim(COALESCE($3, '')))
+           AND COALESCE(p.is_active, true) = true
+           AND COALESCE(p.verification_status, 'verified') <> 'rejected'
+         LIMIT 25`,
+        [params.nameEn || '', params.nameAr || '', params.brandName || '']
+      );
 
   const targetSaleUnit = (params.saleUnitType || 'piece').toLowerCase().trim();
   const targetVariantNorm = normalizeVariantStr(params.variantOrFlavor);
@@ -611,7 +627,7 @@ export async function executeOrPreviewPublishedOfferRepairs(input: {
              p.id::text AS p_id,
              p.name_en AS p_name_en,
              p.name_ar AS p_name_ar,
-             p.brand_name AS p_brand_name,
+             b.name_en AS p_brand_name,
              p.each_size_value::float8 AS p_each_size_value,
              p.each_size_unit AS p_each_size_unit,
              p.inner_pack_count AS p_inner_pack_count,
@@ -624,6 +640,7 @@ export async function executeOrPreviewPublishedOfferRepairs(input: {
              vco.image_url AS vco_image_url
            FROM public.offers o
            LEFT JOIN public.products p ON p.id = o.product_id
+           LEFT JOIN public.brands b ON b.id = p.brand_id
            LEFT JOIN public.product_images pi ON pi.product_id = p.id AND pi.role = 'primary' AND pi.approval_status = 'approved'
            LEFT JOIN public.offer_display_images odi ON odi.offer_id = o.id AND odi.approval_status = 'approved'
            LEFT JOIN public.v_consumer_offers vco ON vco.id = o.id
@@ -1612,24 +1629,55 @@ export async function executeOrPreviewPublishedOfferRepairs(input: {
               resolved10kgId = String(existing10kg.id);
               reusedProductsCount++;
             } else {
-              const insProd = await pgClient.query(
-                `INSERT INTO public.products (
-                  name_en, name_ar, brand_name, variant_or_flavor,
-                  each_size_value, each_size_unit, inner_pack_count, sale_unit_type,
-                  verification_status, verification_basis
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'candidate', 'operator_maintenance_repair')
-                RETURNING *`,
-                [
-                  item.titleEn,
-                  item.titleAr,
-                  a.brandName,
-                  targetVariant,
-                  targetSizeVal,
-                  targetSizeUnit,
-                  targetPack,
-                  targetSaleUnit
-                ]
+              const repairProdColsRes = await pgClient.query<{ column_name: string }>(
+                `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'products'`
               );
+              const repairHasBrandName = repairProdColsRes.rows.some((r) => r.column_name === 'brand_name');
+              let repairBrandId: string | null = null;
+              if (!repairHasBrandName && a.brandName) {
+                const brLook = await pgClient.query<{ id: string }>(
+                  `SELECT id FROM public.brands WHERE LOWER(btrim(name_en)) = LOWER(btrim($1)) LIMIT 1`,
+                  [a.brandName]
+                );
+                repairBrandId = brLook.rows[0]?.id ? String(brLook.rows[0].id) : null;
+              }
+              const insProd = repairHasBrandName
+                ? await pgClient.query(
+                    `INSERT INTO public.products (
+                      name_en, name_ar, brand_name, variant_or_flavor,
+                      each_size_value, each_size_unit, inner_pack_count, sale_unit_type,
+                      verification_status, verification_basis
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'candidate', 'operator_maintenance_repair')
+                    RETURNING *`,
+                    [
+                      item.titleEn,
+                      item.titleAr,
+                      a.brandName,
+                      targetVariant,
+                      targetSizeVal,
+                      targetSizeUnit,
+                      targetPack,
+                      targetSaleUnit
+                    ]
+                  )
+                : await pgClient.query(
+                    `INSERT INTO public.products (
+                      name_en, name_ar, brand_id, variant_or_flavor,
+                      each_size_value, each_size_unit, inner_pack_count, sale_unit_type,
+                      verification_status, verification_basis
+                    ) VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8, 'candidate', 'operator_maintenance_repair')
+                    RETURNING *`,
+                    [
+                      item.titleEn,
+                      item.titleAr,
+                      repairBrandId,
+                      targetVariant,
+                      targetSizeVal,
+                      targetSizeUnit,
+                      targetPack,
+                      targetSaleUnit
+                    ]
+                  );
               resolved10kgId = String(insProd.rows[0].id);
               createdProductsCount++;
               if (hasJournalTables && maintenanceOperationId) {

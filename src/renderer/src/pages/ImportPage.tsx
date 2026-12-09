@@ -162,7 +162,7 @@ export function ImportPage({ resetTrigger }: ImportPageProps = {}): JSX.Element 
         b1ModelSelection: startOpts?.b1ModelSelection,
         renderDpi: startOpts?.renderDpi ?? 400,
         approvedMaxBudgetUsd: startOpts?.approvedMaxBudgetUsd ?? null,
-        autoRunCatalogMatching: true,
+        autoRunCatalogMatching: false,
         targetDatabaseContext: effectiveDbCtx
       })
 
@@ -179,7 +179,7 @@ export function ImportPage({ resetTrigger }: ImportPageProps = {}): JSX.Element 
       setBatchView('progress')
       void window.wifranExtractor.batch.start({
         batchId: manifest.batchId,
-        autoRunCatalogMatching: true,
+        autoRunCatalogMatching: false,
         forceReextract: Boolean(startOpts?.forceReextract),
         targetDatabaseContext: effectiveDbCtx,
         ...(batchPipelineMode === 'hybrid_v3'

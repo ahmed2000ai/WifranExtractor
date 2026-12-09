@@ -77,6 +77,8 @@ test-fixtures/
 tests/
 training_data/
 training-data/
+WPR-006A-Handoff/
+deliverables/
 
 # IDE and editor temporary files
 *.swp

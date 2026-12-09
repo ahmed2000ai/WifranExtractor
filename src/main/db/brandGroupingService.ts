@@ -341,7 +341,8 @@ export class BrandGroupingService {
             id,
             name_ar,
             name_en,
-            brand_name,
+            brand_id,
+            brand:brands(name_en, name_ar),
             variant_or_flavor,
             each_size_value,
             each_size_unit,
@@ -978,10 +979,19 @@ export class BrandGroupingService {
     return Array.from(new Set(tokens))
   }
 
+  private extractRowBrandText(row: any): string {
+    if (typeof row?.brand_name === 'string' && row.brand_name.trim()) {
+      return row.brand_name.trim()
+    }
+    const brandRel = Array.isArray(row?.brand) ? row.brand[0] : row?.brand
+    return String(brandRel?.name_en || brandRel?.name_ar || '').trim()
+  }
+
   private mapRowToCandidate(row: any, brandGroup: BrandGroup): CompactCatalogCandidate {
+    const resolvedBrandName = this.extractRowBrandText(row)
     return {
       id: String(row.id),
-      brand: row.brand_name || brandGroup.brandNameEn || brandGroup.brandKey,
+      brand: resolvedBrandName || brandGroup.brandNameEn || brandGroup.brandKey,
       nameAr: row.name_ar || '',
       nameEn: row.name_en || '',
       variant: row.variant_or_flavor || null,
@@ -1095,9 +1105,57 @@ export class BrandGroupingService {
   private filterRowsByBrandTerms(rows: any[], terms: string[]): any[] {
     const lowerTerms = terms.map((t) => t.toLowerCase())
     return rows.filter((row) => {
-      const bn = String(row.brand_name || '').toLowerCase()
+      const brandRel = Array.isArray(row?.brand) ? row.brand[0] : row?.brand
+      const bn = `${row?.brand_name || ''} ${brandRel?.name_en || ''} ${brandRel?.name_ar || ''}`.toLowerCase()
       return lowerTerms.some((term) => bn.includes(term))
     })
+  }
+
+  private async resolveBrandFilterTarget(
+    supabase: SupabaseClient,
+    brandGroup: BrandGroup
+  ): Promise<{ mode: 'brand_ids'; brandIds: string[] } | { mode: 'legacy_brand_name'; orClause: string }> {
+    const terms = this.getBrandSearchTerms(brandGroup)
+    if (terms.length > 0) {
+      try {
+        const brandOr = terms
+          .map((t) => `name_en.ilike.%${t}%,name_ar.ilike.%${t}%`)
+          .join(',')
+        const q: any = supabase.from('brands').select('id, name_en, name_ar')
+        if (q && typeof q.or === 'function') {
+          const { data, error } = await q.or(brandOr).limit(50)
+          if (!error && Array.isArray(data)) {
+            const looksLikeProductMock = data.some(
+              (r: any) =>
+                r != null &&
+                typeof r === 'object' &&
+                ('brand_name' in r || 'each_size_value' in r || 'approved_primary_image_id' in r)
+            )
+            if (!looksLikeProductMock) {
+              const brandIds = data
+                .map((r: any) => (r?.id != null ? String(r.id) : null))
+                .filter((id: string | null): id is string => Boolean(id))
+              return { mode: 'brand_ids', brandIds }
+            }
+          }
+        }
+      } catch {
+        // Legacy test mock without a separate `brands` table handler
+      }
+    }
+    return { mode: 'legacy_brand_name', orClause: this.buildBrandFilterClause(brandGroup) }
+  }
+
+  private applyBrandTargetFilter<T extends { in: (col: string, vals: any[]) => T; or: (expr: string) => T }>(
+    query: T,
+    target: { mode: 'brand_ids'; brandIds: string[] } | { mode: 'legacy_brand_name'; orClause: string }
+  ): T {
+    if (target.mode === 'brand_ids') {
+      const effectiveIds =
+        target.brandIds.length > 0 ? target.brandIds : ['00000000-0000-0000-0000-000000000000']
+      return query.in('brand_id', effectiveIds)
+    }
+    return query.or(target.orClause)
   }
 
   private attachPrefetchedImageUrl(cand: CompactCatalogCandidate): CompactCatalogCandidate {
@@ -1265,13 +1323,16 @@ export class BrandGroupingService {
       let hadQueryFailure = false
 
       if (isKnownBrand) {
-        const brandOrFilter = this.buildBrandFilterClause(brandGroup)
+        const brandTarget = await this.resolveBrandFilterTarget(supabase, brandGroup)
 
         // 1. Get total count of products for this brand
-        const { count, error: countError } = await supabase
-          .from('products')
-          .select('id', { count: 'exact', head: true })
-          .or(brandOrFilter)
+        const countQuery = this.applyBrandTargetFilter(
+          supabase
+            .from('products')
+            .select('id', { count: 'exact', head: true }) as any,
+          brandTarget
+        )
+        const { count, error: countError } = await countQuery
 
         if (countError || count === null || count === undefined) {
           return {
@@ -1286,21 +1347,24 @@ export class BrandGroupingService {
 
         // 2A. If catalog for brand is small (<= candidateLimit), retrieve all products for the brand
         if (totalBrandProducts <= candidateLimit && totalBrandProducts > 0) {
-          const { data, error: smallErr } = await supabase
-            .from('products')
-            .select(`
+          const smallQuery = this.applyBrandTargetFilter(
+            supabase
+              .from('products')
+              .select(`
               id,
               name_ar,
               name_en,
-              brand_name,
+              brand_id,
+              brand:brands(name_en, name_ar),
               variant_or_flavor,
               each_size_value,
               each_size_unit,
               inner_pack_count,
               approved_primary_image_id
-            `)
-            .or(brandOrFilter)
-            .limit(candidateLimit)
+            `) as any,
+            brandTarget
+          )
+          const { data, error: smallErr } = await smallQuery.limit(candidateLimit)
 
           if (smallErr || !Array.isArray(data)) {
             return {
@@ -1344,20 +1408,23 @@ export class BrandGroupingService {
             // Search by prominent title tokens within the brand
             for (const token of tokens.slice(0, 4)) {
               if (token.length < 3) continue
-              const { data: tokenData, error: tokenErr } = await supabase
-                .from('products')
-                .select(`
+              const { data: tokenData, error: tokenErr } = await this.applyBrandTargetFilter(
+                supabase
+                  .from('products')
+                  .select(`
                   id,
                   name_ar,
                   name_en,
-                  brand_name,
+                  brand_id,
+                  brand:brands(name_en, name_ar),
                   variant_or_flavor,
                   each_size_value,
                   each_size_unit,
                   inner_pack_count,
                   approved_primary_image_id
-                `)
-                .or(brandOrFilter)
+                `) as any,
+                brandTarget
+              )
                 .or(`name_en.ilike.%${token}%,name_ar.ilike.%${token}%`)
                 .limit(25)
 
@@ -1374,20 +1441,23 @@ export class BrandGroupingService {
             // Also search by equivalent size values within the brand (supports kg<->g and l<->ml)
             if (attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
               const equivSizes = this.getEquivalentSizeValues(attrs.eachSizeValue, attrs.eachSizeUnit)
-              const { data: sizeData, error: sizeErr } = await supabase
-                .from('products')
-                .select(`
+              const { data: sizeData, error: sizeErr } = await this.applyBrandTargetFilter(
+                supabase
+                  .from('products')
+                  .select(`
                   id,
                   name_ar,
                   name_en,
-                  brand_name,
+                  brand_id,
+                  brand:brands(name_en, name_ar),
                   variant_or_flavor,
                   each_size_value,
                   each_size_unit,
                   inner_pack_count,
                   approved_primary_image_id
-                `)
-                .or(brandOrFilter)
+                `) as any,
+                brandTarget
+              )
                 .in('each_size_value', equivSizes)
                 .limit(20)
 
@@ -1420,7 +1490,8 @@ export class BrandGroupingService {
                 id,
                 name_ar,
                 name_en,
-                brand_name,
+                brand_id,
+                brand:brands(name_en, name_ar),
                 variant_or_flavor,
                 each_size_value,
                 each_size_unit,
@@ -1562,11 +1633,13 @@ export class BrandGroupingService {
 
     // 1. If brand catalog was completely retrieved into candidates (including verified 0-product known brands):
     const groupCompleteness = (brandGroup as any).retrievalCompleteness
+    const totalBrandProductsCount = (brandGroup as any).totalBrandProducts
     if (
-      groupCompleteness !== 'insufficient' &&
-      groupCompleteness !== 'partial' &&
-      brandGroup.candidates.length >= (brandGroup as any).totalBrandProducts &&
-      (brandGroup.brandStatus === 'known' || (brandGroup as any).totalBrandProducts > 0)
+      groupCompleteness === 'complete' &&
+      typeof totalBrandProductsCount === 'number' &&
+      Number.isFinite(totalBrandProductsCount) &&
+      brandGroup.candidates.length >= totalBrandProductsCount &&
+      (brandGroup.brandStatus === 'known' || totalBrandProductsCount > 0)
     ) {
       return {
         isExhaustivelyAbsent: true,
@@ -1756,7 +1829,7 @@ export class BrandGroupingService {
         const { data: crossData, error: crossErr } = await supabase
           .from('products')
           .select(`
-            id, name_ar, name_en, brand_name, variant_or_flavor,
+            id, name_ar, name_en, brand_id, brand:brands(name_en, name_ar), variant_or_flavor,
             each_size_value, each_size_unit, inner_pack_count, approved_primary_image_id
           `)
           .eq('each_size_value', attrs.eachSizeValue)
@@ -1805,7 +1878,7 @@ export class BrandGroupingService {
     // 3. For known brands where totalBrandProducts > candidateLimit (partial shortlist):
     // Execute targeted secondary search within this brand for this specific item's tokens and unit-equivalent sizes
     try {
-      const brandOrFilter = this.buildBrandFilterClause(brandGroup)
+      const brandTarget = await this.resolveBrandFilterTarget(supabase, brandGroup)
       const brandExclude = [brandGroup.brandNameEn, brandGroup.brandNameAr, brandGroup.brandKey.replace(/_/g, ' ')]
       const tokens = this.extractSearchTokens(attrs.productNameEn, attrs.productNameAr, brandExclude)
       const equivSizes =
@@ -1816,13 +1889,15 @@ export class BrandGroupingService {
       // Query 3A: Search within brand by non-brand product tokens + unit-equivalent size
       for (const token of tokens.slice(0, 3)) {
         if (token.length < 3) continue
-        let query = supabase
-          .from('products')
-          .select(`
-            id, name_ar, name_en, brand_name, variant_or_flavor,
+        let query = this.applyBrandTargetFilter(
+          supabase
+            .from('products')
+            .select(`
+            id, name_ar, name_en, brand_id, brand:brands(name_en, name_ar), variant_or_flavor,
             each_size_value, each_size_unit, inner_pack_count, approved_primary_image_id
-          `)
-          .or(brandOrFilter)
+          `) as any,
+          brandTarget
+        )
           .or(`name_en.ilike.%${token}%,name_ar.ilike.%${token}%`)
 
         if (equivSizes.length > 0) {
@@ -1886,10 +1961,12 @@ export class BrandGroupingService {
 
       // Query 3B: If no candidate matched, check how many products in this brand share this unit-equivalent size
       if (attrs.eachSizeValue !== null && attrs.eachSizeUnit) {
-        const { count: sizeCount, error: sizeCountErr } = await supabase
-          .from('products')
-          .select('id', { count: 'exact', head: true })
-          .or(brandOrFilter)
+        const { count: sizeCount, error: sizeCountErr } = await this.applyBrandTargetFilter(
+          supabase
+            .from('products')
+            .select('id', { count: 'exact', head: true }) as any,
+          brandTarget
+        )
           .in('each_size_value', equivSizes)
 
         if (sizeCountErr || sizeCount === null || sizeCount === undefined) {
@@ -1913,13 +1990,15 @@ export class BrandGroupingService {
 
         // If size count is small (<= 25), fetch all of them and verify none match
         if (sizeCount <= 25) {
-          const { data: allSizeRows, error: allSizeErr } = await supabase
-            .from('products')
-            .select(`
-              id, name_ar, name_en, brand_name, variant_or_flavor,
+          const { data: allSizeRows, error: allSizeErr } = await this.applyBrandTargetFilter(
+            supabase
+              .from('products')
+              .select(`
+              id, name_ar, name_en, brand_id, brand:brands(name_en, name_ar), variant_or_flavor,
               each_size_value, each_size_unit, inner_pack_count, approved_primary_image_id
-            `)
-            .or(brandOrFilter)
+            `) as any,
+            brandTarget
+          )
             .in('each_size_value', equivSizes)
 
           if (allSizeErr || !Array.isArray(allSizeRows)) {

@@ -20,6 +20,7 @@ interface CatalogMatchingWorkspaceProps {
   offers: UnifiedBatchOffer[]
   targetDatabaseContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
   externalManifest?: MatchingRunManifest | null
+  hideLegacyMatchingControls?: boolean
   onManifestUpdated?: (manifest: MatchingRunManifest | null) => void
   onBatchUpdated?: () => Promise<void> | void
   onInspectOffer?: (offer: UnifiedBatchOffer) => void
@@ -37,6 +38,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
   offers,
   targetDatabaseContext,
   externalManifest,
+  hideLegacyMatchingControls = false,
   onManifestUpdated,
   onBatchUpdated,
   onInspectOffer
@@ -562,7 +564,10 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
-              <span>🔍</span> Step 3B — Automatic Product Matching &amp; Catalog Reconciliation
+              <span>🔍</span>{' '}
+              {hideLegacyMatchingControls || (manifest as any)?.wprSessionId
+                ? 'Step 3C — Reconciled Catalog Proposals & Operator Overrides'
+                : 'Step 3B — Automatic Product Matching & Catalog Reconciliation'}
             </h3>
             {manifest && (
               <span className="font-mono text-[10px] px-2 py-0.5 bg-slate-900 border border-slate-700 text-slate-300 rounded">
@@ -571,40 +576,44 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
             )}
           </div>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Automatic matching shares each leaflet&apos;s fixed $2.50 cumulative AI allowance. Commercially safe non-catalog offers do not require per-item approval clicks.
+            {hideLegacyMatchingControls || (manifest as any)?.wprSessionId
+              ? 'Populated from Product Resolver v2.0 reconciliation. Only uncertain/exceptional offers require review before publish.'
+              : 'Automatic matching shares each leaflet\x27s fixed $2.50 cumulative AI allowance. Commercially safe non-catalog offers do not require per-item approval clicks.'}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isMatching || isRefreshingDeterministic}
-            onClick={() => void handleDeterministicRefresh()}
-            className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-emerald-300 border border-emerald-800/70 text-xs font-semibold rounded-lg"
-          >
-            {isRefreshingDeterministic ? '⏳ Refreshing...' : '↻ Refresh Deterministic Matches ($0)'}
-          </button>
-
-          {retrySummary && retrySummary.eligibleCount > 0 && !isMatching && (
+        {!(hideLegacyMatchingControls || (manifest as any)?.wprSessionId) && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void handleRetryFailedMatching()}
-              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg"
+              disabled={isMatching || isRefreshingDeterministic}
+              onClick={() => void handleDeterministicRefresh()}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-emerald-300 border border-emerald-800/70 text-xs font-semibold rounded-lg"
             >
-              ↻ Retry Failed Only ({retrySummary.eligibleCount})
+              {isRefreshingDeterministic ? '⏳ Refreshing...' : '↻ Refresh Deterministic Matches ($0)'}
             </button>
-          )}
 
-          {manifest && pendingRequestsCount > 0 && !isMatching && (
-            <button
-              type="button"
-              onClick={() => void handleResumePendingMatching()}
-              className="px-3 py-1.5 bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold rounded-lg"
-            >
-              ▶ Resume Pending Matching ({pendingRequestsCount})
-            </button>
-          )}
-        </div>
+            {retrySummary && retrySummary.eligibleCount > 0 && !isMatching && (
+              <button
+                type="button"
+                onClick={() => void handleRetryFailedMatching()}
+                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg"
+              >
+                ↻ Retry Failed Only ({retrySummary.eligibleCount})
+              </button>
+            )}
+
+            {manifest && pendingRequestsCount > 0 && !isMatching && (
+              <button
+                type="button"
+                onClick={() => void handleResumePendingMatching()}
+                className="px-3 py-1.5 bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-semibold rounded-lg"
+              >
+                ▶ Resume Pending Matching ({pendingRequestsCount})
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {error && (

@@ -26,6 +26,7 @@ import {
 } from '../../shared/types/catalogMatching'
 import {
   applyAuthoritativeOfferNormalization,
+  formatCalendarDateOnly,
   resolveAuthoritativeEachUnit
 } from '../../shared/utils/sharedOfferNormalization'
 import {
@@ -58,11 +59,23 @@ import {
 } from '../../shared/utils/nonCatalogPublicationPolicy'
 import {
   normalizeMeasurementUnitCode,
+  normalizeLoyaltyEligibility,
   resolveCheckoutAndBonusQuantities,
   resolveEffectiveIndivisibleSaleUnit,
   resolveOfferOriginalPriceBasis,
   resolveOfferPriceBasis
 } from '../../shared/utils/offerCommercialCalculator'
+import { normalizeLocationScopeValue } from '../../shared/utils/locationScopeValidation'
+import {
+  isAllowedDisplayImageRightsBasis,
+  isAllowedProductImageRightsBasis,
+  normalizeImageRightsBasis
+} from '../../shared/utils/consumerImagePolicy'
+import {
+  evaluateBatchEpochStaleness,
+  loadSystemRuntimeState,
+  type SystemRuntimeEpochState
+} from '../resolution/wprSessionEpochGuard'
 import { classifyOfferReviewTriage } from '../../shared/utils/reviewTriageClassifier'
 import { computeDocumentIdFromFingerprint } from '../../shared/utils/sourceIdentityAndDuplicateUtils'
 import { buildOfferImageStoragePath } from '../storage/storagePathBuilder'
@@ -92,6 +105,11 @@ import {
   type StorageRetryOptions
 } from '../storage/stagedStorageLifecycleService'
 import { sharedLiveActivityTraceService } from '../trace/liveActivityTraceService'
+import {
+  areCatalogRowAndWprIdentityCompatible,
+  buildStrictWprIdentityKey
+} from '../resolution/wprIdentityCompatibility'
+import { taxonomyIdToDeterministicUuid } from '../resolution/taxonomyV1Registry'
 
 export const STORAGE_STAGING_CONCURRENCY = 1
 export const STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY = 4
@@ -216,10 +234,12 @@ function validateConsumerPublicUrlOrThrow(params: {
 function buildNormalizedCandidateSnapshot(
   offer: UnifiedBatchOffer,
   assessment: OfferPublicationAssessment,
-  targetProductId: string | number | null
+  targetProductId: string | number | null,
+  catalogMatchStatusOverride?: string | null
 ) {
   const isCatalogLinked = targetProductId !== null && targetProductId !== undefined
-  const catalogMatchStatus = isCatalogLinked ? 'verified_linked' : assessment.catalogMatchStatus
+  const catalogMatchStatus =
+    catalogMatchStatusOverride || (isCatalogLinked ? 'verified_linked' : assessment.catalogMatchStatus)
   const isKgBasis = (offer.sale_unit_type || '').toLowerCase() === 'kg'
   const rawPackNum = offer.inner_pack_count != null ? Number(offer.inner_pack_count) : null
   const safeInnerPackCount =
@@ -232,9 +252,8 @@ function buildNormalizedCandidateSnapshot(
     offer.promotion_mechanic ||
     (offer.canonical as any)?.promotion?.mechanic ||
     'price_cut'
-  const loyaltyRequirement =
-    (offer.canonical as any)?.eligibility?.loyalty?.requirement || 'none'
-  const isLoyaltyRequired = loyaltyRequirement === 'required'
+  const loyaltyNorm = normalizeLoyaltyEligibility(offer as any)
+  const isLoyaltyRequired = loyaltyNorm.loyaltyRequirement === 'required'
   const rawLimit = offer.customer_limit != null ? Number(offer.customer_limit) : null
   const qtyLimitVal =
     rawLimit !== null && Number.isFinite(rawLimit) && Number.isInteger(rawLimit) && rawLimit > 0
@@ -353,6 +372,12 @@ export interface AuthoritativeLeafletMetadataInput {
   locationScope?: string | null
   cityId?: string | null
   regionId?: string | null
+  applicableCityIds?: string[] | null
+  applicableBranchLabels?: string[] | null
+  locationRestrictionText?: string | null
+  locationScopeConfidence?: string | null
+  defaultLoyaltyRequirement?: 'required' | 'not_required' | 'unknown' | null
+  defaultLoyaltyProgramName?: string | null
   operatorConfirmed?: boolean
   metadataStatus?: string | null
   isExplicitParentCorrection?: boolean
@@ -371,6 +396,12 @@ interface ResolvedLeafletSnapshot {
   locationScope: string | null
   cityId: string | null
   regionId: string | null
+  applicableCityIds: string[] | null
+  applicableBranchLabels: string[] | null
+  locationRestrictionText: string | null
+  locationScopeConfidence: string | null
+  defaultLoyaltyRequirement: 'required' | 'not_required' | 'unknown'
+  defaultLoyaltyProgramName: string | null
   operatorConfirmed: boolean
   metadataStatus: string | null
   isExplicitParentCorrection: boolean
@@ -432,18 +463,42 @@ function resolveAuthoritativeLeafletSnapshots(params: {
     const smId = paramMeta?.supermarketId ?? mfMeta?.supermarketId ?? baseOffer.supermarketId ?? null
     const startDate = paramMeta?.offerStartDate ?? mfMeta?.offerStartDate ?? baseOffer.offerStartDate ?? null
     const endDate = paramMeta?.offerEndDate ?? mfMeta?.offerEndDate ?? baseOffer.offerEndDate ?? null
-    const locScope = paramMeta?.locationScope ?? mfMeta?.locationScope ?? baseOffer.locationScope ?? null
+    const locScopeRaw = paramMeta?.locationScope ?? mfMeta?.locationScope ?? baseOffer.locationScope ?? null
+    const locScope = normalizeLocationScopeValue(locScopeRaw)
     const cityId =
       locScope === 'city' ? (paramMeta?.cityId ?? mfMeta?.cityId ?? baseOffer.cityId ?? null) : null
     const regionId =
       locScope === 'region' || locScope === 'city'
         ? (paramMeta?.regionId ?? mfMeta?.regionId ?? baseOffer.regionId ?? null)
         : null
+    const applicableCityIds =
+      locScope === 'multi_city'
+        ? (paramMeta?.applicableCityIds ?? mfMeta?.applicableCityIds ?? baseOffer.applicableCityIds ?? null)
+        : null
+    const applicableBranchLabels =
+      locScope === 'selected_branches'
+        ? (paramMeta?.applicableBranchLabels ?? mfMeta?.applicableBranchLabels ?? baseOffer.applicableBranchLabels ?? null)
+        : null
+    const locationRestrictionText =
+      paramMeta?.locationRestrictionText ?? mfMeta?.locationRestrictionText ?? baseOffer.locationRestrictionText ?? null
+    const locationScopeConfidence =
+      paramMeta?.locationScopeConfidence ?? mfMeta?.locationScopeConfidence ?? null
+    const defaultLoyaltyRequirement =
+      (paramMeta?.defaultLoyaltyRequirement ??
+        mfMeta?.defaultLoyaltyRequirement ??
+        'not_required') as 'required' | 'not_required' | 'unknown'
+    const defaultLoyaltyProgramName =
+      paramMeta?.defaultLoyaltyProgramName ?? mfMeta?.defaultLoyaltyProgramName ?? null
     const metadataStatus = paramMeta?.metadataStatus ?? mfMeta?.metadataStatus ?? baseOffer.metadataStatus ?? null
     const operatorConfirmed =
       paramMeta?.operatorConfirmed ??
       mfMeta?.operatorConfirmed ??
-      (metadataStatus ? metadataStatus === 'verified' || metadataStatus === 'auto_accepted' : true)
+      mfMeta?.verified ??
+      (metadataStatus
+        ? metadataStatus === 'verified' ||
+          metadataStatus === 'operator_verified' ||
+          metadataStatus === 'auto_accepted'
+        : true)
     const isExplicitParentCorrection =
       Boolean(paramMeta?.isExplicitParentCorrection ?? mfMeta?.isExplicitParentCorrection) ||
       Boolean(sDocId && approvedCorrectionSet.has(sDocId))
@@ -516,6 +571,12 @@ function resolveAuthoritativeLeafletSnapshots(params: {
       locationScope: locScope,
       cityId,
       regionId,
+      applicableCityIds: Array.isArray(applicableCityIds) && applicableCityIds.length > 0 ? applicableCityIds : null,
+      applicableBranchLabels: Array.isArray(applicableBranchLabels) && applicableBranchLabels.length > 0 ? applicableBranchLabels : null,
+      locationRestrictionText,
+      locationScopeConfidence,
+      defaultLoyaltyRequirement,
+      defaultLoyaltyProgramName,
       operatorConfirmed: Boolean(operatorConfirmed),
       metadataStatus,
       isExplicitParentCorrection,
@@ -524,6 +585,64 @@ function resolveAuthoritativeLeafletSnapshots(params: {
   }
 
   return { snapshots, blockingReasons }
+}
+
+function isWprBatchManifest(manifest: MatchingRunManifest | null | undefined): boolean {
+  return Boolean((manifest as any)?.wprSessionId || manifest?.model === 'product_resolver_v2.0')
+}
+
+function isVerifiedRightsClearedConsumerImageForPublication(
+  offer: UnifiedBatchOffer,
+  candidatePath: string | null | undefined,
+  isWprSession: boolean,
+  imageKind: 'product' | 'display' = 'product'
+): boolean {
+  if (!candidatePath || !fs.existsSync(candidatePath)) return false
+  if (!isWprSession) return true
+  const approvalStatus = (offer.consumerImageApprovalStatus || '').trim().toLowerCase()
+  if (approvalStatus === 'rejected' || approvalStatus === 'invalidated_identity_changed') {
+    return false
+  }
+  const rightsBasis = normalizeImageRightsBasis(offer.approvedConsumerImageRightsBasis)
+  const rightsAllowed =
+    imageKind === 'display'
+      ? isAllowedDisplayImageRightsBasis(rightsBasis)
+      : isAllowedProductImageRightsBasis(rightsBasis)
+  if (!rightsAllowed) {
+    return false
+  }
+  if (
+    candidatePath === offer.offerCardCropPath ||
+    candidatePath.toLowerCase().includes('offer_card_crop')
+  ) {
+    return false
+  }
+  return true
+}
+
+function resolveWprEffectiveDisplayImagePath(
+  offer: UnifiedBatchOffer,
+  isNonCatalogAssortmentOrDisplay: boolean,
+  isWprSession: boolean
+): string | null {
+  if (isVerifiedRightsClearedConsumerImageForPublication(offer, offer.consumerDisplayImagePath, isWprSession, 'display')) {
+    return offer.consumerDisplayImagePath!
+  }
+  if (isWprSession) {
+    return null
+  }
+  if (
+    isNonCatalogAssortmentOrDisplay &&
+    offer.consumerProductImagePath &&
+    offer.consumerImageApprovalStatus !== 'rejected' &&
+    offer.consumerImageApprovalStatus !== 'invalidated_identity_changed' &&
+    offer.consumerProductImagePath !== offer.offerCardCropPath &&
+    !offer.consumerProductImagePath.toLowerCase().includes('offer_card_crop') &&
+    fs.existsSync(offer.consumerProductImagePath)
+  ) {
+    return offer.consumerProductImagePath
+  }
+  return null
 }
 
 function checkExistingOfferSourceConflict(
@@ -535,20 +654,21 @@ function checkExistingOfferSourceConflict(
   needsSafeFill: boolean
   reasons: string[]
 } {
-  const normDate = (v: unknown) =>
-    v instanceof Date ? v.toISOString().slice(0, 10) : v ? String(v).slice(0, 10) : null
+  const leafletLabel = `${incoming.fileName || incoming.leafletTitle || incoming.leafletId} [${incoming.sourceDocumentId}]`
   const reasons: string[] = []
 
   if (incoming.pdfSha256 && existingSrc.pdf_sha256 && incoming.pdfSha256 !== existingSrc.pdf_sha256) {
-    reasons.push(`SOURCE_DOCUMENT_HASH_CONFLICT: source_document_id "${incoming.sourceDocumentId}" pdf_sha256 differs from existing parent source.`)
+    reasons.push(`SOURCE_DOCUMENT_HASH_CONFLICT (${leafletLabel}): source_document_id "${incoming.sourceDocumentId}" pdf_sha256 differs from existing parent source.`)
   }
   if (incoming.supermarketId && existingSrc.supermarket_id && String(incoming.supermarketId) !== String(existingSrc.supermarket_id)) {
-    reasons.push(`PARENT_SOURCE_RETAILER_CONFLICT: supermarket_id (${incoming.supermarketId}) disagrees with existing offer_sources (${existingSrc.supermarket_id}).`)
+    reasons.push(`PARENT_SOURCE_RETAILER_CONFLICT (${leafletLabel}): session supermarket_id (${incoming.supermarketId}) disagrees with existing offer_sources (${existingSrc.supermarket_id}).`)
   }
-  const exStart = normDate(existingSrc.offer_start_date)
-  const exEnd = normDate(existingSrc.offer_end_date)
-  if ((incoming.offerStartDate && exStart && incoming.offerStartDate !== exStart) || (incoming.offerEndDate && exEnd && incoming.offerEndDate !== exEnd)) {
-    reasons.push(`PARENT_SOURCE_DATES_CONFLICT: dates (${incoming.offerStartDate}..${incoming.offerEndDate}) conflict with existing offer_sources (${exStart}..${exEnd}).`)
+  const exStart = formatCalendarDateOnly(existingSrc._offer_start_date_txt ?? existingSrc.offer_start_date)
+  const exEnd = formatCalendarDateOnly(existingSrc._offer_end_date_txt ?? existingSrc.offer_end_date)
+  const inStart = formatCalendarDateOnly(incoming.offerStartDate)
+  const inEnd = formatCalendarDateOnly(incoming.offerEndDate)
+  if ((inStart && exStart && inStart !== exStart) || (inEnd && exEnd && inEnd !== exEnd)) {
+    reasons.push(`PARENT_SOURCE_DATES_CONFLICT (${leafletLabel}): session dates (${inStart}..${inEnd}) conflict with existing offer_sources (${exStart}..${exEnd}).`)
   }
   const exScope = existingSrc.location_scope ?? null
   const exCity = exScope === 'city' ? (existingSrc.city_id ?? null) : null
@@ -559,7 +679,7 @@ function checkExistingOfferSourceConflict(
     (incoming.locationScope === 'region' && exRegion && incoming.regionId !== exRegion) ||
     (incoming.locationScope === 'city' && incoming.regionId && exRegion && incoming.regionId !== exRegion)
   ) {
-    reasons.push(`PARENT_SOURCE_SCOPE_CONFLICT: scope (${incoming.locationScope}/${incoming.cityId}/${incoming.regionId}) conflicts with existing offer_sources (${exScope}/${exCity}/${exRegion}).`)
+    reasons.push(`PARENT_SOURCE_SCOPE_CONFLICT (${leafletLabel}): session scope (${incoming.locationScope}/${incoming.cityId}/${incoming.regionId}) conflicts with existing offer_sources (${exScope}/${exCity}/${exRegion}).`)
   }
 
   const lowerStatuses = new Set(['needs_review', 'pending', 'unverified', 'auto_inferred', 'blocked'])
@@ -650,7 +770,7 @@ function checkExistingProductIdentityCompatibility(params: {
   const expectedBrand = normalizeBrandToken(
     proposal.matchedProduct?.brand || offer.brandEn || offer.brand
   )
-  const actualBrand = normalizeBrandToken(dbProd.brand_name)
+  const actualBrand = normalizeBrandToken(dbProd.brand_name ?? dbProd.joined_brand_name_en)
   if (expectedBrand && actualBrand) {
     const expectedBrandWords = expectedBrand.split(/\s+/).filter((w) => w.length >= 2)
     const actualBrandWords = actualBrand.split(/\s+/).filter((w) => w.length >= 2)
@@ -659,7 +779,7 @@ function checkExistingProductIdentityCompatibility(params: {
       actualBrand.includes(expectedBrand) ||
       expectedBrandWords.some((w) => actualBrandWords.includes(w))
     if (!brandCompatible) {
-      return `CATALOG_PRODUCT_IDENTITY_MISMATCH: Matched product #${dbProd.id} brand "${dbProd.brand_name}" does not match expected brand "${proposal.matchedProduct?.brand || offer.brandEn || offer.brand}".`
+      return `CATALOG_PRODUCT_IDENTITY_MISMATCH: Matched product #${dbProd.id} brand "${dbProd.brand_name ?? dbProd.joined_brand_name_en}" does not match expected brand "${proposal.matchedProduct?.brand || offer.brandEn || offer.brand}".`
     }
   }
 
@@ -689,18 +809,41 @@ function checkExistingProductIdentityCompatibility(params: {
   return null
 }
 
-function checkTemporaryGroupIdentityAndPackCompatibility(params: {
-  offer: UnifiedBatchOffer
-  resolvedOfferUnit: string | null
-  manufacturerPackCount: number | null
+function evaluateTemporaryProductIdentityAcceptance(params: {
   tempGroup: NonNullable<MatchingRunManifest['temporaryProducts'][string]>
-}): string | null {
-  const { offer, resolvedOfferUnit, manufacturerPackCount, tempGroup } = params
-  if (tempGroup.operatorDecision === 'rejected') {
-    return `TEMPORARY_PRODUCT_REJECTED: ${tempGroup.temporaryId}`
+  offer: UnifiedBatchOffer | null
+}): { isSufficient: boolean; codes: string[] } {
+  const { tempGroup, offer } = params
+  const hasName = Boolean(tempGroup.productNameEn || tempGroup.productNameAr)
+  const wprType = (tempGroup as any).wprIdentityType as string | undefined
+  const wprQuality = (tempGroup as any).wprIdentityQuality as string | undefined
+  const isWprDefinition = Boolean(wprType || wprQuality || (tempGroup as any).wprResolutionBatchId)
+
+  if (isWprDefinition) {
+    if (!hasName) {
+      return { isSufficient: false, codes: ['WPR_MISSING_PRODUCT_NAME'] }
+    }
+    // Generic produce/meat/commodities may validly have no brand, fixed size, or pack count
+    if (wprType === 'generic_product') {
+      return { isSufficient: true, codes: [] }
+    }
+    // Provisional WPR products may retain unknown distinguishing attributes (never promoted to exact comparison)
+    if (wprQuality === 'provisional') {
+      return { isSufficient: true, codes: [] }
+    }
+    // Supported packaged WPR products require a brand, model number, or package form
+    const hasBrandOrModel = Boolean(
+      tempGroup.brandNameEn ||
+        tempGroup.brandNameAr ||
+        (tempGroup.brandKey && tempGroup.brandKey !== 'unknown') ||
+        (tempGroup as any).wprModelNumber
+    )
+    return hasBrandOrModel
+      ? { isSufficient: true, codes: [] }
+      : { isSufficient: false, codes: ['WPR_SUPPORTED_PACKAGED_MISSING_BRAND_OR_MODEL'] }
   }
-  const missingBothNames = !tempGroup.productNameEn && !tempGroup.productNameAr
-  const sufficiency = evaluateIdentitySufficiency(
+
+  return evaluateIdentitySufficiency(
     {
       brandKey: tempGroup.brandKey,
       brandNameAr: tempGroup.brandNameAr,
@@ -716,11 +859,73 @@ function checkTemporaryGroupIdentityAndPackCompatibility(params: {
       manufacturerPackCount: tempGroup.innerPackCount,
       saleUnitType: tempGroup.saleUnitType,
       productForm: tempGroup.productForm,
-      category: offer.category ?? null,
-      itemDomain: (offer as any).item_domain ?? (offer.canonical as any)?.item_domain ?? null
+      category: offer?.category ?? null,
+      itemDomain: (offer as any)?.item_domain ?? (offer?.canonical as any)?.item_domain ?? null
     },
     offer
   )
+}
+
+function isWprRetailContainerEquivalentToDbPack(params: {
+  offer: UnifiedBatchOffer
+  resolvedOfferUnit: string | null
+  manufacturerPackCount: number | null
+  proposal: MatchingRunManifest['proposals'][string]
+  dbProd: Record<string, any>
+}): boolean {
+  const { offer, resolvedOfferUnit, manufacturerPackCount, proposal, dbProd } = params
+  const wprRes = (proposal as any)?.wprResolution as
+    | {
+        memberLinks?: Array<{
+          targetKind?: string
+          existingProductId?: string | null
+          subItemSizeValue?: number | null
+          subItemSizeUnit?: string | null
+          subItemPackCount?: number | null
+        }>
+      }
+    | undefined
+  if (!wprRes || !Array.isArray(wprRes.memberLinks) || wprRes.memberLinks.length === 0) {
+    return false
+  }
+  const isSingleRetailContainer =
+    Number(offer.each_size_value) === 1 &&
+    (resolvedOfferUnit === 'piece' || resolvedOfferUnit === 'pcs') &&
+    (manufacturerPackCount == null || manufacturerPackCount === 1)
+  if (!isSingleRetailContainer) return false
+
+  const matchingLink = wprRes.memberLinks.find(
+    (ml) =>
+      ml.targetKind === 'existing' &&
+      String(ml.existingProductId || '') === String(dbProd.id || '') &&
+      ml.subItemSizeValue != null &&
+      Number.isFinite(Number(ml.subItemSizeValue))
+  )
+  if (!matchingLink) return false
+
+  const compat = arePackConfigsStrictlyCompatible({
+    sizeValue1: Number(matchingLink.subItemSizeValue),
+    sizeUnit1: normalizeMeasurementUnitCode(matchingLink.subItemSizeUnit || 'piece'),
+    packCount1: matchingLink.subItemPackCount || 1,
+    sizeValue2: Number(dbProd.each_size_value),
+    sizeUnit2: dbProd.each_size_unit,
+    packCount2: dbProd.inner_pack_count || 1
+  })
+  return compat.isCompatible
+}
+
+function checkTemporaryGroupIdentityAndPackCompatibility(params: {
+  offer: UnifiedBatchOffer
+  resolvedOfferUnit: string | null
+  manufacturerPackCount: number | null
+  tempGroup: NonNullable<MatchingRunManifest['temporaryProducts'][string]>
+}): string | null {
+  const { offer, resolvedOfferUnit, manufacturerPackCount, tempGroup } = params
+  if (tempGroup.operatorDecision === 'rejected') {
+    return `TEMPORARY_PRODUCT_REJECTED: ${tempGroup.temporaryId}`
+  }
+  const missingBothNames = !tempGroup.productNameEn && !tempGroup.productNameAr
+  const sufficiency = evaluateTemporaryProductIdentityAcceptance({ tempGroup, offer })
   if (missingBothNames || !sufficiency.isSufficient) {
     return `TEMPORARY_PRODUCT_IDENTITY_INSUFFICIENT: ${sufficiency.codes.join(', ') || 'missing_names'}`
   }
@@ -750,6 +955,16 @@ function checkTemporaryGroupIdentityAndPackCompatibility(params: {
   return null
 }
 
+export function hasWprCompatOverride(proposal: MatchingRunManifest['proposals'][string] | undefined | null): boolean {
+  const wprRes = (proposal as any)?.wprResolution as
+    | { scope?: string; memberLinks?: Array<{ sourceCorrection?: string | null }> }
+    | undefined
+  return Boolean(
+    wprRes &&
+      (wprRes.scope !== 'single' || wprRes.memberLinks?.some((l) => Boolean(l.sourceCorrection)))
+  )
+}
+
 function computePublicationPlanFingerprint(params: {
   batchId: string
   context: DatabaseContext
@@ -769,7 +984,6 @@ function computePublicationPlanFingerprint(params: {
       batchId: params.batchId,
       context: params.context,
       allowIsolatedTestDb: Boolean(params.allowIsolatedTestDb),
-      operatorAuthorizedProductionPublish: Boolean(params.operatorAuthorizedProductionPublish),
       approvedUpdateSourceIds: [...(params.approvedUpdateSourceIds || [])].sort(),
       overrideConflictSourceIds: [...(params.overrideConflictSourceIds || [])].sort(),
       leafletMetadataKeys: Object.keys(params.leafletMetadataById || {})
@@ -929,23 +1143,34 @@ async function applyPreStagingCompatibilityAndBuildPlan(params: {
         let res: { rows?: Array<Record<string, any>> } | null = null
         try {
           res = await prefetchClient.query(
-            `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
-             FROM public.products
-             WHERE id::text = ANY($1::text[])`,
+            `SELECT p.id, p.name_en, p.name_ar, COALESCE(b.name_en, '') AS brand_name, p.variant_or_flavor, p.each_size_value, p.each_size_unit, p.inner_pack_count, p.is_active, p.moderation_status, p.moderation_status AS verification_status
+             FROM public.products p
+             LEFT JOIN public.brands b ON b.id = p.brand_id
+             WHERE p.id::text = ANY($1::text[])`,
             [idList]
           )
         } catch (anyErr) {
-          // Fallback only if mock SQL parser rejects array parameter syntax; real DB failures rethrow
+          // Fallback for pre-028 schema (verification_status) or mock SQL parsers
           const placeholders = idList.map((_, i) => `$${i + 1}`).join(', ')
           try {
             res = await prefetchClient.query(
-              `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
-               FROM public.products
-               WHERE id::text IN (${placeholders})`,
+              `SELECT p.id, p.name_en, p.name_ar, COALESCE(b.name_en, '') AS brand_name, p.variant_or_flavor, p.each_size_value, p.each_size_unit, p.inner_pack_count, p.is_active, p.verification_status, p.verification_status AS moderation_status
+               FROM public.products p
+               LEFT JOIN public.brands b ON b.id = p.brand_id
+               WHERE p.id::text IN (${placeholders})`,
               idList
             )
           } catch {
-            throw anyErr
+            try {
+              res = await prefetchClient.query(
+                `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
+                 FROM public.products
+                 WHERE id::text IN (${placeholders})`,
+                idList
+              )
+            } catch {
+              throw anyErr
+            }
           }
         }
         for (const row of res?.rows || []) {
@@ -1027,7 +1252,7 @@ async function applyPreStagingCompatibilityAndBuildPlan(params: {
         compatIssue = `CATALOG_PRODUCT_NOT_FOUND: Product #${prodId} does not exist in target DB.`
       } else if (dbProd && dbProd.is_active === false) {
         compatIssue = `CATALOG_PRODUCT_INACTIVE: Product #${prodId} is inactive.`
-      } else if (dbProd) {
+      } else if (dbProd && !hasWprCompatOverride(proposal)) {
         compatIssue = checkExistingProductIdentityCompatibility({ offer, proposal, dbProd })
         if (!compatIssue && offer.each_size_value !== null && offer.each_size_value !== undefined && dbProd.each_size_value !== null) {
           const compat = arePackConfigsStrictlyCompatible({
@@ -1038,7 +1263,16 @@ async function applyPreStagingCompatibilityAndBuildPlan(params: {
             sizeUnit2: dbProd.each_size_unit,
             packCount2: dbProd.inner_pack_count || 1
           })
-          if (!compat.isCompatible) {
+          if (
+            !compat.isCompatible &&
+            !isWprRetailContainerEquivalentToDbPack({
+              offer,
+              resolvedOfferUnit,
+              manufacturerPackCount: pkgSemantics.manufacturerPackCount,
+              proposal,
+              dbProd
+            })
+          ) {
             compatIssue = `PACK_COMPATIBILITY_MISMATCH: ${compat.reason || `Offer pack/unit conflicts with catalog product #${prodId}`}`
           }
         }
@@ -1094,14 +1328,17 @@ async function applyPreStagingCompatibilityAndBuildPlan(params: {
 
     if (assessment.outcome === 'catalog_linked' && proposal?.decision === 'temporary' && proposal.temporaryId) {
       const tempGroup = manifest.temporaryProducts?.[proposal.temporaryId]
+      const wprOverride = hasWprCompatOverride(proposal)
       const compatIssue = !tempGroup
         ? `MISSING_TEMPORARY_PRODUCT_GROUP: ${proposal.temporaryId}`
-        : checkTemporaryGroupIdentityAndPackCompatibility({
-            offer,
-            resolvedOfferUnit,
-            manufacturerPackCount: pkgSemantics.manufacturerPackCount,
-            tempGroup
-          })
+        : wprOverride
+          ? null
+          : checkTemporaryGroupIdentityAndPackCompatibility({
+              offer,
+              resolvedOfferUnit,
+              manufacturerPackCount: pkgSemantics.manufacturerPackCount,
+              tempGroup
+            })
 
       if (compatIssue) {
         if (canFallbackNonCatalog) {
@@ -1173,6 +1410,10 @@ async function applyPreStagingCompatibilityAndBuildPlan(params: {
   for (const key of eligibleOfferKeys) {
     const entry = entriesByOfferKey[key]
     const assessment = nonCatalogAssessmentByOffer[key]
+    const prop = manifest.proposals?.[key]
+    const wprMemberLinks = Array.isArray((prop as any)?.wprResolution?.memberLinks)
+      ? ((prop as any).wprResolution.memberLinks as Array<{ targetKind?: string; reconciledTemporaryKey?: string | null }>)
+      : []
     if (entry?.decision === 'existing_product' && entry.matchedProductId) {
       usedExistingIds.add(entry.matchedProductId)
       existingCount++
@@ -1181,8 +1422,44 @@ async function applyPreStagingCompatibilityAndBuildPlan(params: {
     } else if (assessment?.outcome === 'approved_non_catalog' || entry?.decision === 'non_catalog') {
       approvedNonCatalogCount++
     }
+    if (entry?.decision !== 'non_catalog' && entry?.decision !== 'deferred') {
+      for (const ml of wprMemberLinks) {
+        const isNewLink = (ml as any).targetKind === 'new' || (ml as any).targetType === 'new_product'
+        if (
+          isNewLink &&
+          ml.reconciledTemporaryKey &&
+          manifest.temporaryProducts?.[ml.reconciledTemporaryKey]
+        ) {
+          usedTempIds.add(ml.reconciledTemporaryKey)
+        }
+      }
+    }
     if (assessment?.isEligibleForNonCatalogPublication) {
       eligibleNonCatalogCount++
+    }
+  }
+
+  // Also account for accepted WPR temporaryProducts (including secondary assortment members) attached to already_published offers
+  // so catalog growth/enrichment is reported independently from new offer insertions.
+  for (const key of alreadyPublishedOfferKeys) {
+    const prop = manifest.proposals?.[key]
+    if (!prop) continue
+    if (prop.decision === 'temporary' && prop.temporaryId) {
+      const tg = manifest.temporaryProducts?.[prop.temporaryId]
+      if (tg && tg.operatorDecision !== 'rejected' && evaluateTemporaryProductIdentityAcceptance({ tempGroup: tg, offer: offerByKey.get(key) || null }).isSufficient) {
+        usedTempIds.add(prop.temporaryId)
+      }
+    }
+    const wprMemberLinks = Array.isArray((prop as any)?.wprResolution?.memberLinks)
+      ? ((prop as any).wprResolution.memberLinks as Array<{ targetKind?: string; reconciledTemporaryKey?: string | null }>)
+      : []
+    for (const ml of wprMemberLinks) {
+      if (ml.targetKind === 'new' && ml.reconciledTemporaryKey) {
+        const tg = manifest.temporaryProducts?.[ml.reconciledTemporaryKey]
+        if (tg && tg.operatorDecision !== 'rejected' && evaluateTemporaryProductIdentityAcceptance({ tempGroup: tg, offer: offerByKey.get(key) || null }).isSufficient) {
+          usedTempIds.add(ml.reconciledTemporaryKey)
+        }
+      }
     }
   }
 
@@ -1342,9 +1619,18 @@ export class CatalogPublicationService {
         `CONSUMER_IMAGE_WRONG_BUCKET: offerDisplayImagesBucket must be "${PUBLIC_OFFER_DISPLAY_IMAGES_BUCKET}", got "${params.offerDisplayImagesBucket}".`
       )
     }
+    const isWprSession = isWprBatchManifest(manifest)
     if (params.bucketChecker) {
-      const needsProductBucket = offers.some((o) => Boolean(o.consumerProductImagePath))
-      const needsDisplayBucket = offers.some((o) => Boolean(o.consumerDisplayImagePath))
+      const needsProductBucket = offers.some((o) =>
+        isWprSession
+          ? isVerifiedRightsClearedConsumerImageForPublication(o, o.consumerProductImagePath, true)
+          : Boolean(o.consumerProductImagePath)
+      )
+      const needsDisplayBucket = offers.some((o) =>
+        isWprSession
+          ? isVerifiedRightsClearedConsumerImageForPublication(o, o.consumerDisplayImagePath, true)
+          : Boolean(o.consumerDisplayImagePath)
+      )
       if (needsProductBucket && !(await params.bucketChecker(params.productImagesBucket || PUBLIC_PRODUCT_IMAGES_BUCKET))) {
         blockingReasons.push(
           `CONSUMER_IMAGE_BUCKET_MISSING: Required public bucket "${params.productImagesBucket || PUBLIC_PRODUCT_IMAGES_BUCKET}" does not exist.`
@@ -1363,11 +1649,10 @@ export class CatalogPublicationService {
         const isNonCatalogAssortmentOrDisplay =
           o.imageSubjectScope === 'representative_assortment' ||
           manifest.nonCatalogApprovals?.[o.batchOfferKey]?.decision === 'approved'
-        const hasDisplayImage =
-          Boolean(o.consumerDisplayImagePath) ||
-          (isNonCatalogAssortmentOrDisplay && Boolean(o.consumerProductImagePath))
+        const displayPath = resolveWprEffectiveDisplayImagePath(o, isNonCatalogAssortmentOrDisplay, isWprSession)
+        if (!displayPath) return false
         const sourceKind = (o as any).approvedConsumerImageSourceKind || 'promotional_leaflet_crop'
-        return hasDisplayImage && (sourceKind === 'promotional_leaflet_crop' || sourceKind === 'leaflet_crop')
+        return sourceKind === 'promotional_leaflet_crop' || sourceKind === 'leaflet_crop'
       })
       if (needsLeafletCropDisplay) {
         try {
@@ -1665,27 +1950,7 @@ export class CatalogPublicationService {
           (tempGroup.sourceOfferKeys || []).map((k) => offerByKey.get(k)).find(Boolean) ||
           null
         const missingBothNames = !tempGroup.productNameEn && !tempGroup.productNameAr
-        const sufficiency = evaluateIdentitySufficiency(
-          {
-            brandKey: tempGroup.brandKey,
-            brandNameAr: tempGroup.brandNameAr,
-            brandNameEn: tempGroup.brandNameEn,
-            brandStatus: 'known',
-            productNameAr: tempGroup.productNameAr,
-            productNameEn: tempGroup.productNameEn,
-            variantOrFlavor: tempGroup.variantOrFlavor,
-            fatContent: tempGroup.fatContent,
-            eachSizeValue: tempGroup.eachSizeValue,
-            eachSizeUnit: tempGroup.eachSizeUnit,
-            innerPackCount: tempGroup.innerPackCount,
-            manufacturerPackCount: tempGroup.innerPackCount,
-            saleUnitType: tempGroup.saleUnitType,
-            productForm: tempGroup.productForm,
-            category: repOffer?.category ?? null,
-            itemDomain: (repOffer as any)?.item_domain ?? (repOffer?.canonical as any)?.item_domain ?? null
-          },
-          repOffer
-        )
+        const sufficiency = evaluateTemporaryProductIdentityAcceptance({ tempGroup, offer: repOffer })
         if (missingBothNames || !sufficiency.isSufficient) {
           // Automatic non-catalog fallback: do NOT block an otherwise commercially valid offer or batch
           // merely because provisional catalog identity is insufficient.
@@ -1706,6 +1971,15 @@ export class CatalogPublicationService {
             }
           }
         }
+      }
+    }
+
+    // Guard: never allow explicitly isolated offline test sessions to enter PRODUCTION_UI or remote DEV live publication
+    if ((manifest as any)?.wprIsolatedOfflineTestOnly === true) {
+      if (context === 'PRODUCTION_UI' || !params.allowIsolatedTestDb) {
+        blockingReasons.push(
+          `WPR_OFFLINE_TEST_PUBLISH_BLOCKED: Manifest is flagged as an isolated offline test resolution session and cannot publish to ${context}.`
+        )
       }
     }
 
@@ -1804,11 +2078,33 @@ export class CatalogPublicationService {
               prop?.decision === 'existing' && prop.matchedProductId
                 ? Number(prop.matchedProductId)
                 : null
+            const linkedTempGroup =
+              prop?.decision === 'temporary' && prop.temporaryId
+                ? manifest.temporaryProducts?.[prop.temporaryId] ?? null
+                : null
+            const wprResMeta = (prop as any)?.wprResolution as
+              | { exactComparisonAllowed?: boolean; memberLinks?: unknown[] }
+              | undefined
+            const isMultiMemberWpr = Array.isArray(wprResMeta?.memberLinks) && wprResMeta!.memberLinks.length > 1
+            const isAutoProvisionalTemp =
+              prop?.decision === 'temporary' && linkedTempGroup?.operatorDecision !== 'approved'
+            const isCatalogLinked = prodId != null && Number.isFinite(prodId)
+            const isOperatorVerifiedLink = wprResMeta
+              ? Boolean(isCatalogLinked && !isMultiMemberWpr && wprResMeta.exactComparisonAllowed)
+              : isCatalogLinked && !isAutoProvisionalTemp
+            const safeCatalogMatchStatus = isCatalogLinked
+              ? isOperatorVerifiedLink
+                ? 'verified_linked'
+                : 'candidate_pending_review'
+              : isMultiMemberWpr
+                ? 'candidate_pending_review'
+                : ass.catalogMatchStatus
             candSnapshots.push(
               buildNormalizedCandidateSnapshot(
                 offer,
                 ass,
-                prodId != null && Number.isFinite(prodId) ? prodId : null
+                isCatalogLinked ? prodId : null,
+                safeCatalogMatchStatus
               )
             )
           }
@@ -1941,6 +2237,7 @@ export class CatalogPublicationService {
       const eligibleOffersForLeafletCheck = offers.filter(
         (o) =>
           eligibleOfferKeys.includes(o.batchOfferKey) ||
+          alreadyPublishedOfferKeys.includes(o.batchOfferKey) ||
           ((!selectedOfferSet || selectedOfferSet.has(o.batchOfferKey)) &&
             manifest.proposals?.[o.batchOfferKey]?.operatorDecision === 'approved')
       )
@@ -1953,38 +2250,84 @@ export class CatalogPublicationService {
       for (const r of leafletCheck.blockingReasons) {
         if (!blockingReasons.includes(r)) blockingReasons.push(r)
       }
-      if (params.pgClient && leafletCheck.snapshots.size > 0) {
+      if (leafletCheck.snapshots.size > 0) {
+        let osClient: SqlQueryable | null = params.pgClient || null
+        let shouldCloseOsClient = false
+        const shouldEnforceLiveParentCheck =
+          context === 'PRODUCTION_UI' &&
+          params.runDatabaseReconciliation !== false &&
+          !params.allowIsolatedTestDb
         try {
-          const tblCheck = await params.pgClient.query<{ reg: string | null }>(
-            `SELECT to_regclass('public.offer_sources')::text AS reg`
-          )
-          if (tblCheck.rows[0]?.reg) {
-            for (const snap of leafletCheck.snapshots.values()) {
-              if (!snap.sourceDocumentId) continue
-              const existingSrcRes = await params.pgClient.query<Record<string, any>>(
-                `SELECT * FROM public.offer_sources WHERE source_document_id = $1 LIMIT 1`,
-                [snap.sourceDocumentId]
-              ).catch(() => ({ rows: [] as Record<string, any>[] }))
-              if (existingSrcRes.rows.length > 0) {
-                const diff = checkExistingOfferSourceConflict(existingSrcRes.rows[0], snap)
-                if (diff.hasConflict) {
-                  if (!snap.isExplicitParentCorrection) {
-                    blockingReasons.push(
-                      ...diff.reasons.map(
-                        (msg) => `${msg} Partial/ordinary publication cannot silently overwrite confirmed offer_sources.`
-                      )
-                    )
-                  } else if (diff.isLowerConfidence) {
-                    blockingReasons.push(
-                      `PARENT_SOURCE_LOWER_CONFIDENCE_CONFLICT: Unconfirmed/low-confidence metadata cannot overwrite confirmed parent source "${snap.sourceDocumentId}".`
-                    )
-                  }
-                }
+          if (
+            !osClient &&
+            params.runDatabaseReconciliation !== false &&
+            !params.allowIsolatedTestDb &&
+            !(context === 'PRODUCTION_UI' && !schemaDependenciesMet)
+          ) {
+            try {
+              const pg = createGuardedPgClient(context)
+              await pg.connect()
+              osClient = pg
+              shouldCloseOsClient = true
+            } catch (connErr: any) {
+              osClient = null
+              if (shouldEnforceLiveParentCheck) {
+                blockingReasons.push(
+                  `PARENT_SOURCE_PREFLIGHT_UNAVAILABLE: Unable to connect to Production database to verify parent leaflet compatibility against public.offer_sources (${connErr?.message || connErr}). Publication is blocked until connectivity is restored.`
+                )
               }
             }
           }
-        } catch {
-          // Schema compatibility / table checks already handle missing objects
+          if (osClient) {
+            const tblCheck = await osClient.query<{ reg: string | null }>(
+              `SELECT to_regclass('public.offer_sources')::text AS reg`
+            )
+            if (tblCheck.rows[0]?.reg) {
+              for (const snap of leafletCheck.snapshots.values()) {
+                if (!snap.sourceDocumentId) continue
+                const existingSrcRes = await osClient.query<Record<string, any>>(
+                  `SELECT * FROM public.offer_sources WHERE source_document_id = $1 LIMIT 1`,
+                  [snap.sourceDocumentId]
+                )
+                if (existingSrcRes.rows.length > 0) {
+                  const diff = checkExistingOfferSourceConflict(existingSrcRes.rows[0], snap)
+                  if (diff.hasConflict) {
+                    if (!snap.isExplicitParentCorrection) {
+                      blockingReasons.push(
+                        ...diff.reasons.map(
+                          (msg) => `${msg} Partial/ordinary publication cannot silently overwrite confirmed offer_sources.`
+                        )
+                      )
+                    } else if (diff.isLowerConfidence) {
+                      blockingReasons.push(
+                        `PARENT_SOURCE_LOWER_CONFIDENCE_CONFLICT: Unconfirmed/low-confidence metadata cannot overwrite confirmed parent source "${snap.fileName || snap.leafletId}" (${snap.sourceDocumentId}).`
+                      )
+                    }
+                  }
+                }
+              }
+            } else if (shouldEnforceLiveParentCheck) {
+              blockingReasons.push(
+                'PARENT_SOURCE_PREFLIGHT_UNAVAILABLE: Mandatory table public.offer_sources is missing in Production target database.'
+              )
+            }
+          } else if (shouldEnforceLiveParentCheck && schemaDependenciesMet) {
+            if (!blockingReasons.some((r) => r.startsWith('PARENT_SOURCE_PREFLIGHT_UNAVAILABLE'))) {
+              blockingReasons.push(
+                'PARENT_SOURCE_PREFLIGHT_UNAVAILABLE: Operational Production preflight could not acquire a database connection to verify public.offer_sources compatibility.'
+              )
+            }
+          }
+        } catch (osErr: any) {
+          if (shouldEnforceLiveParentCheck) {
+            blockingReasons.push(
+              `PARENT_SOURCE_PREFLIGHT_QUERY_FAILED: Mandatory Production parent-source compatibility check against public.offer_sources failed (${osErr?.message || osErr}). Refusing unverified publication.`
+            )
+          }
+        } finally {
+          if (shouldCloseOsClient && osClient && typeof (osClient as any).end === 'function') {
+            await (osClient as any).end().catch(() => {})
+          }
         }
       }
     }
@@ -2402,6 +2745,7 @@ export class CatalogPublicationService {
         referenceDateIso,
         enforceMetadataVerification,
         pgClient: params.pgClient,
+        runDatabaseReconciliation: !params.pgClient,
         allowIsolatedTestDb: params.allowIsolatedTestDb,
         operatorAuthorizedProductionPublish: params.operatorAuthorizedProductionPublish,
         storageBucket: evidenceBucket,
@@ -2565,6 +2909,7 @@ export class CatalogPublicationService {
         }
       }
 
+      const isWprPublication = isWprBatchManifest(manifest)
       try {
         for (const offer of offers) {
           if (!eligibleOfferKeySet.has(offer.batchOfferKey)) continue
@@ -2575,8 +2920,12 @@ export class CatalogPublicationService {
           const imgScope =
             offer.imageSubjectScope ||
             (ass.outcome === 'catalog_linked' ? 'product_package' : 'unverified')
+          // WPR publication retains full offer crops as private evidence only and skips legacy product-only crops
           const hasEvidenceThumb = Boolean(
-            imgScope === 'product_package' && offer.productThumbCropPath && fs.existsSync(offer.productThumbCropPath)
+            !isWprPublication &&
+              imgScope === 'product_package' &&
+              offer.productThumbCropPath &&
+              fs.existsSync(offer.productThumbCropPath)
           )
 
           if (hasEvidenceCard && offer.offerCardCropPath) {
@@ -2609,18 +2958,11 @@ export class CatalogPublicationService {
 
           const isNonCatalogAssortmentOrDisplay =
             ass.outcome !== 'catalog_linked' || imgScope === 'representative_assortment'
-          const effectiveDisplayImagePath =
-            offer.consumerDisplayImagePath && fs.existsSync(offer.consumerDisplayImagePath)
-              ? offer.consumerDisplayImagePath
-              : isNonCatalogAssortmentOrDisplay &&
-                  offer.consumerProductImagePath &&
-                  offer.consumerImageApprovalStatus !== 'rejected' &&
-                  offer.consumerImageApprovalStatus !== 'invalidated_identity_changed' &&
-                  offer.consumerProductImagePath !== offer.offerCardCropPath &&
-                  !offer.consumerProductImagePath.toLowerCase().includes('offer_card_crop') &&
-                  fs.existsSync(offer.consumerProductImagePath)
-                ? offer.consumerProductImagePath
-                : null
+          const effectiveDisplayImagePath = resolveWprEffectiveDisplayImagePath(
+            offer,
+            isNonCatalogAssortmentOrDisplay,
+            isWprPublication
+          )
 
           if (effectiveDisplayImagePath) {
             const displayConflict = checkImageFilePackageConflict(
@@ -2655,15 +2997,14 @@ export class CatalogPublicationService {
             ass.outcome === 'catalog_linked' &&
             imgScope === 'product_package' &&
             offer.imageSubjectScope !== 'representative_assortment' &&
-            offer.consumerProductImagePath &&
-            offer.consumerImageApprovalStatus !== 'rejected' &&
-            offer.consumerImageApprovalStatus !== 'invalidated_identity_changed' &&
-            offer.consumerProductImagePath !== offer.offerCardCropPath &&
-            !offer.consumerProductImagePath.toLowerCase().includes('offer_card_crop') &&
-            fs.existsSync(offer.consumerProductImagePath)
+            isVerifiedRightsClearedConsumerImageForPublication(
+              offer,
+              offer.consumerProductImagePath,
+              isWprPublication
+            )
           ) {
             const productImgConflict = checkImageFilePackageConflict(
-              offer.consumerProductImagePath,
+              offer.consumerProductImagePath!,
               offer.each_size_value,
               offer.each_size_unit,
               offer.inner_pack_count
@@ -2672,7 +3013,7 @@ export class CatalogPublicationService {
               storageTasks.push({
                 dedupKey: `${productImagesBucket}|products|${offer.consumerProductImagePath}|webp`,
                 bucket: productImagesBucket,
-                localFilePath: offer.consumerProductImagePath,
+                localFilePath: offer.consumerProductImagePath!,
                 scopePrefix: 'products',
                 extension: 'webp',
                 validateBucket: () =>
@@ -2913,7 +3254,6 @@ export class CatalogPublicationService {
         publishOperationId,
         sequenceNo: seqNo,
         hasSchemaVersionCol: hasJournalSchemaVersionCol,
-        skipSequenceLookup: true,
         entries
       })
     }
@@ -3052,30 +3392,66 @@ export class CatalogPublicationService {
       await client.query('BEGIN')
       txStarted = true
 
-      const schemaColsRes = await client.query<{ table_name: string; column_name: string }>(
-        `SELECT table_name, column_name
+      const schemaColsRes = await client.query<{ table_name: string; column_name: string; is_nullable?: string }>(
+        `SELECT table_name, column_name, is_nullable
          FROM information_schema.columns
          WHERE table_schema = 'public'
            AND table_name = ANY($1::text[])`,
-        [['offers', 'products', 'offer_sources', 'publication_operations', 'publication_journal_mutations', 'brands', 'brand_aliases', 'product_images', 'offer_display_images']]
+        [['offers', 'products', 'offer_sources', 'offer_product_associations', 'publication_operations', 'publication_journal_mutations', 'brands', 'brand_aliases', 'product_images', 'offer_display_images']]
       )
       const tableColsMap = new Map<string, Set<string>>()
+      const tableColNullabilityMap = new Map<string, Map<string, string>>()
       for (const row of schemaColsRes.rows) {
         const set = tableColsMap.get(row.table_name) || new Set<string>()
         set.add(row.column_name)
         tableColsMap.set(row.table_name, set)
+        if (row.is_nullable) {
+          const nullMap = tableColNullabilityMap.get(row.table_name) || new Map<string, string>()
+          nullMap.set(row.column_name, row.is_nullable)
+          tableColNullabilityMap.set(row.table_name, nullMap)
+        }
       }
       const offerCols = tableColsMap.get('offers') || new Set<string>()
+      const offerNullMap = tableColNullabilityMap.get('offers') || new Map<string, string>()
       const productCols = tableColsMap.get('products') || new Set<string>()
       const offerSourceCols = tableColsMap.get('offer_sources') || new Set<string>()
+      const offerAssocCols = tableColsMap.get('offer_product_associations') || new Set<string>()
       const pubOpCols = tableColsMap.get('publication_operations') || new Set<string>()
       const brandCols = tableColsMap.get('brands') || new Set<string>()
+
+      const runtimeEpoch: SystemRuntimeEpochState = await loadSystemRuntimeState(client, {
+        allowPre024LegacyFallback: Boolean(params.allowIsolatedTestDb)
+      })
+      if (
+        runtimeEpoch.exists &&
+        isWprBatchManifest(manifest) &&
+        !(manifest as any)?.wprIsolatedOfflineTestOnly
+      ) {
+        const manifestResetGen = (manifest as any)?.wprResetGeneration
+        const manifestEpochId = (manifest as any)?.wprCatalogEpochId
+        const epochCheck = evaluateBatchEpochStaleness({
+          liveState: runtimeEpoch,
+          session: {
+            resetGeneration: manifestResetGen ?? null,
+            catalogEpochId: manifestEpochId ?? null,
+            isolatedOfflineTestOnly: Boolean((manifest as any)?.wprIsolatedOfflineTestOnly)
+          } as any,
+          offers: []
+        })
+        if (epochCheck.sessionStale) {
+          throw new Error(epochCheck.sessionStaleReason!)
+        }
+      }
       hasJournalSchemaVersionCol = Boolean(tableColsMap.get('publication_journal_mutations')?.has('journal_schema_version'))
 
       const journalCheck = await client.query<{ reg: string | null }>(
         `SELECT to_regclass('public.publication_operations')::text AS reg`
       )
       hasJournalTables = Boolean(journalCheck.rows[0]?.reg)
+      const assocTblCheck = await client.query<{ reg: string | null }>(
+        `SELECT to_regclass('public.offer_product_associations')::text AS reg`
+      )
+      const hasOfferAssocTable = Boolean(assocTblCheck.rows[0]?.reg)
 
       if (hasJournalTables) {
         await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`idemp:${effectiveIdempotencyKey}`])
@@ -3097,6 +3473,23 @@ export class CatalogPublicationService {
           }
           if (prevOp.status === 'completed' || prevOp.status === 'noop') {
             await client.query('ROLLBACK')
+            writeAttemptRecord(
+              {
+                publishOperationId: String(prevOp.publish_operation_id),
+                batchId: manifest.batchId,
+                context: attemptCtxKey as PublicationAttemptRecord['context'],
+                idempotencyKey: effectiveIdempotencyKey,
+                payloadFingerprint,
+                status: 'confirmed_commit',
+                stagedExclusiveObjects: [...exclusiveStagedForRollback],
+                cleanupStatus: exclusiveStagedForRollback.length > 0 ? 'preserved_committed' : 'not_needed',
+                unresolvedCleanupObligations: [],
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                resolvedAt: new Date().toISOString()
+              },
+              params.attemptJournalPath
+            )
             const mutOffers = await client.query<{ record_pk: string }>(
               `SELECT record_pk FROM public.publication_journal_mutations
                WHERE publish_operation_id = $1 AND table_name = 'offers'`,
@@ -3353,6 +3746,25 @@ export class CatalogPublicationService {
                   const hasLegacyTitle = offerSourceCols.has('title')
                   const hasLegacyDates = offerSourceCols.has('valid_from') && offerSourceCols.has('valid_to')
                   const isCorrection = conflictCheck.hasConflict && snap.isExplicitParentCorrection
+                  const updSqlParams: any[] = isCorrection
+                    ? [parentSourceId, smId, pdfSha, fName, lTitle, validFrom, validTo, locScope, cityId, regionId]
+                    : [parentSourceId, pdfSha, fName, lTitle, validFrom, validTo, locScope, cityId, regionId]
+                  const extraSetClauses: string[] = []
+                  const addOptSrcUpdate = (col: string, val: any, cast?: string) => {
+                    if (!offerSourceCols.has(col) || val === undefined) return
+                    updSqlParams.push(val)
+                    const pExpr = `$${updSqlParams.length}${cast ? `::${cast}` : ''}`
+                    extraSetClauses.push(
+                      isCorrection ? `${col} = ${pExpr}` : `${col} = COALESCE(${col}, ${pExpr})`
+                    )
+                  }
+                  addOptSrcUpdate('applicable_city_ids', snap.applicableCityIds, 'text[]')
+                  addOptSrcUpdate('applicable_branch_labels', snap.applicableBranchLabels, 'text[]')
+                  addOptSrcUpdate('location_restriction_text', snap.locationRestrictionText)
+                  addOptSrcUpdate('location_scope_confidence', snap.locationScopeConfidence)
+                  addOptSrcUpdate('default_loyalty_requirement', snap.defaultLoyaltyRequirement)
+                  addOptSrcUpdate('default_loyalty_program_name', snap.defaultLoyaltyProgramName)
+                  const extraSetSql = extraSetClauses.length > 0 ? `${extraSetClauses.join(',\n                          ')},` : ''
                   const updRes = await client.query<Record<string, any>>(
                     isCorrection
                       ? `UPDATE public.offer_sources SET
@@ -3367,26 +3779,26 @@ export class CatalogPublicationService {
                           location_scope = COALESCE($8, location_scope),
                           city_id = CASE WHEN COALESCE($8, location_scope) = 'city' THEN $9 ELSE NULL END,
                           region_id = CASE WHEN COALESCE($8, location_scope) = 'national' THEN NULL ELSE COALESCE($10, region_id) END,
+                          ${extraSetSql}
                           updated_at = now()
                          WHERE id = $1
                          RETURNING *`
                       : `UPDATE public.offer_sources SET
-                          pdf_sha256 = COALESCE(pdf_sha256, $3),
-                          file_name = COALESCE(file_name, $4),
-                          leaflet_title = COALESCE(leaflet_title, $5),
-                          ${hasLegacyTitle ? 'title = COALESCE(title, $5),' : ''}
-                          ${hasLegacyDates ? 'valid_from = COALESCE(valid_from, $6), valid_to = COALESCE(valid_to, $7),' : ''}
-                          offer_start_date = COALESCE(offer_start_date, $6),
-                          offer_end_date = COALESCE(offer_end_date, $7),
-                          location_scope = COALESCE(location_scope, $8),
-                          city_id = COALESCE(city_id, $9),
-                          region_id = COALESCE(region_id, $10),
+                          pdf_sha256 = COALESCE(pdf_sha256, $2),
+                          file_name = COALESCE(file_name, $3),
+                          leaflet_title = COALESCE(leaflet_title, $4),
+                          ${hasLegacyTitle ? 'title = COALESCE(title, $4),' : ''}
+                          ${hasLegacyDates ? 'valid_from = COALESCE(valid_from, $5), valid_to = COALESCE(valid_to, $6),' : ''}
+                          offer_start_date = COALESCE(offer_start_date, $5),
+                          offer_end_date = COALESCE(offer_end_date, $6),
+                          location_scope = COALESCE(location_scope, $7),
+                          city_id = COALESCE(city_id, $8),
+                          region_id = COALESCE(region_id, $9),
+                          ${extraSetSql}
                           updated_at = now()
                          WHERE id = $1
                          RETURNING *`,
-                    isCorrection
-                      ? [parentSourceId, smId, pdfSha, fName, lTitle, validFrom, validTo, locScope, cityId, regionId]
-                      : [parentSourceId, smId, pdfSha, fName, lTitle, validFrom, validTo, locScope, cityId, regionId]
+                    updSqlParams
                   )
                   sourceIdMap.set(sDocId, parentSourceId)
                   if (lId) sourceIdMap.set(lId, parentSourceId)
@@ -3435,41 +3847,70 @@ export class CatalogPublicationService {
               } else {
                 const hasLegacyTitle = offerSourceCols.has('title')
                 const hasLegacyDates = offerSourceCols.has('valid_from') && offerSourceCols.has('valid_to')
+                const insSrcCols: string[] = [
+                  'source_type',
+                  'supermarket_id',
+                  'source_document_id',
+                  'pdf_sha256',
+                  'file_name',
+                  'leaflet_title',
+                  ...(hasLegacyTitle ? ['title'] : []),
+                  ...(hasLegacyDates ? ['valid_from', 'valid_to'] : []),
+                  'offer_start_date',
+                  'offer_end_date',
+                  'location_scope',
+                  'city_id',
+                  'region_id'
+                ]
+                const insSrcVals: string[] = [
+                  "'leaflet_pdf'",
+                  '$1',
+                  '$2',
+                  '$3',
+                  '$4',
+                  '$5',
+                  ...(hasLegacyTitle ? ['$5'] : []),
+                  ...(hasLegacyDates ? ['$6', '$7'] : []),
+                  '$6',
+                  '$7',
+                  '$8',
+                  '$9',
+                  '$10'
+                ]
+                const insSrcParams: any[] = [
+                  smId,
+                  sDocId,
+                  pdfSha,
+                  fName,
+                  lTitle,
+                  validFrom,
+                  validTo,
+                  locScope,
+                  cityId,
+                  regionId
+                ]
+                const addOptSrcIns = (col: string, val: any, cast?: string) => {
+                  if (!offerSourceCols.has(col) || val === null || val === undefined) return
+                  insSrcCols.push(col)
+                  insSrcParams.push(val)
+                  insSrcVals.push(`$${insSrcParams.length}${cast ? `::${cast}` : ''}`)
+                }
+                addOptSrcIns('applicable_city_ids', snap.applicableCityIds, 'text[]')
+                addOptSrcIns('applicable_branch_labels', snap.applicableBranchLabels, 'text[]')
+                addOptSrcIns('location_restriction_text', snap.locationRestrictionText)
+                addOptSrcIns('location_scope_confidence', snap.locationScopeConfidence)
+                addOptSrcIns('default_loyalty_requirement', snap.defaultLoyaltyRequirement)
+                addOptSrcIns('default_loyalty_program_name', snap.defaultLoyaltyProgramName)
+
                 const srcRes = await client.query<{ id: string; is_new: boolean }>(
                   `INSERT INTO public.offer_sources (
-                    source_type,
-                    supermarket_id,
-                    source_document_id,
-                    pdf_sha256,
-                    file_name,
-                    leaflet_title,
-                    ${hasLegacyTitle ? 'title,' : ''}
-                    ${hasLegacyDates ? 'valid_from, valid_to,' : ''}
-                    offer_start_date,
-                    offer_end_date,
-                    location_scope,
-                    city_id,
-                    region_id
+                    ${insSrcCols.join(',\n                    ')}
                   ) VALUES (
-                    'leaflet_pdf', $1, $2, $3, $4, $5,
-                    ${hasLegacyTitle ? '$5,' : ''}
-                    ${hasLegacyDates ? '$6, $7,' : ''}
-                    $6, $7, $8, $9, $10
+                    ${insSrcVals.join(', ')}
                   )
                   ON CONFLICT (source_document_id) DO NOTHING
                   RETURNING *, true AS is_new`,
-                  [
-                    smId,
-                    sDocId,
-                    pdfSha,
-                    fName,
-                    lTitle,
-                    validFrom,
-                    validTo,
-                    locScope,
-                    cityId,
-                    regionId
-                  ]
+                  insSrcParams
                 )
                 await client.query('RELEASE SAVEPOINT offer_sources_sp')
                 if (srcRes.rows.length > 0) {
@@ -3526,18 +3967,40 @@ export class CatalogPublicationService {
       const finalizedPlan = preflight.finalizedPublicationPlan || null
       const catalogLinkedTempIds = new Set<string>()
       for (const offer of offers) {
-        if (!eligibleOfferKeySet.has(offer.batchOfferKey)) continue
+        const isEligibleOrAlreadyPub =
+          eligibleOfferKeySet.has(offer.batchOfferKey) ||
+          alreadyPublishedKeySet.has(offer.batchOfferKey)
+        if (!isEligibleOrAlreadyPub) continue
+        const prop = manifest.proposals[offer.batchOfferKey]
+        const wprMemberLinks = Array.isArray((prop as any)?.wprResolution?.memberLinks)
+          ? ((prop as any).wprResolution.memberLinks as Array<{
+              targetKind?: string
+              targetType?: string
+              reconciledTemporaryKey?: string | null
+            }>)
+          : []
         const planEntry = finalizedPlan?.entriesByOfferKey?.[offer.batchOfferKey]
-        if (planEntry) {
+        if (planEntry && planEntry.decision !== 'already_published') {
           if (planEntry.decision === 'new_product_group' && planEntry.temporaryId) {
             catalogLinkedTempIds.add(planEntry.temporaryId)
+          }
+          if (planEntry.decision !== 'non_catalog' && planEntry.decision !== 'deferred') {
+            for (const ml of wprMemberLinks) {
+              const isNew = ml.targetKind === 'new' || ml.targetType === 'new_product' || (!ml.targetKind && !ml.targetType && Boolean(ml.reconciledTemporaryKey))
+              if (isNew && ml.reconciledTemporaryKey) catalogLinkedTempIds.add(ml.reconciledTemporaryKey)
+            }
           }
           continue
         }
         const assessment = preflight.nonCatalogAssessmentByOffer?.[offer.batchOfferKey]
-        const prop = manifest.proposals[offer.batchOfferKey]
-        if (assessment?.outcome === 'catalog_linked' && prop?.decision === 'temporary' && prop.temporaryId) {
-          catalogLinkedTempIds.add(prop.temporaryId)
+        if (assessment?.outcome === 'catalog_linked' || alreadyPublishedKeySet.has(offer.batchOfferKey) || planEntry?.decision === 'already_published') {
+          if (prop?.decision === 'temporary' && prop.temporaryId) {
+            catalogLinkedTempIds.add(prop.temporaryId)
+          }
+          for (const ml of wprMemberLinks) {
+            const isNew = ml.targetKind === 'new' || ml.targetType === 'new_product' || (!ml.targetKind && !ml.targetType && Boolean(ml.reconciledTemporaryKey))
+            if (isNew && ml.reconciledTemporaryKey) catalogLinkedTempIds.add(ml.reconciledTemporaryKey)
+          }
         }
       }
 
@@ -3549,14 +4012,18 @@ export class CatalogPublicationService {
       const newlyCreatedProductIds = new Set<string>()
       const resolvedBrandIdByNormKey = new Map<string, string>()
       const prefetchedBrandsByNormKey = new Map<string, Record<string, any>>()
+      const prefetchedBrandsById = new Map<string, Record<string, any>>()
       const journaledBrandIds = new Set<string>()
 
-      if (productCols.has('brand_id') && brandCols.size > 0 && publishableTempGroups.length > 0) {
+      if (productCols.has('brand_id') && brandCols.size > 0) {
         try {
           const allBrandsRes = await client.query<Record<string, any>>(
             `SELECT * FROM public.brands WHERE COALESCE(is_active, true) = true`
           )
           for (const brRow of allBrandsRes.rows || []) {
+            if (brRow.id != null) {
+              prefetchedBrandsById.set(String(brRow.id), brRow)
+            }
             if (brRow.normalized_key) {
               prefetchedBrandsByNormKey.set(String(brRow.normalized_key).toLowerCase(), brRow)
             }
@@ -3605,10 +4072,19 @@ export class CatalogPublicationService {
         const hasReliableProdIdentityFacts = Boolean(
           tempInnerPackCount !== null && tempSaleUnit !== null
         )
-        const effProdVerificationStatus =
-          isOperatorVerifiedTemp && hasReliableProdIdentityFacts ? 'verified' : 'candidate'
-        const effProdVerificationBasis =
-          effProdVerificationStatus === 'verified' ? prodVerificationBasis : 'auto_extraction_provisional'
+        const wprQuality = (tempGroup as any).wprIdentityQuality as 'supported' | 'provisional' | undefined
+        const effProdVerificationStatus = wprQuality
+          ? 'candidate'
+          : isOperatorVerifiedTemp && hasReliableProdIdentityFacts
+            ? 'verified'
+            : 'candidate'
+        const effProdVerificationBasis = wprQuality
+          ? wprQuality === 'supported'
+            ? 'product_resolver_v2_supported'
+            : 'product_resolver_v2_provisional'
+          : effProdVerificationStatus === 'verified'
+            ? prodVerificationBasis
+            : 'auto_extraction_provisional'
         const effProdVerifiedBy = effProdVerificationStatus === 'verified' ? prodVerifiedBy : null
 
         const lockKey = `prod_xact_lock:${(tempGroup.brandNameEn || tempGroup.brandKey).toLowerCase()}:${(tempGroup.productNameEn || tempGroup.productNameAr || '').toLowerCase()}:${tempGroup.eachSizeValue || 'none'}:${(tempGroup.eachSizeUnit || '').toLowerCase()}:${tempInnerPackCount ?? 'unknown'}:${tempSaleUnit ?? 'unknown'}:${tempVariantNorm}`
@@ -3660,12 +4136,21 @@ export class CatalogPublicationService {
       const prefetchedProdsByNameAr = new Map<string, any[]>()
       let prodPrefetchUsable = false
       if (allTempNameEns.length > 0 || allTempNameArs.length > 0) {
+        const modColName = productCols.has('moderation_status') ? 'moderation_status' : 'verification_status'
         try {
+          const prefProdsSql = productCols.has('brand_name')
+            ? `SELECT * FROM public.products
+               WHERE (name_en = ANY($1::text[]) OR name_ar = ANY($2::text[]))
+                 AND COALESCE(is_active, true) = true
+                 AND COALESCE(${modColName}, 'clear') <> 'rejected'`
+            : `SELECT p.*, b.name_en AS joined_brand_name_en
+               FROM public.products p
+               LEFT JOIN public.brands b ON b.id = p.brand_id
+               WHERE (p.name_en = ANY($1::text[]) OR p.name_ar = ANY($2::text[]))
+                 AND COALESCE(p.is_active, true) = true
+                 AND COALESCE(p.${modColName}, 'clear') <> 'rejected'`
           const prefProdsRes = await client.query(
-            `SELECT * FROM public.products
-             WHERE (name_en = ANY($1::text[]) OR name_ar = ANY($2::text[]))
-               AND COALESCE(is_active, true) = true
-               AND COALESCE(verification_status, 'verified') <> 'rejected'`,
+            prefProdsSql,
             [allTempNameEns, allTempNameArs]
           )
           const rows = prefProdsRes.rows || []
@@ -3718,61 +4203,126 @@ export class CatalogPublicationService {
           for (const row of rawCandidates) {
             const rid = String(row.id)
             if (seenIds.has(rid)) continue
-            if ((row.brand_name || '').trim().toLowerCase() !== targetBrandNorm) continue
+            const rowBrandNorm = String(
+              row.brand_name ??
+                row.joined_brand_name_en ??
+                (row.brand_id ? prefetchedBrandsById.get(String(row.brand_id))?.name_en : '') ??
+                ''
+            )
+              .trim()
+              .toLowerCase()
+            if (rowBrandNorm !== targetBrandNorm) continue
             seenIds.add(rid)
             candidateRows.push(row)
           }
         } else {
-          const existingCheck = await client.query(
-            `SELECT * FROM public.products
-             WHERE (name_en = $1 OR name_ar = $2)
-               AND LOWER(btrim(COALESCE(brand_name, ''))) = LOWER(btrim(COALESCE($3, '')))
-               AND COALESCE(is_active, true) = true
-               AND COALESCE(verification_status, 'verified') <> 'rejected'
-             LIMIT 25`,
-            [tempGroup.productNameEn, tempGroup.productNameAr, tempGroup.brandNameEn]
-          )
+          const modColName = productCols.has('moderation_status') ? 'moderation_status' : 'verification_status'
+          const existingCheck = productCols.has('brand_name')
+            ? await client.query(
+                `SELECT * FROM public.products
+                 WHERE (name_en = $1 OR name_ar = $2)
+                   AND LOWER(btrim(COALESCE(brand_name, ''))) = LOWER(btrim(COALESCE($3, '')))
+                   AND COALESCE(is_active, true) = true
+                   AND COALESCE(${modColName}, 'clear') <> 'rejected'
+                 LIMIT 25`,
+                [tempGroup.productNameEn, tempGroup.productNameAr, tempGroup.brandNameEn]
+              )
+            : await client.query(
+                `SELECT p.*, b.name_en AS joined_brand_name_en
+                 FROM public.products p
+                 LEFT JOIN public.brands b ON b.id = p.brand_id
+                 WHERE (p.name_en = $1 OR p.name_ar = $2)
+                   AND LOWER(btrim(COALESCE(b.name_en, ''))) = LOWER(btrim(COALESCE($3, '')))
+                   AND COALESCE(p.is_active, true) = true
+                   AND COALESCE(p.${modColName}, 'clear') <> 'rejected'
+                 LIMIT 25`,
+                [tempGroup.productNameEn, tempGroup.productNameAr, tempGroup.brandNameEn]
+              )
           candidateRows = existingCheck.rows || []
         }
 
-        const exactMatchingExistingRow = !hasReliableProdIdentityFacts
-          ? undefined
-          : candidateRows.find((row: any) => {
-              const rowHasSizeCols =
-                row.each_size_value !== undefined || row.each_size_unit !== undefined
-              if (!rowHasSizeCols) return true
+        const isWprProvisionalTemp =
+          String((tempGroup as any).wprIdentityQuality || '').toLowerCase() === 'provisional'
+        const hasWprCompatMetadata = Boolean(
+          (tempGroup as any).wprIdentityQuality ||
+            (tempGroup as any).wprIdentityType ||
+            (tempGroup as any).wprModelNumber ||
+            (tempGroup as any).wprPackageForm ||
+            (tempGroup as any).wprPackagingType ||
+            ((tempGroup as any).wprAttributes && Object.keys((tempGroup as any).wprAttributes).length > 0)
+        )
+        const preResolvedWprBrandId: string | null =
+          (tempGroup as any).wprBrandId ||
+          (tempGroup.brandKey ? prefetchedBrandsByNormKey.get(String(tempGroup.brandKey).toLowerCase())?.id : null) ||
+          null
 
-              const rowPack = row.inner_pack_count != null ? Number(row.inner_pack_count) : null
-              const rowSaleUnit = row.sale_unit_type ? normalizeMeasurementUnitCode(row.sale_unit_type) : null
-              if (rowPack === null || rowSaleUnit === null) return false
+        const exactMatchingExistingRow =
+          !hasReliableProdIdentityFacts || isWprProvisionalTemp
+            ? undefined
+            : candidateRows.find((row: any) => {
+                if (String((row as any).identity_quality || '').toLowerCase() === 'provisional') {
+                  return false
+                }
+                if (hasWprCompatMetadata) {
+                  return areCatalogRowAndWprIdentityCompatible(
+                    row,
+                    {
+                      quality: (tempGroup as any).wprIdentityQuality || 'supported',
+                      identityType: (tempGroup as any).wprIdentityType ?? null,
+                      brandId: preResolvedWprBrandId,
+                      brandName: tempGroup.brandNameEn || tempGroup.brandNameAr || null,
+                      unbranded: (tempGroup as any).wprUnbranded === true || !tempGroup.brandNameEn,
+                      nameEn: tempGroup.productNameEn,
+                      nameAr: tempGroup.productNameAr,
+                      variant: tempGroup.variantOrFlavor ?? null,
+                      sizeValue: tempGroup.eachSizeValue ?? null,
+                      sizeUnit: tempGroup.eachSizeUnit ?? null,
+                      packCount: tempInnerPackCount ?? 1,
+                      packagingType: (tempGroup as any).wprPackagingType ?? null,
+                      packageForm: (tempGroup as any).wprPackageForm ?? null,
+                      modelNumber: (tempGroup as any).wprModelNumber ?? null,
+                      saleUnitType: tempSaleUnit ?? null,
+                      fatContent: tempGroup.fatContent ?? null,
+                      attributes: (tempGroup as any).wprAttributes ?? null
+                    },
+                    preResolvedWprBrandId
+                  )
+                }
+                const rowHasSizeCols =
+                  row.each_size_value !== undefined || row.each_size_unit !== undefined
+                if (!rowHasSizeCols) return true
 
-              const packCompat = arePackConfigsStrictlyCompatible({
-                sizeValue1: tempGroup.eachSizeValue,
-                sizeUnit1: tempGroup.eachSizeUnit,
-                packCount1: tempInnerPackCount!,
-                sizeValue2: row.each_size_value != null ? Number(row.each_size_value) : null,
-                sizeUnit2: row.each_size_unit ?? null,
-                packCount2: rowPack
+                const rowPack = row.inner_pack_count != null ? Number(row.inner_pack_count) : null
+                const rowSaleUnit = row.sale_unit_type ? normalizeMeasurementUnitCode(row.sale_unit_type) : null
+                if (rowPack === null || rowSaleUnit === null) return false
+
+                const packCompat = arePackConfigsStrictlyCompatible({
+                  sizeValue1: tempGroup.eachSizeValue,
+                  sizeUnit1: tempGroup.eachSizeUnit,
+                  packCount1: tempInnerPackCount!,
+                  sizeValue2: row.each_size_value != null ? Number(row.each_size_value) : null,
+                  sizeUnit2: row.each_size_unit ?? null,
+                  packCount2: rowPack
+                })
+                if (!packCompat.isCompatible) return false
+
+                if (rowSaleUnit !== tempSaleUnit) return false
+
+                const rowVariantNorm = normVariant(row.variant_or_flavor)
+                if (tempVariantNorm !== rowVariantNorm) return false
+
+                if (productCols.has('product_form') && normVariant(tempGroup.productForm) !== normVariant(row.product_form)) return false
+                if (productCols.has('fat_content') && normVariant(tempGroup.fatContent) !== normVariant(row.fat_content)) return false
+
+                return true
               })
-              if (!packCompat.isCompatible) return false
-
-              if (rowSaleUnit !== tempSaleUnit) return false
-
-              const rowVariantNorm = normVariant(row.variant_or_flavor)
-              if (tempVariantNorm !== rowVariantNorm) return false
-
-              if (productCols.has('product_form') && normVariant(tempGroup.productForm) !== normVariant(row.product_form)) return false
-              if (productCols.has('fat_content') && normVariant(tempGroup.fatContent) !== normVariant(row.fat_content)) return false
-
-              return true
-            })
 
         if (exactMatchingExistingRow) {
           const permanentProductId = String(exactMatchingExistingRow.id)
           validatedProdRowCache.set(permanentProductId, exactMatchingExistingRow)
           reusedProductsCount++
           createdProductMap[tempGroup.temporaryId] = permanentProductId
-          if (prep.isOperatorVerifiedTemp) {
+          if (prep.isOperatorVerifiedTemp && !isWprBatchManifest(manifest)) {
             this.cacheService.recordVerifiedMatch({
               attrs: {
                 brandKey: tempGroup.brandKey,
@@ -3912,7 +4462,7 @@ export class CatalogPublicationService {
           }
         }
 
-        const canonicalProdKey = buildCompleteCanonicalProductKey({
+        const baseCanonicalProdKey = buildCompleteCanonicalProductKey({
           brandName: tempGroup.brandNameEn || tempGroup.brandNameAr,
           brandStatus: rawBrandForProd ? 'known' : 'unknown',
           nameEn: tempGroup.productNameEn,
@@ -3925,15 +4475,90 @@ export class CatalogPublicationService {
           innerPackCount: tempInnerPackCount,
           saleUnitType: tempSaleUnit
         })
+        const wprStrictDistKey = (tempGroup as any).wprIdentityQuality
+          ? buildStrictWprIdentityKey({
+              identity_type: (tempGroup as any).wprIdentityType || 'packaged_product',
+              brand_key: tempGroup.brandKey || 'unknown',
+              name_en: tempGroup.productNameEn || null,
+              name_ar: tempGroup.productNameAr || null,
+              variant_en: tempGroup.variantOrFlavor || null,
+              size_value: tempGroup.eachSizeValue ?? null,
+              size_unit: tempGroup.eachSizeUnit ?? null,
+              pack_count: tempInnerPackCount ?? null,
+              packaging: (tempGroup as any).wprPackagingType || null,
+              package_form: (tempGroup as any).wprPackageForm || null,
+              model: (tempGroup as any).wprModelNumber || null,
+              sale_unit_type: tempSaleUnit || null,
+              attributes: (tempGroup as any).wprAttributes || null
+            })
+          : null
+        const hasExtraWprTraits = Boolean(
+          (tempGroup as any).wprIdentityQuality === 'provisional' ||
+            (tempGroup as any).wprModelNumber ||
+            (tempGroup as any).wprPackageForm ||
+            (tempGroup as any).wprPackagingType ||
+            ((tempGroup as any).wprAttributes && Object.keys((tempGroup as any).wprAttributes).length > 0)
+        )
+        const canonicalProdKey =
+          baseCanonicalProdKey && hasExtraWprTraits && wprStrictDistKey
+            ? `${baseCanonicalProdKey}#wpr:${crypto
+                .createHash('sha1')
+                .update(
+                  (tempGroup as any).wprIdentityQuality === 'provisional'
+                    ? `${wprStrictDistKey}|prov:${tempGroup.temporaryId}`
+                    : wprStrictDistKey
+                )
+                .digest('hex')
+                .slice(0, 12)}`
+            : baseCanonicalProdKey
 
         const prodFields: Array<[string, any, string?]> = [
           ['name_en', tempGroup.productNameEn],
           ['name_ar', tempGroup.productNameAr],
-          ['brand_name', tempGroup.brandNameEn],
+          ...(productCols.size === 0 || productCols.has('brand_name')
+            ? [['brand_name', tempGroup.brandNameEn] as [string, any, string?]]
+            : []),
+          ...(productCols.has('category_id')
+            ? [['category_id', (tempGroup as any).wprCategoryId ?? null, 'uuid'] as [string, any, string?]]
+            : []),
           ...(productCols.has('brand_id') ? [['brand_id', resolvedProdBrandId, 'uuid'] as [string, any, string?]] : []),
           ['variant_or_flavor', tempGroup.variantOrFlavor],
           ...(productCols.has('product_form') ? [['product_form', tempGroup.productForm || null] as [string, any, string?]] : []),
           ...(productCols.has('fat_content') ? [['fat_content', tempGroup.fatContent || null] as [string, any, string?]] : []),
+          ...(productCols.has('category_attributes')
+            ? [
+                [
+                  'category_attributes',
+                  JSON.stringify(
+                    (tempGroup as any).wprAttributes && typeof (tempGroup as any).wprAttributes === 'object'
+                      ? (tempGroup as any).wprAttributes
+                      : {}
+                  ),
+                  'jsonb'
+                ] as [string, any, string?]
+              ]
+            : []),
+          ...(productCols.has('identity_type')
+            ? [['identity_type', (tempGroup as any).wprIdentityType ?? null] as [string, any, string?]]
+            : []),
+          ...(productCols.has('identity_quality')
+            ? [['identity_quality', (tempGroup as any).wprIdentityQuality ?? null] as [string, any, string?]]
+            : []),
+          ...(productCols.has('model_number')
+            ? [['model_number', (tempGroup as any).wprModelNumber ?? null] as [string, any, string?]]
+            : []),
+          ...(productCols.has('package_form')
+            ? [['package_form', (tempGroup as any).wprPackageForm ?? null] as [string, any, string?]]
+            : []),
+          ...(productCols.has('packaging_type')
+            ? [['packaging_type', (tempGroup as any).wprPackagingType ?? null] as [string, any, string?]]
+            : []),
+          ...(productCols.has('resolution_source')
+            ? [['resolution_source', (tempGroup as any).wprIdentityQuality ? 'wifran_product_resolver_v2' : null] as [string, any, string?]]
+            : []),
+          ...(productCols.has('resolution_batch_id')
+            ? [['resolution_batch_id', (tempGroup as any).wprResolutionBatchId ?? null] as [string, any, string?]]
+            : []),
           ...(productCols.has('canonical_product_key')
             ? [['canonical_product_key', canonicalProdKey || null] as [string, any, string?]]
             : []),
@@ -3941,9 +4566,13 @@ export class CatalogPublicationService {
           ['each_size_unit', normalizeMeasurementUnitCode(tempGroup.eachSizeUnit)],
           ['inner_pack_count', tempInnerPackCount],
           ['sale_unit_type', tempSaleUnit],
-          ['verification_status', effProdVerificationStatus],
-          ['verification_basis', effProdVerificationBasis],
-          ['verified_by', effProdVerifiedBy]
+          ...(productCols.has('moderation_status')
+            ? [['moderation_status', effProdVerificationStatus === 'rejected' ? 'rejected' : 'clear'] as [string, any, string?]]
+            : [
+                ['verification_status', effProdVerificationStatus] as [string, any, string?],
+                ['verification_basis', effProdVerificationBasis] as [string, any, string?],
+                ['verified_by', effProdVerifiedBy] as [string, any, string?]
+              ])
         ]
         pendingProductInserts.push({ prep, prodFields })
       }
@@ -3977,7 +4606,8 @@ export class CatalogPublicationService {
       for (let i = 0; i < pendingProductInserts.length; i += PROD_CHUNK_SIZE) {
         const chunk = pendingProductInserts.slice(i, i + PROD_CHUNK_SIZE)
         const baseFields = chunk[0].prodFields
-        const prodColsSql = [...baseFields.map((f) => f[0]), 'verified_at']
+        const hasVerifiedAtCol = productCols.size === 0 || productCols.has('verified_at')
+        const prodColsSql = hasVerifiedAtCol ? [...baseFields.map((f) => f[0]), 'verified_at'] : baseFields.map((f) => f[0])
         const verStatusOffset = baseFields.findIndex((f) => f[0] === 'verification_status')
         const paramsPerRow = baseFields.length
         const allParams: any[] = []
@@ -3989,8 +4619,12 @@ export class CatalogPublicationService {
           const placeholders = item.prodFields.map((f, fIdx) =>
             f[2] ? `$${baseIdx + fIdx + 1}::${f[2]}` : `$${baseIdx + fIdx + 1}`
           )
-          const verParamNum = baseIdx + verStatusOffset + 1
-          placeholders.push(`CASE WHEN $${verParamNum} = 'verified' THEN now() ELSE NULL END`)
+          if (hasVerifiedAtCol && verStatusOffset >= 0) {
+            const verParamNum = baseIdx + verStatusOffset + 1
+            placeholders.push(`CASE WHEN $${verParamNum} = 'verified' THEN now() ELSE NULL END`)
+          } else if (hasVerifiedAtCol) {
+            placeholders.push(`NULL::timestamptz`)
+          }
           valueTuplesSql.push(`(${placeholders.join(', ')})`)
           for (const f of item.prodFields) {
             allParams.push(f[1])
@@ -4011,7 +4645,7 @@ export class CatalogPublicationService {
         const usedRowIndices = new Set<number>()
         const matchedPairs: Array<{ prep: (typeof chunk)[number]['prep']; row: any }> = []
         const minimalMockRows = returnedRows.every(
-          (row: any) => row && !('brand_name' in row) && !('each_size_value' in row)
+          (row: any) => row && !('name_en' in row) && !('brand_name' in row) && !('each_size_value' in row)
         )
 
         for (let r = 0; r < chunk.length; r++) {
@@ -4034,11 +4668,15 @@ export class CatalogPublicationService {
           })
           let foundIdx = returnedRows.findIndex((row: any, idx: number) => {
             if (usedRowIndices.has(idx)) return false
+            const resolvedRowBrand =
+              row.brand_name !== undefined
+                ? row.brand_name
+                : (row.brand_id ? prefetchedBrandsById.get(String(row.brand_id))?.name_en : null) ?? prep.tempGroup.brandNameEn
             const rowSig = buildProdMatchSig({
               canonicalKey: canonicalKeyField ? row.canonical_product_key : null,
               nameEn: row.name_en,
               nameAr: row.name_ar,
-              brandName: row.brand_name,
+              brandName: resolvedRowBrand,
               variant: row.variant_or_flavor,
               sizeVal: row.each_size_value,
               sizeUnit: row.each_size_unit,
@@ -4076,7 +4714,7 @@ export class CatalogPublicationService {
               }
             })
           }
-          if (prep.isOperatorVerifiedTemp) {
+          if (prep.isOperatorVerifiedTemp && !isWprBatchManifest(manifest)) {
             this.cacheService.recordVerifiedMatch({
               attrs: {
                 brandKey: prep.tempGroup.brandKey,
@@ -4126,14 +4764,25 @@ export class CatalogPublicationService {
         new Set(
           offers
             .filter((o) => eligibleOfferKeySet.has(o.batchOfferKey))
-            .map((o) => manifest.proposals?.[o.batchOfferKey]?.matchedProductId)
+            .flatMap((o) => {
+              const prop = manifest.proposals?.[o.batchOfferKey] as any
+              const ids: string[] = []
+              if (prop?.matchedProductId) ids.push(String(prop.matchedProductId))
+              const links = prop?.wprResolution?.memberLinks
+              if (Array.isArray(links)) {
+                for (const l of links) {
+                  if (l?.existingProductId) ids.push(String(l.existingProductId))
+                }
+              }
+              return ids
+            })
             .filter((id): id is string => Boolean(id) && !validatedProdRowCache.has(String(id)))
         )
       )
       if (existingMatchedIdsToPrefetch.length > 0) {
         try {
           const prefExistingRes = await client.query(
-            `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
+            `SELECT *
              FROM public.products WHERE id::text = ANY($1::text[])`,
             [existingMatchedIdsToPrefetch]
           )
@@ -4146,6 +4795,27 @@ export class CatalogPublicationService {
           // fallback cleanly to per-item query if mock pgClient doesn't support ANY($1::text[])
         }
       }
+      type ResolvedWprAssociationEntry = {
+        productId: string
+        memberOrder: number
+        isPrimary: boolean
+        associationQuality: 'supported' | 'likely'
+        resolutionScope: string
+        resolutionCoverage: string
+        exactIdentityCandidate: boolean
+        approvedTaxonomyId: string | null
+        categoryId: string | null
+        subItemRef: string | null
+        subItemPrice: number | null
+        subItemTitleEn: string | null
+        subItemTitleAr: string | null
+        subItemSizeValue: number | null
+        subItemSizeUnit: string | null
+        subItemPackCount: number | null
+        sourceIdentityCorrection: string | null
+        resolutionNote: string | null
+        resolutionBatchId: string | null
+      }
       const txReconCandidates: ReturnType<typeof buildNormalizedCandidateSnapshot>[] = []
       const prefilteredOfferContext = new Map<
         string,
@@ -4153,6 +4823,8 @@ export class CatalogPublicationService {
           proposal: MatchingRunManifest['proposals'][string] | undefined
           assessment: OfferPublicationAssessment
           targetProductId: string | null
+          wprAssociations: ResolvedWprAssociationEntry[]
+          isMultiMemberWprOffer: boolean
           isAlreadyPublished: boolean
           isSkippedOrQuarantined: boolean
         }
@@ -4185,10 +4857,121 @@ export class CatalogPublicationService {
           })
 
         if (isAlreadyPublished) {
+          const noopWprAssociations: ResolvedWprAssociationEntry[] = []
+          let noopTargetProdId: string | null =
+            proposal?.decision === 'existing' && proposal.matchedProductId
+              ? String(proposal.matchedProductId)
+              : proposal?.decision === 'temporary' && proposal.temporaryId
+                ? createdProductMap[proposal.temporaryId] || null
+                : null
+          const wprResForNoop = (proposal as any)?.wprResolution as
+            | {
+                resBatchId?: string
+                approvedTaxonomyId?: string | null
+                associationQuality?: 'supported' | 'likely' | null
+                scope?: string
+                coverage?: string
+                exactIdentityCandidate?: boolean
+                memberLinks?: Array<{
+                  targetKind?: 'existing' | 'new'
+                  targetType?: 'existing_product' | 'new_product'
+                  existingProductId?: string | null
+                  reconciledTemporaryKey?: string | null
+                  approvedTaxonomyId?: string | null
+                  approvedCategoryId?: string | null
+                  quality?: 'supported' | 'likely'
+                  scope?: string
+                  sub?: string | null
+                  subItemRef?: string | null
+                  subItemPrice?: number | null
+                  subItemTitleEn?: string | null
+                  subItemTitleAr?: string | null
+                  subItemSizeValue?: number | null
+                  subItemSizeUnit?: string | null
+                  subItemPackCount?: number | null
+                  note?: string | null
+                  sourceCorrection?: string | null
+                }>
+              }
+            | undefined
+          if (wprResForNoop && Array.isArray(wprResForNoop.memberLinks) && wprResForNoop.memberLinks.length > 0) {
+            const seenNoopKeys = new Set<string>()
+            for (const link of wprResForNoop.memberLinks) {
+              const isExistingLink =
+                link.targetKind === 'existing' ||
+                link.targetType === 'existing_product' ||
+                (!link.targetKind && !link.targetType && Boolean(link.existingProductId))
+              const isNewLink =
+                link.targetKind === 'new' ||
+                link.targetType === 'new_product' ||
+                (!link.targetKind && !link.targetType && Boolean(link.reconciledTemporaryKey))
+              const effTaxId = link.approvedTaxonomyId ?? wprResForNoop.approvedTaxonomyId ?? null
+              const effCatId =
+                link.approvedCategoryId ??
+                (effTaxId ? taxonomyIdToDeterministicUuid(effTaxId) : null) ??
+                (proposal as any)?.approvedCategoryId ??
+                null
+              const rawSub = link.sub ?? link.subItemRef ?? null
+              const effSubRef = rawSub ? String(rawSub).trim() : null
+              let memberProdId: string | null = null
+              if (isExistingLink && link.existingProductId) {
+                memberProdId = String(link.existingProductId)
+              } else if (isNewLink) {
+                const tempKey = link.reconciledTemporaryKey || (proposal?.decision === 'temporary' ? proposal.temporaryId : null)
+                if (tempKey) memberProdId = createdProductMap[tempKey] || null
+              }
+              if (!memberProdId) continue
+              const dedupKey = `${memberProdId}::${effSubRef || ''}`
+              if (seenNoopKeys.has(dedupKey)) continue
+              seenNoopKeys.add(dedupKey)
+              noopWprAssociations.push({
+                productId: memberProdId,
+                memberOrder: noopWprAssociations.length + 1,
+                isPrimary: false,
+                associationQuality: link.quality || wprResForNoop.associationQuality || 'likely',
+                resolutionScope: link.scope || wprResForNoop.scope || 'unknown',
+                resolutionCoverage: wprResForNoop.coverage || 'complete',
+                exactIdentityCandidate: Boolean(wprResForNoop.exactIdentityCandidate),
+                approvedTaxonomyId: effTaxId,
+                categoryId: effCatId,
+                subItemRef: effSubRef,
+                subItemPrice:
+                  typeof link.subItemPrice === 'number' && Number.isFinite(link.subItemPrice) && link.subItemPrice > 0
+                    ? Number(link.subItemPrice)
+                    : null,
+                subItemTitleEn: link.subItemTitleEn ?? null,
+                subItemTitleAr: link.subItemTitleAr ?? null,
+                subItemSizeValue:
+                  typeof link.subItemSizeValue === 'number' && Number.isFinite(link.subItemSizeValue)
+                    ? Number(link.subItemSizeValue)
+                    : null,
+                subItemSizeUnit: link.subItemSizeUnit ?? null,
+                subItemPackCount:
+                  typeof link.subItemPackCount === 'number' && Number.isInteger(link.subItemPackCount) && link.subItemPackCount > 0
+                    ? link.subItemPackCount
+                    : null,
+                sourceIdentityCorrection: link.sourceCorrection ?? null,
+                resolutionNote: link.note ?? null,
+                resolutionBatchId: wprResForNoop.resBatchId ?? null
+              })
+            }
+          }
+          const scopeValNoop = wprResForNoop?.scope || 'single'
+          const noopMulti =
+            noopWprAssociations.length > 1 ||
+            ((scopeValNoop === 'assortment' || scopeValNoop === 'bundle') && noopWprAssociations.length >= 1)
+          if (noopMulti) {
+            noopTargetProdId = null
+          } else if (noopWprAssociations.length === 1) {
+            noopWprAssociations[0].isPrimary = true
+            if (!noopTargetProdId) noopTargetProdId = noopWprAssociations[0].productId
+          }
           prefilteredOfferContext.set(offer.batchOfferKey, {
             proposal,
             assessment,
-            targetProductId: null,
+            targetProductId: noopTargetProdId,
+            wprAssociations: noopWprAssociations,
+            isMultiMemberWprOffer: noopMulti,
             isAlreadyPublished: true,
             isSkippedOrQuarantined: false
           })
@@ -4209,6 +4992,8 @@ export class CatalogPublicationService {
             proposal,
             assessment,
             targetProductId: null,
+            wprAssociations: [],
+            isMultiMemberWprOffer: false,
             isAlreadyPublished: false,
             isSkippedOrQuarantined: true
           })
@@ -4216,6 +5001,8 @@ export class CatalogPublicationService {
         }
 
         let targetProductId: string | null = null
+        let resolvedWprAssociations: ResolvedWprAssociationEntry[] = []
+        let isMultiMemberWprOffer = false
         const planEntry = finalizedPlan?.entriesByOfferKey?.[offer.batchOfferKey]
         const effectiveOutcome =
           planEntry?.decision === 'non_catalog' ? 'approved_non_catalog' : assessment.outcome
@@ -4243,11 +5030,19 @@ export class CatalogPublicationService {
 
             let currentProd = validatedProdRowCache.get(targetProductId)
             if (!currentProd) {
-              const prodCheck = await client.query(
-                `SELECT id, name_en, name_ar, brand_name, variant_or_flavor, each_size_value, each_size_unit, inner_pack_count, is_active, verification_status
-                 FROM public.products WHERE id = $1`,
-                [targetProductId]
-              )
+              const prodCheck = productCols.has('brand_name')
+                ? await client.query(
+                    `SELECT *
+                     FROM public.products WHERE id = $1`,
+                    [targetProductId]
+                  )
+                : await client.query(
+                    `SELECT p.*, b.name_en AS joined_brand_name_en
+                     FROM public.products p
+                     LEFT JOIN public.brands b ON b.id = p.brand_id
+                     WHERE p.id = $1`,
+                    [targetProductId]
+                  )
               if (prodCheck.rows.length === 0) {
                 throw new Error(`CATALOG_PRODUCT_NOT_FOUND: Matched catalog product ${targetProductId} does not exist in the database. Publication aborted.`)
               }
@@ -4261,36 +5056,109 @@ export class CatalogPublicationService {
               throw new Error(`CATALOG_PRODUCT_INACTIVE: Matched catalog product ${targetProductId} is deactivated in the catalog. Reapproval required.`)
             }
 
-            const identityMismatch = checkExistingProductIdentityCompatibility({
-              offer,
-              proposal,
-              dbProd: verifiedProd
-            })
-            if (identityMismatch) {
-              throw new Error(`${identityMismatch} Possible PROD vs DEV ID collision.`)
-            }
+            const wprMetaForExisting = (proposal as any)?.wprResolution as
+              | {
+                  scope?: string
+                  exactComparisonAllowed?: boolean
+                  memberLinks?: Array<{ sourceCorrection?: string | null; approvedTaxonomyId?: string | null }>
+                }
+              | undefined
+            const hasWprCorrectionOrNonSingle = Boolean(
+              wprMetaForExisting &&
+                (wprMetaForExisting.scope !== 'single' || wprMetaForExisting.memberLinks?.some((l) => Boolean(l.sourceCorrection)))
+            )
 
-            if (offer.each_size_value !== null && offer.each_size_value !== undefined && verifiedProd.each_size_value !== null) {
-              const packCompat = arePackConfigsStrictlyCompatible({
-                sizeValue1: offer.each_size_value,
-                sizeUnit1: offerResolvedUnit,
-                packCount1: offerPkgSemantics.manufacturerPackCount,
-                sizeValue2: Number(verifiedProd.each_size_value),
-                sizeUnit2: verifiedProd.each_size_unit,
-                packCount2: verifiedProd.inner_pack_count || 1
+            // Product Resolver v2.0 owns match-or-create identity decisions (generic/unbranded products are valid);
+            // the legacy brand/title heuristic only applies to non-WPR proposals.
+            if (!hasWprCorrectionOrNonSingle && !wprMetaForExisting) {
+              const identityMismatch = checkExistingProductIdentityCompatibility({
+                offer,
+                proposal,
+                dbProd: verifiedProd
               })
+              if (identityMismatch) {
+                throw new Error(`${identityMismatch} Possible PROD vs DEV ID collision.`)
+              }
 
-              if (!packCompat.isCompatible) {
-                throw new Error(`CATALOG_PRODUCT_IDENTITY_MUTATED: Matched product ${targetProductId} has been modified in the catalog (${packCompat.reason}). Previous match is invalidated; reapproval required.`)
+              if (offer.each_size_value !== null && offer.each_size_value !== undefined && verifiedProd.each_size_value !== null) {
+                const packCompat = arePackConfigsStrictlyCompatible({
+                  sizeValue1: offer.each_size_value,
+                  sizeUnit1: offerResolvedUnit,
+                  packCount1: offerPkgSemantics.manufacturerPackCount,
+                  sizeValue2: Number(verifiedProd.each_size_value),
+                  sizeUnit2: verifiedProd.each_size_unit,
+                  packCount2: verifiedProd.inner_pack_count || 1
+                })
+
+                if (
+                  !packCompat.isCompatible &&
+                  !isWprRetailContainerEquivalentToDbPack({
+                    offer,
+                    resolvedOfferUnit: offerResolvedUnit,
+                    manufacturerPackCount: offerPkgSemantics.manufacturerPackCount,
+                    proposal,
+                    dbProd: verifiedProd
+                  })
+                ) {
+                  throw new Error(`CATALOG_PRODUCT_IDENTITY_MUTATED: Matched product ${targetProductId} has been modified in the catalog (${packCompat.reason}). Previous match is invalidated; reapproval required.`)
+                }
               }
             }
+
+            // Safely assign approved category_id to existing product ONLY when currently missing (never overwrite established category)
+            const approvedCatForProd = (proposal as any)?.approvedCategoryId as string | null | undefined
+            if (
+              wprMetaForExisting &&
+              approvedCatForProd &&
+              productCols.has('category_id') &&
+              (verifiedProd.category_id == null || verifiedProd.category_id === '')
+            ) {
+              await client.query('SAVEPOINT assign_existing_cat_sp')
+              try {
+                const catUpd = await client.query<Record<string, any>>(
+                  `UPDATE public.products
+                   SET category_id = $2::uuid, updated_at = now()
+                   WHERE id = $1 AND category_id IS NULL
+                   RETURNING *`,
+                  [targetProductId, approvedCatForProd]
+                )
+                if (catUpd.rows.length > 0) {
+                  verifiedProd.category_id = approvedCatForProd
+                  if (hasJournalTables && publishOperationId) {
+                    journalQueue.push({
+                      tableName: 'products',
+                      recordPk: String(targetProductId),
+                      mutationType: 'update',
+                      preState: { ...verifiedProd, category_id: null },
+                      postState: catUpd.rows[0],
+                      reusedExisting: true,
+                      metadata: { reason: 'wpr_assign_missing_category', approvedCategoryId: approvedCatForProd }
+                    })
+                  }
+                }
+                await client.query('RELEASE SAVEPOINT assign_existing_cat_sp')
+              } catch {
+                await client.query('ROLLBACK TO SAVEPOINT assign_existing_cat_sp').catch(() => {})
+              }
+            }
+
             if (!newlyCreatedProductIds.has(targetProductId)) {
               reusedExistingCatalogProductIds.add(targetProductId)
             }
           } else if (proposal.decision === 'temporary' && proposal.temporaryId) {
             targetProductId = createdProductMap[proposal.temporaryId] || null
             const tempGroup = manifest.temporaryProducts?.[proposal.temporaryId]
-            if (tempGroup) {
+            const wprMetaForTemp = (proposal as any)?.wprResolution as
+              | {
+                  scope?: string
+                  memberLinks?: Array<{ sourceCorrection?: string | null }>
+                }
+              | undefined
+            const hasWprTempOverride = Boolean(
+              wprMetaForTemp &&
+                (wprMetaForTemp.scope !== 'single' || wprMetaForTemp.memberLinks?.some((l) => Boolean(l.sourceCorrection)))
+            )
+            if (tempGroup && !hasWprTempOverride) {
               const tempCompatIssue = checkTemporaryGroupIdentityAndPackCompatibility({
                 offer,
                 resolvedOfferUnit: offerResolvedUnit,
@@ -4303,7 +5171,7 @@ export class CatalogPublicationService {
                 )
               }
             }
-            if (targetProductId && offer.each_size_value !== null && offer.each_size_value !== undefined) {
+            if (targetProductId && offer.each_size_value !== null && offer.each_size_value !== undefined && !hasWprTempOverride) {
               let resolvedProd = validatedProdRowCache.get(targetProductId)
               if (!resolvedProd) {
                 const tempProdCheck = await client.query(
@@ -4332,11 +5200,205 @@ export class CatalogPublicationService {
             }
           }
 
-          if (!targetProductId) {
+          // Resolve all WPR member associations (supports multi-product assortments, bundles, mixed existing+new, and distinct sub-item prices)
+          const wprResForMembers = (proposal as any)?.wprResolution as
+            | {
+                resBatchId?: string
+                scope?: string
+                coverage?: string
+                associationQuality?: 'supported' | 'likely'
+                exactIdentityCandidate?: boolean
+                approvedTaxonomyId?: string | null
+                memberLinks?: Array<{
+                  targetKind?: 'existing' | 'new'
+                  targetType?: 'existing_product' | 'new_product'
+                  existingProductId?: string | null
+                  newProductTempKey?: string | null
+                  reconciledTemporaryKey?: string | null
+                  quality?: 'supported' | 'likely'
+                  scope?: string
+                  approvedTaxonomyId?: string | null
+                  approvedCategoryId?: string | null
+                  sourceCorrection?: string | null
+                  note?: string | null
+                  sub?: string | null
+                  subItemRef?: string | null
+                  subItemPrice?: number | null
+                  subItemTitleEn?: string | null
+                  subItemTitleAr?: string | null
+                  subItemSizeValue?: number | null
+                  subItemSizeUnit?: string | null
+                  subItemPackCount?: number | null
+                }>
+              }
+            | undefined
+
+          if (wprResForMembers && Array.isArray(wprResForMembers.memberLinks) && wprResForMembers.memberLinks.length > 0) {
+            const seenMemberKeys = new Set<string>()
+            for (let mIdx = 0; mIdx < wprResForMembers.memberLinks.length; mIdx++) {
+              const link = wprResForMembers.memberLinks[mIdx]
+              const isExistingLink =
+                link.targetKind === 'existing' ||
+                link.targetType === 'existing_product' ||
+                (!link.targetKind && !link.targetType && Boolean(link.existingProductId))
+              const isNewLink =
+                link.targetKind === 'new' ||
+                link.targetType === 'new_product' ||
+                (!link.targetKind && !link.targetType && Boolean(link.reconciledTemporaryKey))
+              const effSubRef = link.sub ?? link.subItemRef ?? null
+              const effTaxId = link.approvedTaxonomyId ?? wprResForMembers.approvedTaxonomyId ?? null
+              const effCatId =
+                link.approvedCategoryId ??
+                (effTaxId ? taxonomyIdToDeterministicUuid(effTaxId) : null) ??
+                (proposal as any)?.approvedCategoryId ??
+                null
+              let memberProdId: string | null = null
+              if (isExistingLink && link.existingProductId) {
+                memberProdId = String(link.existingProductId)
+                let memberProd = validatedProdRowCache.get(memberProdId)
+                if (!memberProd) {
+                  const mpCheck = await client.query<Record<string, any>>(
+                    `SELECT * FROM public.products WHERE id = $1`,
+                    [memberProdId]
+                  )
+                  if (mpCheck.rows.length === 0) {
+                    throw new Error(
+                      `CATALOG_PRODUCT_NOT_FOUND: WPR member catalog product ${memberProdId} for offer ${offer.batchOfferKey} does not exist.`
+                    )
+                  }
+                  const fetchedMp = mpCheck.rows[0]!
+                  validatedProdRowCache.set(memberProdId, fetchedMp)
+                  memberProd = fetchedMp
+                }
+                const validMemberProd: Record<string, any> = memberProd!
+                if (validMemberProd.is_active === false) {
+                  throw new Error(
+                    `CATALOG_PRODUCT_INACTIVE: WPR member catalog product ${memberProdId} for offer ${offer.batchOfferKey} is inactive.`
+                  )
+                }
+                if (effCatId && productCols.has('category_id') && (validMemberProd.category_id == null || validMemberProd.category_id === '')) {
+                  await client.query('SAVEPOINT assign_member_cat_sp')
+                  try {
+                    const mCatUpd = await client.query<Record<string, any>>(
+                      `UPDATE public.products SET category_id = $2::uuid, updated_at = now() WHERE id = $1 AND category_id IS NULL RETURNING *`,
+                      [memberProdId, effCatId]
+                    )
+                    if (mCatUpd.rows.length > 0) {
+                      validMemberProd.category_id = effCatId
+                      if (hasJournalTables && publishOperationId) {
+                        journalQueue.push({
+                          tableName: 'products',
+                          recordPk: memberProdId,
+                          mutationType: 'update',
+                          preState: { ...validMemberProd, category_id: null },
+                          postState: mCatUpd.rows[0],
+                          reusedExisting: true,
+                          metadata: { reason: 'wpr_assign_missing_category_member', approvedCategoryId: effCatId }
+                        })
+                      }
+                    }
+                    await client.query('RELEASE SAVEPOINT assign_member_cat_sp')
+                  } catch {
+                    await client.query('ROLLBACK TO SAVEPOINT assign_member_cat_sp').catch(() => {})
+                  }
+                }
+                if (!newlyCreatedProductIds.has(memberProdId)) {
+                  reusedExistingCatalogProductIds.add(memberProdId)
+                }
+              } else if (isNewLink) {
+                const tempKey = link.reconciledTemporaryKey || (proposal.decision === 'temporary' ? proposal.temporaryId : null)
+                if (tempKey) {
+                  memberProdId = createdProductMap[tempKey] || null
+                }
+              }
+
+              if (!memberProdId) continue
+              const dedupAssocKey = `${memberProdId}::${effSubRef || ''}`
+              if (seenMemberKeys.has(dedupAssocKey)) continue
+              seenMemberKeys.add(dedupAssocKey)
+
+              resolvedWprAssociations.push({
+                productId: memberProdId,
+                memberOrder: resolvedWprAssociations.length + 1,
+                isPrimary: false,
+                associationQuality: link.quality || wprResForMembers.associationQuality || 'likely',
+                resolutionScope: link.scope || wprResForMembers.scope || 'unknown',
+                resolutionCoverage: wprResForMembers.coverage || 'complete',
+                exactIdentityCandidate: Boolean(wprResForMembers.exactIdentityCandidate),
+                approvedTaxonomyId: effTaxId,
+                categoryId: effCatId,
+                subItemRef: effSubRef,
+                subItemPrice:
+                  typeof link.subItemPrice === 'number' && Number.isFinite(link.subItemPrice) && link.subItemPrice > 0
+                    ? Number(link.subItemPrice)
+                    : null,
+                subItemTitleEn: link.subItemTitleEn ?? null,
+                subItemTitleAr: link.subItemTitleAr ?? null,
+                subItemSizeValue:
+                  typeof link.subItemSizeValue === 'number' && Number.isFinite(link.subItemSizeValue)
+                    ? Number(link.subItemSizeValue)
+                    : null,
+                subItemSizeUnit: link.subItemSizeUnit ?? null,
+                subItemPackCount:
+                  typeof link.subItemPackCount === 'number' && Number.isInteger(link.subItemPackCount) && link.subItemPackCount > 0
+                    ? link.subItemPackCount
+                    : null,
+                sourceIdentityCorrection: link.sourceCorrection ?? null,
+                resolutionNote: link.note ?? null,
+                resolutionBatchId: wprResForMembers.resBatchId ?? null
+              })
+            }
+
+            const scopeVal = wprResForMembers.scope || 'single'
+            isMultiMemberWprOffer =
+              resolvedWprAssociations.length > 1 ||
+              ((scopeVal === 'assortment' || scopeVal === 'bundle') && resolvedWprAssociations.length >= 1)
+
+            if (isMultiMemberWprOffer) {
+              // Multi-product/assortment/bundle offers never populate single offers.product_id (prevents wrong exact price comparisons)
+              targetProductId = null
+            } else if (resolvedWprAssociations.length === 1) {
+              resolvedWprAssociations[0].isPrimary = true
+              if (!targetProductId) {
+                targetProductId = resolvedWprAssociations[0].productId
+              }
+            }
+          } else if (hasOfferAssocTable && targetProductId) {
+            const fallbackTaxId = (proposal as any)?.approvedTaxonomyId ?? null
+            const fallbackCatId =
+              (proposal as any)?.approvedCategoryId ||
+              (fallbackTaxId ? taxonomyIdToDeterministicUuid(fallbackTaxId) : null) ||
+              null
+            resolvedWprAssociations.push({
+              productId: String(targetProductId),
+              memberOrder: 1,
+              isPrimary: true,
+              associationQuality: 'supported',
+              resolutionScope: 'single',
+              resolutionCoverage: 'complete',
+              exactIdentityCandidate: proposal.decision === 'existing',
+              approvedTaxonomyId: fallbackTaxId,
+              categoryId: fallbackCatId,
+              subItemRef: null,
+              subItemPrice: null,
+              subItemTitleEn: null,
+              subItemTitleAr: null,
+              subItemSizeValue: null,
+              subItemSizeUnit: null,
+              subItemPackCount: null,
+              sourceIdentityCorrection: null,
+              resolutionNote: null,
+              resolutionBatchId: null
+            })
+          }
+
+          if (!targetProductId && !isMultiMemberWprOffer) {
             prefilteredOfferContext.set(offer.batchOfferKey, {
               proposal,
               assessment: effectiveAssessment,
               targetProductId: null,
+              wprAssociations: [],
+              isMultiMemberWprOffer: false,
               isAlreadyPublished: false,
               isSkippedOrQuarantined: true
             })
@@ -4349,10 +5411,32 @@ export class CatalogPublicationService {
           proposal,
           assessment: effectiveAssessment,
           targetProductId,
+          wprAssociations: resolvedWprAssociations,
+          isMultiMemberWprOffer,
           isAlreadyPublished: false,
           isSkippedOrQuarantined: false
         })
-        txReconCandidates.push(buildNormalizedCandidateSnapshot(offer, effectiveAssessment, targetProductId))
+        const txLinkedTempGroup =
+          proposal?.decision === 'temporary' && proposal.temporaryId
+            ? manifest.temporaryProducts?.[proposal.temporaryId] ?? null
+            : null
+        const txWprMeta = (proposal as any)?.wprResolution as { exactComparisonAllowed?: boolean } | undefined
+        const txIsAutoProvisional =
+          proposal?.decision === 'temporary' && txLinkedTempGroup?.operatorDecision !== 'approved'
+        const txIsCatalogLinked = targetProductId !== null
+        const txIsOperatorVerified = txWprMeta
+          ? Boolean(txIsCatalogLinked && !isMultiMemberWprOffer && txWprMeta.exactComparisonAllowed)
+          : txIsCatalogLinked && !txIsAutoProvisional
+        const txSafeCatalogMatchStatus = txIsCatalogLinked
+          ? txIsOperatorVerified
+            ? 'verified_linked'
+            : 'candidate_pending_review'
+          : isMultiMemberWprOffer
+            ? 'candidate_pending_review'
+            : effectiveAssessment.catalogMatchStatus
+        txReconCandidates.push(
+          buildNormalizedCandidateSnapshot(offer, effectiveAssessment, targetProductId, txSafeCatalogMatchStatus)
+        )
       }
 
       const batchedTxRecon =
@@ -4416,8 +5500,15 @@ export class CatalogPublicationService {
       let offerPrefetchUsable = false
       if (offerPrefetchIds.size > 0 || offerPrefetchSourceIds.size > 0) {
         try {
+          const prefOffSql =
+            !offerCols.has('product_id') && hasOfferAssocTable
+              ? `SELECT o.*, opa_pri.product_id AS product_id
+                 FROM public.offers o
+                 LEFT JOIN public.offer_product_associations opa_pri ON opa_pri.offer_id = o.id AND opa_pri.is_primary = true
+                 WHERE o.id::text = ANY($1::text[]) OR o.source_offer_id = ANY($2::text[])`
+              : `SELECT * FROM public.offers WHERE id::text = ANY($1::text[]) OR source_offer_id = ANY($2::text[])`
           const prefOffRes = await client.query<Record<string, any>>(
-            `SELECT * FROM public.offers WHERE id::text = ANY($1::text[]) OR source_offer_id = ANY($2::text[])`,
+            prefOffSql,
             [Array.from(offerPrefetchIds), Array.from(offerPrefetchSourceIds)]
           )
           const rows = prefOffRes.rows || []
@@ -4438,6 +5529,7 @@ export class CatalogPublicationService {
         offer: (typeof offers)[number]
         sourceOfferId: string
         targetProductId: string | null
+        wprAssociations: ResolvedWprAssociationEntry[]
         isCatalogLinked: boolean
         existingRow: Record<string, any> | null
         fieldValuePairs: Array<[string, any, string?]>
@@ -4450,6 +5542,23 @@ export class CatalogPublicationService {
       const pendingOfferUpdates: PendingOfferWorkItem[] = []
       const pendingOfferInserts: PendingOfferWorkItem[] = []
       const pendingPostOfferWork: Array<PendingOfferWorkItem & { savedOfferId: string }> = []
+      const txAlreadyPublishedByKey = new Map<
+        string,
+        {
+          existingOfferId: string | null
+          targetProductId: string | null
+          isMultiMemberWprOffer: boolean
+          catalogMatchStatus: string
+          catalogVerificationBasis: string | null
+          wprAssociations: ResolvedWprAssociationEntry[]
+          proposal: MatchingRunManifest['proposals'][string] | undefined
+        }
+      >()
+
+      const preflightReconByKey = new Map<string, { existingOfferId?: string | null }>()
+      for (const re of preflight.reconciliationSummary?.entries || []) {
+        if (re?.batchOfferKey) preflightReconByKey.set(re.batchOfferKey, re)
+      }
 
       let txOfferIdx = 0
       for (const offer of offers) {
@@ -4482,7 +5591,11 @@ export class CatalogPublicationService {
 
         if (ctxInfo?.isAlreadyPublished) {
           unchangedNoopCount++
-          skippedDuplicatesCount++
+          const noopSourceId = computeStableSourceOfferId(offer)
+          sourceOfferIdByKey[offer.batchOfferKey] = noopSourceId
+          const reconOffId = preflightReconByKey.get(offer.batchOfferKey)?.existingOfferId ?? null
+          if (reconOffId) publishedOfferIdByKey[offer.batchOfferKey] = String(reconOffId)
+          if (ctxInfo.targetProductId !== undefined) productIdByKey[offer.batchOfferKey] = ctxInfo.targetProductId
           continue
         }
 
@@ -4503,7 +5616,9 @@ export class CatalogPublicationService {
         }
 
         const targetProductId = ctxInfo?.targetProductId ?? resolvedTargetProductByKey.get(offer.batchOfferKey) ?? null
-        if (effectiveOutcome === 'catalog_linked' && proposal && !targetProductId) {
+        const wprAssociations = ctxInfo?.wprAssociations || []
+        const isMultiMemberWprOffer = Boolean(ctxInfo?.isMultiMemberWprOffer)
+        if (effectiveOutcome === 'catalog_linked' && proposal && !targetProductId && !isMultiMemberWprOffer) {
           continue
         }
 
@@ -4513,21 +5628,42 @@ export class CatalogPublicationService {
           proposal?.decision === 'temporary' && proposal.temporaryId
             ? manifest.temporaryProducts?.[proposal.temporaryId] ?? null
             : null
+        const wprResMeta = (proposal as any)?.wprResolution as
+          | {
+              resBatchId?: string
+              approvedTaxonomyId?: string | null
+              associationQuality?: 'supported' | 'likely' | null
+              scope?: string
+              coverage?: string
+              exactIdentityCandidate?: boolean
+              exactComparisonAllowed?: boolean
+              memberLinks?: Array<{ sourceCorrection?: string | null }>
+            }
+          | undefined
         const isAutoProvisionalTemp =
           proposal?.decision === 'temporary' && linkedTempGroup?.operatorDecision !== 'approved'
         const isCatalogLinked = targetProductId !== null
-        const isOperatorVerifiedLink = isCatalogLinked && !isAutoProvisionalTemp
+        const isOperatorVerifiedLink = wprResMeta
+          ? Boolean(isCatalogLinked && !isMultiMemberWprOffer && wprResMeta.exactComparisonAllowed)
+          : isCatalogLinked && !isAutoProvisionalTemp
         const catalogMatchStatus = isCatalogLinked
           ? isOperatorVerifiedLink
             ? 'verified_linked'
             : 'candidate_pending_review'
-          : assessment.catalogMatchStatus
+          : isMultiMemberWprOffer
+            ? 'candidate_pending_review'
+            : assessment.catalogMatchStatus
         const exactIdentityStatus = isOperatorVerifiedLink ? 'verified_sku' : 'unresolved'
-        const catalogVerificationBasis = isCatalogLinked
-          ? isOperatorVerifiedLink
-            ? 'operator_matching_approval'
-            : 'auto_extraction_provisional'
-          : null
+        const catalogVerificationBasis =
+          isCatalogLinked || isMultiMemberWprOffer
+            ? wprResMeta
+              ? wprResMeta.associationQuality === 'supported'
+                ? 'product_resolver_v2_supported'
+                : 'product_resolver_v2_likely'
+              : isOperatorVerifiedLink
+                ? 'operator_matching_approval'
+                : 'auto_extraction_provisional'
+            : null
         const catalogVerifiedBy = isOperatorVerifiedLink ? operatorId : null
         const isKgBasis = !resolveEffectiveIndivisibleSaleUnit(offer)
         const rawOfferPack = offer.inner_pack_count != null ? Number(offer.inner_pack_count) : null
@@ -4554,9 +5690,18 @@ export class CatalogPublicationService {
         const normalizedTotalContentUnit = normalizeMeasurementUnitCode(offer.total_content_unit)
         const normalizedUnitPriceUnit = normalizeMeasurementUnitCode(assessment.perUnitPricing.unitPriceUnit)
         const effectiveIndivisibleSaleUnit = resolveEffectiveIndivisibleSaleUnit(offer)
-        const loyaltyRequirement =
-          (offer.canonical as any)?.eligibility?.loyalty?.requirement || 'none'
-        const isLoyaltyRequired = loyaltyRequirement === 'required'
+        const loyaltyNorm = normalizeLoyaltyEligibility(offer as any)
+        const isLoyaltyRequired = loyaltyNorm.loyaltyRequirement === 'required'
+        const factoryBonusExtraVal =
+          typeof (offer as any).factory_bonus_extra_value === 'number' && Number.isFinite((offer as any).factory_bonus_extra_value)
+            ? Number((offer as any).factory_bonus_extra_value)
+            : null
+        const factoryBonusExtraUnit = normalizeMeasurementUnitCode((offer as any).factory_bonus_extra_unit)
+        const isUniformSizeAcrossVariants = Boolean(
+          (offer as any).is_uniform_size_across_variants ??
+            (offer.canonical as any)?.package?.is_uniform_size_across_variants ??
+            false
+        )
         const rawLimit2 = offer.customer_limit != null ? Number(offer.customer_limit) : null
         const qtyLimitVal =
           rawLimit2 !== null && Number.isFinite(rawLimit2) && Number.isInteger(rawLimit2) && rawLimit2 > 0
@@ -4568,7 +5713,21 @@ export class CatalogPublicationService {
 
         if (reconEntry?.classification === 'already_published') {
           unchangedNoopCount++
-          skippedDuplicatesCount++
+          alreadyPublishedKeySet.add(offer.batchOfferKey)
+          sourceOfferIdByKey[offer.batchOfferKey] = sourceOfferId
+          if (reconEntry.existingOfferId) {
+            publishedOfferIdByKey[offer.batchOfferKey] = String(reconEntry.existingOfferId)
+          }
+          productIdByKey[offer.batchOfferKey] = targetProductId
+          txAlreadyPublishedByKey.set(offer.batchOfferKey, {
+            existingOfferId: reconEntry.existingOfferId ? String(reconEntry.existingOfferId) : null,
+            targetProductId,
+            isMultiMemberWprOffer,
+            catalogMatchStatus,
+            catalogVerificationBasis,
+            wprAssociations,
+            proposal
+          })
           if (hasJournalTables && publishOperationId) {
             await client.query(
               `INSERT INTO public.publication_duplicate_skips (
@@ -4777,7 +5936,7 @@ export class CatalogPublicationService {
           try {
             const storagePath = buildOfferImageStoragePath({
               supermarketSlug: offer.supermarketName || offer.supermarketId || 'retailer',
-              coverageScope: offer.locationScope || 'national',
+              coverageScope: (['national', 'region', 'city'].includes(String(offer.locationScope)) ? offer.locationScope : 'national') as 'national' | 'region' | 'city',
               locationSlug: offer.locationLabel || 'national',
               leafletId: offer.leafletId || 'leaflet',
               itemNumber: sourceOfferId,
@@ -4797,6 +5956,7 @@ export class CatalogPublicationService {
         }
 
         const safeForProductThumb =
+          !isWprBatchManifest(manifest) &&
           imageSubjectScope === 'product_package' &&
           Boolean(offer.productThumbCropPath && fs.existsSync(offer.productThumbCropPath))
         if (stagedConsumerProduct) {
@@ -4817,7 +5977,7 @@ export class CatalogPublicationService {
             try {
               const thumbStoragePath = buildOfferImageStoragePath({
               supermarketSlug: offer.supermarketName || offer.supermarketId || 'retailer',
-              coverageScope: offer.locationScope || 'national',
+              coverageScope: (['national', 'region', 'city'].includes(String(offer.locationScope)) ? offer.locationScope : 'national') as 'national' | 'region' | 'city',
               locationSlug: offer.locationLabel || 'national',
               leafletId: offer.leafletId || 'leaflet',
               itemNumber: sourceOfferId,
@@ -4848,21 +6008,35 @@ export class CatalogPublicationService {
           (offer.leafletId ? sourceIdMap.get(offer.leafletId) : null) ||
           null
 
-        const canonicalCategory = (offer as any).categoryId || null
-        const canonicalBrand = (offer as any).brandId || null
+        const usesNormalizedOfferExceptionCols =
+          offerCols.has('exception_category_id') || offerCols.has('exception_brand_id')
+        const isOrdinaryLinkedSingleOffer =
+          wprAssociations.length > 0 &&
+          !isMultiMemberWprOffer &&
+          (wprResMeta?.scope == null || wprResMeta.scope === 'single')
+        const rawOfferCategory = (proposal as any)?.approvedCategoryId || (offer as any).categoryId || null
+        const canonicalCategory =
+          usesNormalizedOfferExceptionCols && isOrdinaryLinkedSingleOffer ? null : rawOfferCategory
+        const rawOfferBrand = (offer as any).brandId || null
+        const canonicalBrand =
+          usesNormalizedOfferExceptionCols && isOrdinaryLinkedSingleOffer ? null : rawOfferBrand
         const canonicalBrandText =
           (offer as any).brandCandidateText ||
           (offer as any).brand ||
           linkedTempGroup?.brandNameEn ||
           linkedTempGroup?.brandNameAr ||
           null
-        const canonicalKnownOptions = JSON.stringify(
-          Array.isArray((offer as any).known_options)
-            ? (offer as any).known_options
-            : Array.isArray((offer as any).knownOptions)
-              ? (offer as any).knownOptions
-              : []
-        )
+        const rawKnownOptions = Array.isArray((offer as any).known_options)
+          ? (offer as any).known_options
+          : Array.isArray((offer as any).knownOptions)
+            ? (offer as any).knownOptions
+            : []
+        // WPR-007F Amendment: Keep known_options ONLY for options not already represented by complete resolved association members
+        const isFullyRepresentedByAssocs =
+          wprAssociations.length > 0 &&
+          wprResMeta?.coverage === 'complete' &&
+          (!isMultiMemberWprOffer || wprAssociations.length >= rawKnownOptions.length)
+        const canonicalKnownOptions = JSON.stringify(isFullyRepresentedByAssocs ? [] : rawKnownOptions)
 
         const parentSnap = leafletSnapshotMap.get(offer.leafletId) as Record<string, any> | undefined
         const parentScope = (parentSnap?.locationScope as string | null) || 'national'
@@ -4883,7 +6057,7 @@ export class CatalogPublicationService {
           offer.offerStartDate && offer.offerStartDate !== parentStartDate ? offer.offerStartDate : null
         const overrideEndDate =
           offer.offerEndDate && offer.offerEndDate !== parentEndDate ? offer.offerEndDate : null
-        const overrideScope = hasGeoOverride ? effLocScope : null
+        const overrideScope: string | null = hasGeoOverride ? effLocScope : null
         const overrideCityId = hasGeoOverride && effLocScope === 'city' ? effCityId : null
         const overrideRegionId = hasGeoOverride && (effLocScope === 'region' || effLocScope === 'city') ? effRegionId : null
 
@@ -4901,7 +6075,9 @@ export class CatalogPublicationService {
           ['source_offer_id', targetSourceOfferId],
           ['source_page_number', offer.sourcePage ?? null],
           ['source_item_number', offer.sourceOfferId ?? null],
-          ['source_reference', offer.leafletId || offer.batchId || null],
+          ...(offerCols.size === 0 || offerCols.has('source_reference')
+            ? [['source_reference', offer.leafletId || offer.batchId || null] as [string, any]]
+            : []),
           ['source_offer_anchor', offer.sourceOfferAnchor ?? null],
           ...(offerCols.has('location_scope') ? [['location_scope', effLocScope] as [string, any]] : []),
           ...(offerCols.has('city_id') ? [['city_id', effCityId] as [string, any]] : []),
@@ -4909,12 +6085,47 @@ export class CatalogPublicationService {
           ...(offerCols.has('override_start_date') ? [['override_start_date', overrideStartDate] as [string, any]] : []),
           ...(offerCols.has('override_end_date') ? [['override_end_date', overrideEndDate] as [string, any]] : []),
           ...(offerCols.has('override_location_scope') ? [['override_location_scope', overrideScope] as [string, any]] : []),
-          ...(offerCols.has('override_city_id') ? [['override_city_id', overrideCityId] as [string, any]] : []),
-          ...(offerCols.has('override_region_id') ? [['override_region_id', overrideRegionId] as [string, any]] : []),
-          ['product_id', targetProductId, 'bigint'],
-          ['category_id', canonicalCategory, 'uuid'],
-          ['brand_id', canonicalBrand, 'uuid'],
-          ['brand_candidate_text', canonicalBrandText],
+          ...(offerCols.has('override_city_id') ? [['override_city_id', overrideScope === 'city' ? overrideCityId : null] as [string, any]] : []),
+          ...(offerCols.has('override_region_id') ? [['override_region_id', overrideScope === 'region' ? overrideRegionId : null] as [string, any]] : []),
+          ...(offerCols.has('override_applicable_city_ids')
+            ? [[
+                'override_applicable_city_ids',
+                overrideScope === 'multi_city' || overrideScope === 'selected_branches'
+                  ? ((offer as any).applicableCityIds ?? null)
+                  : null,
+                'text[]'
+              ] as [string, any, string?]]
+            : []),
+          ...(offerCols.has('override_applicable_branch_labels')
+            ? [[
+                'override_applicable_branch_labels',
+                overrideScope === 'selected_branches'
+                  ? ((offer as any).applicableBranchLabels ?? null)
+                  : null,
+                'text[]'
+              ] as [string, any, string?]]
+            : []),
+          ...(offerCols.has('override_location_restriction_text')
+            ? [[
+                'override_location_restriction_text',
+                overrideScope != null ? ((offer as any).locationRestrictionText ?? null) : null
+              ] as [string, any]]
+            : []),
+          ...(offerCols.size === 0 || offerCols.has('product_id')
+            ? [['product_id', targetProductId, 'bigint'] as [string, any, string?]]
+            : []),
+          ...(usesNormalizedOfferExceptionCols
+            ? [
+                ['exception_category_id', canonicalCategory, 'uuid'] as [string, any, string?],
+                ['exception_brand_id', canonicalBrand, 'uuid'] as [string, any, string?]
+              ]
+            : [
+                ['category_id', canonicalCategory, 'uuid'] as [string, any, string?],
+                ['brand_id', canonicalBrand, 'uuid'] as [string, any, string?]
+              ]),
+          ...(offerCols.size === 0 || offerCols.has('brand_candidate_text')
+            ? [['brand_candidate_text', canonicalBrandText] as [string, any]]
+            : []),
           ['item_domain', assessment.itemDomain],
           ['title_ar', offer.titleAr || null],
           ['title_en', offer.titleEn || null],
@@ -4924,8 +6135,12 @@ export class CatalogPublicationService {
             ? [['original_price_basis', originalPriceBasis] as [string, any]]
             : []),
           ['price_basis', priceBasis],
-          ['unit_price', assessment.perUnitPricing.unitPrice],
-          ['unit_price_unit', normalizedUnitPriceUnit],
+          ...(offerCols.size === 0 || offerCols.has('unit_price')
+            ? [['unit_price', assessment.perUnitPricing.unitPrice] as [string, any]]
+            : []),
+          ...(offerCols.size === 0 || offerCols.has('unit_price_unit')
+            ? [['unit_price_unit', normalizedUnitPriceUnit] as [string, any]]
+            : []),
           ['promo_mechanic', promoMechanic],
           ['sale_unit_type', normalizedSaleUnitType],
           ['inner_pack_count', safeInnerPackCount],
@@ -4943,11 +6158,64 @@ export class CatalogPublicationService {
           ...(offerCols.has('factory_bonus_free_qty')
             ? [['factory_bonus_free_qty', factoryBonusFreeQty] as [string, any]]
             : []),
+          ...(offerCols.has('factory_bonus_extra_value')
+            ? [['factory_bonus_extra_value', factoryBonusExtraVal] as [string, any]]
+            : []),
+          ...(offerCols.has('factory_bonus_extra_unit')
+            ? [['factory_bonus_extra_unit', factoryBonusExtraUnit] as [string, any]]
+            : []),
+          ...(offerCols.has('is_uniform_size_across_variants')
+            ? [['is_uniform_size_across_variants', isUniformSizeAcrossVariants] as [string, any]]
+            : []),
+          ...(offerCols.has('loyalty_requirement')
+            ? [[
+                'loyalty_requirement',
+                offerNullMap.get('loyalty_requirement') === 'YES'
+                  ? loyaltyNorm.offerLoyaltyRequirement
+                  : loyaltyNorm.loyaltyRequirement
+              ] as [string, any]]
+            : []),
+          ...(offerCols.has('is_loyalty_required')
+            ? [['is_loyalty_required', isLoyaltyRequired] as [string, any]]
+            : []),
+          ...(offerCols.has('loyalty_program_name')
+            ? [['loyalty_program_name', loyaltyNorm.loyaltyProgramName] as [string, any]]
+            : []),
+          ...(offerCols.has('verified_non_member_price')
+            ? [['verified_non_member_price', loyaltyNorm.verifiedNonMemberPrice] as [string, any]]
+            : []),
           ['assortment_status', assessment.assortmentStatus],
           ['known_options', canonicalKnownOptions, 'jsonb'],
-          ['catalog_match_status', catalogMatchStatus],
-          ['catalog_verification_basis', catalogVerificationBasis],
-          ['catalog_verified_by', catalogVerifiedBy],
+          ...(offerCols.size === 0 || offerCols.has('catalog_match_status')
+            ? [['catalog_match_status', catalogMatchStatus] as [string, any]]
+            : []),
+          ...(offerCols.size === 0 || offerCols.has('catalog_verification_basis')
+            ? [['catalog_verification_basis', catalogVerificationBasis] as [string, any]]
+            : []),
+          ...(offerCols.size === 0 || offerCols.has('catalog_verified_by')
+            ? [['catalog_verified_by', catalogVerifiedBy] as [string, any]]
+            : []),
+          ...(offerCols.has('association_quality')
+            ? [['association_quality', wprResMeta?.associationQuality ?? null] as [string, any]]
+            : []),
+          ...(offerCols.has('resolution_scope')
+            ? [['resolution_scope', wprResMeta?.scope ?? null] as [string, any]]
+            : []),
+          ...(offerCols.has('resolution_coverage')
+            ? [['resolution_coverage', wprResMeta?.coverage ?? null] as [string, any]]
+            : []),
+          ...(offerCols.has('exact_identity_candidate')
+            ? [['exact_identity_candidate', Boolean(wprResMeta?.exactIdentityCandidate)] as [string, any]]
+            : []),
+          ...(offerCols.has('resolution_batch_id')
+            ? [['resolution_batch_id', wprResMeta?.resBatchId ?? null] as [string, any]]
+            : []),
+          ...(offerCols.has('approved_taxonomy_id')
+            ? [['approved_taxonomy_id', wprResMeta?.approvedTaxonomyId || (proposal as any)?.approvedTaxonomyId || null] as [string, any]]
+            : []),
+          ...(offerCols.has('source_identity_correction')
+            ? [['source_identity_correction', wprResMeta?.memberLinks?.[0]?.sourceCorrection ?? null] as [string, any]]
+            : []),
           ...(offerCols.has('offer_start_date') ? [['offer_start_date', offer.offerStartDate] as [string, any]] : []),
           ...(offerCols.has('offer_end_date') ? [['offer_end_date', offer.offerEndDate] as [string, any]] : []),
           ['last_publish_operation_id', publishOperationId]
@@ -4970,6 +6238,7 @@ export class CatalogPublicationService {
           offer,
           sourceOfferId,
           targetProductId,
+          wprAssociations,
           isCatalogLinked,
           existingRow: existingOfferRow,
           fieldValuePairs,
@@ -4981,7 +6250,12 @@ export class CatalogPublicationService {
         }
 
         if (existingOfferRow) {
-          if (!isCatalogLinked && existingOfferRow.catalog_match_status === 'verified_linked' && existingOfferRow.product_id != null) {
+          if (
+            !isCatalogLinked &&
+            wprAssociations.length === 0 &&
+            existingOfferRow.catalog_match_status === 'verified_linked' &&
+            existingOfferRow.product_id != null
+          ) {
             const savedOfferId = String(existingOfferRow.id)
             pendingPostOfferWork.push({ ...workItem, savedOfferId })
             publishedOfferIds.push(savedOfferId)
@@ -4989,7 +6263,7 @@ export class CatalogPublicationService {
             sourceOfferIdByKey[offer.batchOfferKey] = sourceOfferId
             publishedOfferIdByKey[offer.batchOfferKey] = savedOfferId
             productIdByKey[offer.batchOfferKey] = targetProductId
-            if (!isCatalogLinked) {
+            if (!isCatalogLinked && wprAssociations.length === 0) {
               publishedNonCatalogOffersCount++
             }
           } else {
@@ -5027,8 +6301,12 @@ export class CatalogPublicationService {
         }
         const prodIdx = idxByCol.get('product_id')
         const cmsIdx = idxByCol.get('catalog_match_status')
+        if ((offerCols.size === 0 || offerCols.has('catalog_verified_at')) && prodIdx && cmsIdx) {
+          setClauses.push(
+            `catalog_verified_at = CASE WHEN $${prodIdx}::bigint IS NOT NULL AND $${cmsIdx} = 'verified_linked' THEN COALESCE(catalog_verified_at, now()) ELSE NULL END`
+          )
+        }
         setClauses.push(
-          `catalog_verified_at = CASE WHEN $${prodIdx}::bigint IS NOT NULL AND $${cmsIdx} = 'verified_linked' THEN COALESCE(catalog_verified_at, now()) ELSE NULL END`,
           `status = 'published'`,
           `published_at = COALESCE(published_at, now())`,
           `updated_at = now()`
@@ -5063,8 +6341,12 @@ export class CatalogPublicationService {
             }
             return [`${col} = v.${col}`]
           })
+          if (offerCols.size === 0 || (offerCols.has('catalog_verified_at') && offerCols.has('product_id') && offerCols.has('catalog_match_status'))) {
+            setClauses.push(
+              `catalog_verified_at = CASE WHEN v.product_id IS NOT NULL AND v.catalog_match_status = 'verified_linked' THEN COALESCE(t.catalog_verified_at, now()) ELSE NULL END`
+            )
+          }
           setClauses.push(
-            `catalog_verified_at = CASE WHEN v.product_id IS NOT NULL AND v.catalog_match_status = 'verified_linked' THEN COALESCE(t.catalog_verified_at, now()) ELSE NULL END`,
             `status = 'published'`,
             `published_at = COALESCE(t.published_at, now())`,
             `updated_at = now()`
@@ -5143,7 +6425,7 @@ export class CatalogPublicationService {
           sourceOfferIdByKey[item.offer.batchOfferKey] = item.sourceOfferId
           publishedOfferIdByKey[item.offer.batchOfferKey] = savedOfferId
           productIdByKey[item.offer.batchOfferKey] = item.targetProductId
-          if (!item.isCatalogLinked) {
+          if (!item.isCatalogLinked && item.wprAssociations.length === 0) {
             publishedNonCatalogOffersCount++
           }
         }
@@ -5168,13 +6450,15 @@ export class CatalogPublicationService {
           if (col === 'source_offer_id') {
             cols.push('source_revision')
             placeholders.push('1')
-          } else if (col === 'catalog_verified_by') {
+          } else if (col === 'catalog_verified_by' && (offerCols.size === 0 || offerCols.has('catalog_verified_at'))) {
             const pIdxProd = idxByCol.get('product_id')
             const pIdxCms = idxByCol.get('catalog_match_status')
-            cols.push('catalog_verified_at')
-            placeholders.push(
-              `CASE WHEN $${pIdxProd}::bigint IS NOT NULL AND $${pIdxCms} = 'verified_linked' THEN now() ELSE NULL END`
-            )
+            if (pIdxProd && pIdxCms) {
+              cols.push('catalog_verified_at')
+              placeholders.push(
+                `CASE WHEN $${pIdxProd}::bigint IS NOT NULL AND $${pIdxCms} = 'verified_linked' THEN now() ELSE NULL END`
+              )
+            }
           } else if (col === 'last_publish_operation_id') {
             cols.push('status', 'published_at')
             placeholders.push(`'published'`, 'now()')
@@ -5243,7 +6527,7 @@ export class CatalogPublicationService {
           sourceOfferIdByKey[item.offer.batchOfferKey] = item.sourceOfferId
           publishedOfferIdByKey[item.offer.batchOfferKey] = savedOfferId
           productIdByKey[item.offer.batchOfferKey] = item.targetProductId
-          if (!item.isCatalogLinked) {
+          if (!item.isCatalogLinked && item.wprAssociations.length === 0) {
             publishedNonCatalogOffersCount++
           }
         }
@@ -5371,13 +6655,19 @@ export class CatalogPublicationService {
               context
             })
             const productIdNum = Number(postItem.targetProductId)
+            const prodRightsBasis = normalizeImageRightsBasis(postItem.offer.approvedConsumerImageRightsBasis)
+            if (!isAllowedProductImageRightsBasis(prodRightsBasis)) {
+              throw new Error(
+                `CONSUMER_IMAGE_POLICY_VIOLATION: Product image requires an explicit approved rights_basis (received "${prodRightsBasis || 'missing'}").`
+              )
+            }
             if (!seenProdImageTargets.has(productIdNum)) {
               seenProdImageTargets.add(productIdNum)
               candidateProdImages.push({
                 productIdNum,
                 stagedConsumerProduct: postItem.stagedConsumerProduct,
                 safeProductUrl,
-                rightsBasis: postItem.offer.approvedConsumerImageRightsBasis || 'operator_manual_verified'
+                rightsBasis: prodRightsBasis
               })
             }
           }
@@ -5656,7 +6946,12 @@ export class CatalogPublicationService {
               expectedBucket: PUBLIC_OFFER_DISPLAY_IMAGES_BUCKET,
               context
             })
-            const rightsBasis = (postItem.offer as any).approvedConsumerImageRightsBasis || 'operator_manual_verified'
+            const rightsBasis = normalizeImageRightsBasis((postItem.offer as any).approvedConsumerImageRightsBasis)
+            if (!isAllowedDisplayImageRightsBasis(rightsBasis)) {
+              throw new Error(
+                `CONSUMER_IMAGE_POLICY_VIOLATION: Display image requires an explicit approved rights_basis (received "${rightsBasis || 'missing'}").`
+              )
+            }
             const rawSourceKind = (postItem.offer as any).approvedConsumerImageSourceKind || 'promotional_leaflet_crop'
             const sourceKind = await assertSupportedDisplayImageSourceKind(client, rawSourceKind, supportedSourceKindCache)
             candidateDisplayImages.push({
@@ -5766,13 +7061,463 @@ export class CatalogPublicationService {
         }
       }
 
+      // 2e. Persist all WPR multi-product associations into public.offer_product_associations (023+)
+      if (hasOfferAssocTable && pendingPostOfferWork.some((p) => p.wprAssociations.length > 0)) {
+        const assocInsertRows: Array<{ savedOfferId: string; batchOfferKey: string; assoc: ResolvedWprAssociationEntry }> = []
+        for (const postItem of pendingPostOfferWork) {
+          if (postItem.wprAssociations.length === 0) continue
+          if (postItem.existingRow) {
+            const existingAssocRes = await client.query<Record<string, any>>(
+              `SELECT * FROM public.offer_product_associations WHERE offer_id = $1::uuid`,
+              [postItem.savedOfferId]
+            )
+            for (const oldAssoc of existingAssocRes.rows || []) {
+              await client.query(`DELETE FROM public.offer_product_associations WHERE id = $1::uuid`, [oldAssoc.id])
+              if (hasJournalTables && publishOperationId) {
+                journalQueue.push({
+                  tableName: 'offer_product_associations',
+                  recordPk: String(oldAssoc.id),
+                  mutationType: 'delete',
+                  preState: oldAssoc,
+                  postState: null,
+                  metadata: {
+                    reason: 'wpr_association_replace',
+                    offerId: postItem.savedOfferId,
+                    productId: oldAssoc.product_id != null ? String(oldAssoc.product_id) : null
+                  }
+                })
+              }
+            }
+          }
+          for (const assoc of postItem.wprAssociations) {
+            assocInsertRows.push({ savedOfferId: postItem.savedOfferId, batchOfferKey: postItem.offer.batchOfferKey, assoc })
+          }
+        }
+
+        const hasAssocCol = (col: string) => offerAssocCols.size === 0 || offerAssocCols.has(col)
+        const insertOfferAssocChunk = async (chunk: Array<{ savedOfferId: string; batchOfferKey: string; assoc: ResolvedWprAssociationEntry }>) => {
+          const params: any[] = []
+          const tuples: string[] = []
+          let assocColsSql: string[] = []
+          for (const entry of chunk) {
+            const a = entry.assoc
+            const fieldEntries: Array<[string, any, string?]> = [
+              ['offer_id', entry.savedOfferId, 'uuid'],
+              ['product_id', Number(a.productId), 'bigint'],
+              ['member_order', a.memberOrder],
+              ['is_primary', a.isPrimary],
+              ['association_quality', a.associationQuality],
+              ...(hasAssocCol('resolution_scope') ? [['resolution_scope', a.resolutionScope] as [string, any]] : []),
+              ...(hasAssocCol('resolution_coverage') ? [['resolution_coverage', a.resolutionCoverage] as [string, any]] : []),
+              ['exact_identity_candidate', a.exactIdentityCandidate],
+              ...(hasAssocCol('approved_taxonomy_id') ? [['approved_taxonomy_id', a.approvedTaxonomyId] as [string, any]] : []),
+              ...(hasAssocCol('category_id') ? [['category_id', a.categoryId, 'uuid'] as [string, any, string?]] : []),
+              ['sub_item_ref', a.subItemRef],
+              ['sub_item_price', a.subItemPrice],
+              ['sub_item_title_en', a.subItemTitleEn],
+              ['sub_item_title_ar', a.subItemTitleAr],
+              ['sub_item_size_value', a.subItemSizeValue],
+              ['sub_item_size_unit', a.subItemSizeUnit],
+              ['sub_item_pack_count', a.subItemPackCount],
+              ['source_identity_correction', a.sourceIdentityCorrection],
+              ['resolution_note', a.resolutionNote],
+              ...(hasAssocCol('resolution_batch_id') ? [['resolution_batch_id', a.resolutionBatchId] as [string, any]] : []),
+              ...(hasAssocCol('publish_operation_id') ? [['publish_operation_id', publishOperationId, 'uuid'] as [string, any, string?]] : [])
+            ]
+            if (assocColsSql.length === 0) {
+              assocColsSql = fieldEntries.map((f) => f[0])
+            }
+            const phs: string[] = []
+            for (const [, val, cast] of fieldEntries) {
+              params.push(val)
+              phs.push(`$${params.length}${cast ? `::${cast}` : ''}`)
+            }
+            tuples.push(`(${phs.join(', ')})`)
+          }
+          return await client.query<Record<string, any>>(
+            `INSERT INTO public.offer_product_associations (
+              ${assocColsSql.join(', ')}
+            ) VALUES ${tuples.join(', ')}
+            ON CONFLICT (offer_id, product_id, COALESCE(sub_item_ref, '')) DO NOTHING
+            RETURNING *`,
+            params
+          )
+        }
+
+        const ASSOC_CHUNK_SIZE = 100
+        for (let i = 0; i < assocInsertRows.length; i += ASSOC_CHUNK_SIZE) {
+          const chunk = assocInsertRows.slice(i, i + ASSOC_CHUNK_SIZE)
+          const insAssocRes = await insertOfferAssocChunk(chunk)
+          for (let r = 0; r < (insAssocRes.rows || []).length; r++) {
+            const row = insAssocRes.rows[r]
+            const matchedEntry =
+              chunk.find(
+                (c) =>
+                  c.savedOfferId === String(row.offer_id) &&
+                  Number(c.assoc.productId) === Number(row.product_id) &&
+                  (c.assoc.subItemRef ?? null) === (row.sub_item_ref ?? null)
+              ) || chunk[r]
+            if (row?.id && hasJournalTables && publishOperationId) {
+              journalQueue.push({
+                tableName: 'offer_product_associations',
+                recordPk: String(row.id),
+                mutationType: 'insert',
+                preState: null,
+                postState: row,
+                metadata: {
+                  reason: 'wpr_association_create',
+                  batchOfferKey: matchedEntry?.batchOfferKey ?? null,
+                  offerId: String(row.offer_id),
+                  productId: String(row.product_id),
+                  resolutionBatchId: matchedEntry?.assoc.resolutionBatchId ?? null,
+                  sourceIdentityCorrection: matchedEntry?.assoc.sourceIdentityCorrection ?? row.source_identity_correction ?? null
+                }
+              })
+            }
+          }
+        }
+      }
+
+      // 2f. Enrich already_published no-op offers (preflight OR batchedTxRecon) with missing WPR associations, taxonomy, category & provenance
+      // Uses reconciled existingOfferId first so associations are never skipped if source_offer_id differs.
+      let enrichedNoopOffersCount = 0
+      let insertedNoopAssocsCount = 0
+      let existingProdCatUpdatesCount = 0
+      const alreadyPubWprEntries = offers
+        .map((o) => {
+          const ctx = prefilteredOfferContext.get(o.batchOfferKey)
+          const txNoop = txAlreadyPublishedByKey.get(o.batchOfferKey)
+          if (ctx?.isAlreadyPublished && (ctx.wprAssociations.length > 0 || Boolean((ctx.proposal as any)?.wprResolution))) {
+            return {
+              offer: o,
+              proposal: ctx.proposal,
+              targetProductId: ctx.targetProductId,
+              isMultiMemberWprOffer: ctx.isMultiMemberWprOffer,
+              catalogMatchStatus: null as string | null,
+              catalogVerificationBasis: null as string | null,
+              wprAssociations: ctx.wprAssociations,
+              reconOfferId: preflightReconByKey.get(o.batchOfferKey)?.existingOfferId ?? null
+            }
+          }
+          if (txNoop && (txNoop.wprAssociations.length > 0 || Boolean((txNoop.proposal as any)?.wprResolution))) {
+            return {
+              offer: o,
+              proposal: txNoop.proposal,
+              targetProductId: txNoop.targetProductId,
+              isMultiMemberWprOffer: txNoop.isMultiMemberWprOffer,
+              catalogMatchStatus: txNoop.catalogMatchStatus,
+              catalogVerificationBasis: txNoop.catalogVerificationBasis,
+              wprAssociations: txNoop.wprAssociations,
+              reconOfferId: txNoop.existingOfferId ?? preflightReconByKey.get(o.batchOfferKey)?.existingOfferId ?? null
+            }
+          }
+          return null
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+
+      if (alreadyPubWprEntries.length > 0) {
+        const noopOfferIds = Array.from(
+          new Set(
+            alreadyPubWprEntries
+              .map((e) => e.reconOfferId)
+              .filter((v): v is string => Boolean(v))
+              .map((v) => String(v))
+          )
+        )
+        const noopSourceIds = alreadyPubWprEntries.map((e) => computeStableSourceOfferId(e.offer))
+        const noopOfferSql =
+          !offerCols.has('product_id') && hasOfferAssocTable
+            ? `SELECT o.*, opa_pri.product_id AS product_id
+               FROM public.offers o
+               LEFT JOIN public.offer_product_associations opa_pri ON opa_pri.offer_id = o.id AND opa_pri.is_primary = true
+               WHERE o.id::text = ANY($1::text[]) OR o.source_offer_id = ANY($2::text[])`
+            : `SELECT * FROM public.offers WHERE id::text = ANY($1::text[]) OR source_offer_id = ANY($2::text[])`
+        const existingNoopRes = await client.query<Record<string, any>>(
+          noopOfferSql,
+          [noopOfferIds, noopSourceIds]
+        )
+        const existingNoopById = new Map<string, Record<string, any>>()
+        const existingNoopBySrcId = new Map<string, Record<string, any>>()
+        for (const r of existingNoopRes.rows || []) {
+          if (r.id != null) existingNoopById.set(String(r.id), r)
+          if (r.source_offer_id) existingNoopBySrcId.set(String(r.source_offer_id), r)
+        }
+        const noopAssocRows: Array<{ savedOfferId: string; batchOfferKey: string; assoc: ResolvedWprAssociationEntry }> = []
+        for (const entry of alreadyPubWprEntries) {
+          const o = entry.offer
+          const srcId = computeStableSourceOfferId(o)
+          const existingRow =
+            (entry.reconOfferId ? existingNoopById.get(String(entry.reconOfferId)) : undefined) ||
+            existingNoopBySrcId.get(srcId)
+          if (!existingRow?.id) continue
+          const existingOfferId = String(existingRow.id)
+          if (!publishedOfferIdByKey[o.batchOfferKey]) {
+            publishedOfferIdByKey[o.batchOfferKey] = existingOfferId
+          }
+          const wprResMeta = (entry.proposal as any)?.wprResolution as
+            | {
+                resBatchId?: string
+                approvedTaxonomyId?: string | null
+                associationQuality?: 'supported' | 'likely' | null
+                scope?: string
+                coverage?: string
+                exactIdentityCandidate?: boolean
+                memberLinks?: Array<{ sourceCorrection?: string | null }>
+              }
+            | undefined
+          const effTaxId = wprResMeta?.approvedTaxonomyId || (entry.proposal as any)?.approvedTaxonomyId || null
+          const effCatId =
+            (entry.proposal as any)?.approvedCategoryId ||
+            (effTaxId ? taxonomyIdToDeterministicUuid(effTaxId) : null) ||
+            null
+          const setClauses: string[] = []
+          const setParams: any[] = [existingOfferId]
+          const addIfMissing = (col: string, val: any, cast?: string) => {
+            if (offerCols.has(col) && val !== null && val !== undefined && existingRow[col] == null) {
+              setParams.push(val)
+              setClauses.push(`${col} = $${setParams.length}${cast ? `::${cast}` : ''}`)
+            }
+          }
+          if (offerCols.has('product_id') && !entry.isMultiMemberWprOffer && entry.targetProductId && existingRow.product_id == null) {
+            addIfMissing('product_id', Number(entry.targetProductId), 'bigint')
+            if (offerCols.has('catalog_match_status') && existingRow.catalog_match_status !== 'verified_linked') {
+              const effMatchStatus = entry.catalogMatchStatus || 'candidate_pending_review'
+              if (existingRow.catalog_match_status !== effMatchStatus) {
+                setParams.push(effMatchStatus)
+                setClauses.push(`catalog_match_status = $${setParams.length}`)
+              }
+            }
+            addIfMissing(
+              'catalog_verification_basis',
+              entry.catalogVerificationBasis ||
+                (wprResMeta?.associationQuality === 'supported'
+                  ? 'product_resolver_v2_supported'
+                  : 'product_resolver_v2_likely')
+            )
+          }
+          const isSingleLinkedEnrich = !entry.isMultiMemberWprOffer && entry.wprAssociations.length > 0
+          if (offerCols.has('exception_category_id')) {
+            if (!isSingleLinkedEnrich) {
+              addIfMissing('exception_category_id', effCatId, 'uuid')
+            } else if (existingRow.exception_category_id != null) {
+              setClauses.push(`exception_category_id = NULL`)
+            }
+            if (isSingleLinkedEnrich && existingRow.exception_brand_id != null) {
+              setClauses.push(`exception_brand_id = NULL`)
+            }
+          } else {
+            addIfMissing('category_id', effCatId, 'uuid')
+          }
+          addIfMissing('approved_taxonomy_id', effTaxId)
+          addIfMissing('association_quality', wprResMeta?.associationQuality ?? null)
+          addIfMissing('resolution_scope', wprResMeta?.scope ?? null)
+          addIfMissing('resolution_coverage', wprResMeta?.coverage ?? null)
+          if (offerCols.has('exact_identity_candidate') && existingRow.exact_identity_candidate == null && wprResMeta) {
+            setParams.push(Boolean(wprResMeta.exactIdentityCandidate))
+            setClauses.push(`exact_identity_candidate = $${setParams.length}`)
+          }
+          addIfMissing('resolution_batch_id', wprResMeta?.resBatchId ?? null)
+          addIfMissing('source_identity_correction', wprResMeta?.memberLinks?.[0]?.sourceCorrection ?? null)
+          if (setClauses.length > 0) {
+            if (offerCols.has('last_publish_operation_id') && publishOperationId) {
+              setParams.push(publishOperationId)
+              setClauses.push(`last_publish_operation_id = $${setParams.length}::uuid`)
+            }
+            const updRes = await client.query<Record<string, any>>(
+              `UPDATE public.offers SET ${setClauses.join(', ')}, updated_at = now() WHERE id = $1::uuid RETURNING *`,
+              setParams
+            )
+            if (updRes.rows?.[0]) {
+              enrichedNoopOffersCount++
+              if (hasJournalTables && publishOperationId) {
+                journalQueue.push({
+                  tableName: 'offers',
+                  recordPk: existingOfferId,
+                  mutationType: 'update',
+                  preState: existingRow,
+                  postState: updRes.rows[0],
+                  reusedExisting: false,
+                  metadata: {
+                    reason: 'wpr_already_published_enrichment',
+                    batchOfferKey: o.batchOfferKey
+                  }
+                })
+              }
+            }
+          }
+          for (const assoc of entry.wprAssociations) {
+            noopAssocRows.push({ savedOfferId: existingOfferId, batchOfferKey: o.batchOfferKey, assoc })
+          }
+        }
+        if (hasOfferAssocTable && noopAssocRows.length > 0) {
+          const hasNoopAssocCol = (col: string) => offerAssocCols.size === 0 || offerAssocCols.has(col)
+          for (let i = 0; i < noopAssocRows.length; i += 100) {
+            const chunk = noopAssocRows.slice(i, i + 100)
+            const params: any[] = []
+            const tuples: string[] = []
+            let noopAssocColsSql: string[] = []
+            for (const entry of chunk) {
+              const a = entry.assoc
+              const fieldEntries: Array<[string, any, string?]> = [
+                ['offer_id', entry.savedOfferId, 'uuid'],
+                ['product_id', Number(a.productId), 'bigint'],
+                ['member_order', a.memberOrder],
+                ['is_primary', a.isPrimary],
+                ['association_quality', a.associationQuality],
+                ...(hasNoopAssocCol('resolution_scope') ? [['resolution_scope', a.resolutionScope] as [string, any]] : []),
+                ...(hasNoopAssocCol('resolution_coverage') ? [['resolution_coverage', a.resolutionCoverage] as [string, any]] : []),
+                ['exact_identity_candidate', a.exactIdentityCandidate],
+                ...(hasNoopAssocCol('approved_taxonomy_id') ? [['approved_taxonomy_id', a.approvedTaxonomyId] as [string, any]] : []),
+                ...(hasNoopAssocCol('category_id') ? [['category_id', a.categoryId, 'uuid'] as [string, any, string?]] : []),
+                ['sub_item_ref', a.subItemRef],
+                ['sub_item_price', a.subItemPrice],
+                ['sub_item_title_en', a.subItemTitleEn],
+                ['sub_item_title_ar', a.subItemTitleAr],
+                ['sub_item_size_value', a.subItemSizeValue],
+                ['sub_item_size_unit', a.subItemSizeUnit],
+                ['sub_item_pack_count', a.subItemPackCount],
+                ['source_identity_correction', a.sourceIdentityCorrection],
+                ['resolution_note', a.resolutionNote],
+                ...(hasNoopAssocCol('resolution_batch_id') ? [['resolution_batch_id', a.resolutionBatchId] as [string, any]] : []),
+                ...(hasNoopAssocCol('publish_operation_id') ? [['publish_operation_id', publishOperationId, 'uuid'] as [string, any, string?]] : [])
+              ]
+              if (noopAssocColsSql.length === 0) {
+                noopAssocColsSql = fieldEntries.map((f) => f[0])
+              }
+              const phs: string[] = []
+              for (const [, val, cast] of fieldEntries) {
+                params.push(val)
+                phs.push(`$${params.length}${cast ? `::${cast}` : ''}`)
+              }
+              tuples.push(`(${phs.join(', ')})`)
+            }
+            const insNoopAssocRes = await client.query<Record<string, any>>(
+              `INSERT INTO public.offer_product_associations (
+                ${noopAssocColsSql.join(', ')}
+              ) VALUES ${tuples.join(', ')}
+              ON CONFLICT (offer_id, product_id, COALESCE(sub_item_ref, '')) DO NOTHING
+              RETURNING *`,
+              params
+            )
+            for (let r = 0; r < (insNoopAssocRes.rows || []).length; r++) {
+              const row = insNoopAssocRes.rows[r]
+              const matchedEntry =
+                chunk.find(
+                  (c) =>
+                    c.savedOfferId === String(row.offer_id) &&
+                    Number(c.assoc.productId) === Number(row.product_id) &&
+                    (c.assoc.subItemRef ?? null) === (row.sub_item_ref ?? null)
+                ) || chunk[r]
+              insertedNoopAssocsCount++
+              if (row?.id && hasJournalTables && publishOperationId) {
+                journalQueue.push({
+                  tableName: 'offer_product_associations',
+                  recordPk: String(row.id),
+                  mutationType: 'insert',
+                  preState: null,
+                  postState: row,
+                  reusedExisting: false,
+                  metadata: {
+                    reason: 'wpr_already_published_enrichment_assoc',
+                    batchOfferKey: matchedEntry?.batchOfferKey ?? null,
+                    offerId: String(row.offer_id),
+                    productId: String(row.product_id),
+                    resolutionBatchId: matchedEntry?.assoc.resolutionBatchId ?? null,
+                    sourceIdentityCorrection: matchedEntry?.assoc.sourceIdentityCorrection ?? row.source_identity_correction ?? null
+                  }
+                })
+              }
+            }
+          }
+        }
+      }
+
+      // 2g. Ensure all existing WPR product category assignments are applied where missing (including already_published offers)
+      if (productCols.has('category_id')) {
+        const missingCatByProdId = new Map<string, string>()
+        for (const o of offers) {
+          const prop = manifest.proposals?.[o.batchOfferKey]
+          if (!prop) continue
+          const wprRes = (prop as any)?.wprResolution as
+            | {
+                approvedTaxonomyId?: string | null
+                memberLinks?: Array<{
+                  targetKind?: string
+                  targetType?: string
+                  existingProductId?: string | null
+                  approvedTaxonomyId?: string | null
+                  approvedCategoryId?: string | null
+                }>
+              }
+            | undefined
+          if (prop.decision === 'existing' && prop.matchedProductId) {
+            const catId =
+              (prop as any).approvedCategoryId ||
+              (wprRes?.approvedTaxonomyId ? taxonomyIdToDeterministicUuid(wprRes.approvedTaxonomyId) : null)
+            if (catId && !missingCatByProdId.has(String(prop.matchedProductId))) {
+              missingCatByProdId.set(String(prop.matchedProductId), String(catId))
+            }
+          }
+          for (const ml of wprRes?.memberLinks || []) {
+            const isExisting = ml.targetKind === 'existing' || ml.targetType === 'existing_product' || (!ml.targetKind && !ml.targetType && Boolean(ml.existingProductId))
+            if (isExisting && ml.existingProductId) {
+              const catId =
+                ml.approvedCategoryId ||
+                (ml.approvedTaxonomyId ? taxonomyIdToDeterministicUuid(ml.approvedTaxonomyId) : null) ||
+                (wprRes?.approvedTaxonomyId ? taxonomyIdToDeterministicUuid(wprRes.approvedTaxonomyId) : null)
+              if (catId && !missingCatByProdId.has(String(ml.existingProductId))) {
+                missingCatByProdId.set(String(ml.existingProductId), String(catId))
+              }
+            }
+          }
+        }
+        if (missingCatByProdId.size > 0) {
+          const targetProdIds = Array.from(missingCatByProdId.keys())
+          const prodCatRes = await client.query<Record<string, any>>(
+            `SELECT * FROM public.products WHERE id::text = ANY($1::text[]) AND category_id IS NULL AND COALESCE(is_active, true) = true`,
+            [targetProdIds]
+          )
+          for (const pRow of prodCatRes.rows || []) {
+            const catId = missingCatByProdId.get(String(pRow.id))
+            if (!catId) continue
+            await client.query('SAVEPOINT assign_existing_wpr_cat_sp')
+            try {
+              const updCatRes = await client.query<Record<string, any>>(
+                `UPDATE public.products SET category_id = $2::uuid, updated_at = now() WHERE id = $1 AND category_id IS NULL RETURNING *`,
+                [pRow.id, catId]
+              )
+              if (updCatRes.rows.length > 0) {
+                existingProdCatUpdatesCount++
+                if (hasJournalTables && publishOperationId) {
+                  journalQueue.push({
+                    tableName: 'products',
+                    recordPk: String(pRow.id),
+                    mutationType: 'update',
+                    preState: { ...pRow, category_id: null },
+                    postState: updCatRes.rows[0],
+                    reusedExisting: true,
+                    metadata: { reason: 'wpr_assign_missing_category_all', approvedCategoryId: catId }
+                  })
+                }
+              }
+              await client.query('RELEASE SAVEPOINT assign_existing_wpr_cat_sp')
+            } catch {
+              await client.query('ROLLBACK TO SAVEPOINT assign_existing_wpr_cat_sp').catch(() => undefined)
+            }
+          }
+        }
+      }
+
       await flushJournalQueue()
       offerTxDurationMs = Date.now() - tOfferTxStart
 
       const isNoopOperation =
         insertedOffersCount === 0 &&
         updatedOffersCount === 0 &&
-        newlyCreatedProductIds.size === 0
+        newlyCreatedProductIds.size === 0 &&
+        enrichedNoopOffersCount === 0 &&
+        insertedNoopAssocsCount === 0 &&
+        existingProdCatUpdatesCount === 0
 
       dbTransactionDurationMs = Date.now() - tTxStart
       const tFinalStart = Date.now()
@@ -5953,6 +7698,8 @@ export class CatalogPublicationService {
         sourceOfferIdByKey,
         publishedOfferIdByKey,
         productIdByKey,
+        resetGeneration: runtimeEpoch.exists ? runtimeEpoch.resetGeneration : null,
+        catalogEpochId: runtimeEpoch.exists ? runtimeEpoch.catalogEpochId : null,
         storageSummary: {
           uploaded: storageUploadedCount,
           reused: storageReusedCount,

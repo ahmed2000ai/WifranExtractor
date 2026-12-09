@@ -117,6 +117,9 @@ export interface OfferBatchPublicationState {
   imageUrl?: string | null;
   committedMetadataVersion?: number | null;
   needsUpdateReview?: boolean;
+  alreadyPublishedBeforeOperation?: boolean;
+  resetGeneration?: number | null;
+  catalogEpochId?: string | null;
 }
 
 export interface BatchPublicationOperationRecord {
@@ -168,6 +171,12 @@ export interface LeafletMetadataScope {
   locationSlug?: string | null;
   cityId?: string | null;
   regionId?: string | null;
+  applicableCityIds?: string[] | null;
+  applicableBranchLabels?: string[] | null;
+  locationRestrictionText?: string | null;
+  locationScopeConfidence?: 'explicit' | 'assumed_default' | 'conflicted' | 'operator_override' | null;
+  defaultLoyaltyRequirement?: 'required' | 'not_required' | 'unknown' | null;
+  defaultLoyaltyProgramName?: string | null;
   offerStartDate?: string | null;
   offerEndDate?: string | null;
   validityNormalizationError?: string | null;
@@ -433,6 +442,12 @@ export interface UnifiedBatchOffer {
   locationLabel: string | null;
   cityId: string | null;
   regionId: string | null;
+  applicableCityIds?: string[] | null;
+  applicableBranchLabels?: string[] | null;
+  locationRestrictionText?: string | null;
+  loyaltyRequirement?: 'required' | 'not_required' | 'unknown' | null;
+  loyaltyProgramName?: string | null;
+  verifiedNonMemberPrice?: number | null;
   offerStartDate: string | null;
   offerEndDate: string | null;
 
@@ -463,6 +478,9 @@ export interface UnifiedBatchOffer {
   free_units_text: string | null;
   factory_bonus_paid_qty?: number | null;
   factory_bonus_free_qty?: number | null;
+  factory_bonus_extra_value?: number | null;
+  factory_bonus_extra_unit?: string | null;
+  is_uniform_size_across_variants?: boolean | null;
   is_heterogeneous_bundle?: boolean | null;
   customer_limit: number | null;
   promo_condition_quantity?: number | null;

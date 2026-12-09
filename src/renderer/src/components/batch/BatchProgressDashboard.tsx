@@ -157,7 +157,7 @@ export function BatchProgressDashboard({
     try {
       const updated = await window.wifranExtractor.batch.resume({
         batchId,
-        autoRunCatalogMatching: manifest.approvedScope?.autoRunCatalogMatching ?? true,
+        autoRunCatalogMatching: manifest.approvedScope?.autoRunCatalogMatching ?? false,
         targetDatabaseContext: manifest.approvedScope?.targetDatabaseContext ?? 'PRODUCTION_UI',
         approvedMaxBudgetUsd: manifest.approvedScope?.approvedMaxBudgetUsd ?? null,
         hybridV3ExplicitAuthorization: isHybridV3 ? authHybridFeature : undefined,
@@ -552,7 +552,7 @@ export function BatchProgressDashboard({
               try {
                 const updated = await window.wifranExtractor.batch.start({
                   batchId,
-                  autoRunCatalogMatching: manifest.approvedScope?.autoRunCatalogMatching ?? true,
+                  autoRunCatalogMatching: manifest.approvedScope?.autoRunCatalogMatching ?? false,
                   targetDatabaseContext: manifest.approvedScope?.targetDatabaseContext ?? 'PRODUCTION_UI',
                   ...(isHybridV3
                     ? {

@@ -362,6 +362,36 @@ const api = {
         ipcRenderer.removeListener('matching:publicationProgress', listener);
       };
     }
+  },
+  productResolution: {
+    getSession: (batchId: string): Promise<any> =>
+      ipcRenderer.invoke('wpr:getSession', batchId),
+    exportBatches: (input: {
+      batchId: string;
+      regenerate?: boolean;
+      excludeAlreadyPublished?: boolean;
+      databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+      allowOfflineEmptyCatalog?: boolean;
+    }): Promise<any> => ipcRenderer.invoke('wpr:exportBatches', input),
+    downloadBatchZip: (input: { batchId: string; resBatchId: string }): Promise<any> =>
+      ipcRenderer.invoke('wpr:downloadBatchZip', input),
+    downloadAllZips: (input: { batchId: string }): Promise<any> =>
+      ipcRenderer.invoke('wpr:downloadAllZips', input),
+    importJsonFiles: (input: {
+      batchId: string;
+      files: Array<{ fileName: string; rawJsonText: string }>;
+      allowConflictReplacement?: boolean;
+      databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+    }): Promise<any> => ipcRenderer.invoke('wpr:importJsonFiles', input),
+    selectAndImportJsonFiles: (input: {
+      batchId: string;
+      allowConflictReplacement?: boolean;
+      databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+    }): Promise<any> => ipcRenderer.invoke('wpr:selectAndImportJsonFiles', input),
+    reconcile: (input: {
+      batchId: string;
+      databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+    }): Promise<any> => ipcRenderer.invoke('wpr:reconcile', input)
   }
 }
 

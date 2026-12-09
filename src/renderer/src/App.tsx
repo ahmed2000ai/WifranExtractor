@@ -142,8 +142,24 @@ function App(): JSX.Element {
               Version: {health?.appVersion || '...'}
             </span>
             <span className="status-item">
-              Environment: {health?.environment || '...'}
+              App Mode: {health?.environment || '...'}
             </span>
+            {health?.databaseEnvironment && (
+              <span
+                className="status-item"
+                style={{
+                  color: health.databaseEnvironment.isValidatedProduction ? '#86efac' : '#fde68a',
+                  fontWeight: 600
+                }}
+              >
+                Target DB:{' '}
+                {(health.databaseEnvironment.displayBadge || health.databaseEnvironment.context || 'Production').replace(
+                  /^Database:\s*/i,
+                  ''
+                )}
+                {health.databaseEnvironment.projectRef ? ` (${health.databaseEnvironment.projectRef})` : ''}
+              </span>
+            )}
             {isOfflineUat && (
               <span className="status-item" style={{ color: '#6d28d9', fontWeight: 700 }}>
                 Mode: OFFLINE UAT — SIMULATED (External Network Blocked)

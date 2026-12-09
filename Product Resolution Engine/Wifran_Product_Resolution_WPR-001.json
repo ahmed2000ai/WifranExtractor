@@ -1,0 +1,6234 @@
+{
+  "schema_version": "wifran.product_resolution.output/1.0",
+  "batch_id": "WPR-001",
+  "taxonomy_version": "1.0",
+  "input_archive_sha256": "9a84b34b981cff530611c0977d5e9edd8e11fc0583e3e15dc96934215d4ec921",
+  "taxonomy_sha256": "06085691c7a0829c00af36981a88d6c72afd8640dc980c23d87777084dd91722",
+  "job_status": "complete",
+  "products": [
+    {
+      "product_ref": "PR-000001",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "38b0f513-9ffc-46ed-bb6a-7d4f9ea2b32e",
+      "brand_en": "Sadia",
+      "brand_ar": "ساديا",
+      "product_name_en": "Whole Chicken Griller",
+      "product_name_ar": "دجاج كامل بدون أحشاء",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1100,
+        "each_unit": "g",
+        "manufacturer_pack_count": 10,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "product_form": "whole",
+        "outer_case": "10 chickens per box"
+      },
+      "category_unique_id": "CAT-0002-004",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-001",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Chicken Griller 10x1100g / دجاج بدون أحشاء ١٠×١١٠٠ جم; stated size: 10x1100g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-001",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Sadia chicken griller; left purple package, 10 × 1100 g per box; sibling right is 1300 g."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000002",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "c0705c4b-88b5-47ab-9c1d-273cbc05a648",
+      "brand_en": "Noor",
+      "brand_ar": "نور",
+      "product_name_en": "Sunflower Oil",
+      "product_name_ar": "زيت دوار الشمس",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1500,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-002",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Sunflower Oil 2x1.5L+500ml / زيت دوار الشمس ٢×١.٥ لتر + ٥٠٠ مل; stated size: 2x1.5L+500ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-002",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Two 1.5 L Noor sunflower oil bottles and one 500 ml bottle pictured; caption per pack."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000003",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "c0705c4b-88b5-47ab-9c1d-273cbc05a648",
+      "brand_en": "Noor",
+      "brand_ar": "نور",
+      "product_name_en": "Sunflower Oil",
+      "product_name_ar": "زيت دوار الشمس",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 500,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-002",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Sunflower Oil 2x1.5L+500ml / زيت دوار الشمس ٢×١.٥ لتر + ٥٠٠ مل; stated size: 2x1.5L+500ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-002",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Smaller 500 ml Noor sunflower oil bottle pictured beside two 1.5 L bottles."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000004",
+      "identity_type": "packaged_product",
+      "existing_product_id": 626,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "28353f51-de68-421d-a4e3-a83b5ad42122",
+      "brand_en": "Saudia",
+      "brand_ar": "السعودية",
+      "product_name_en": "Tomato Paste",
+      "product_name_ar": "معجون طماطم",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 135,
+        "each_unit": "g",
+        "manufacturer_pack_count": 8,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "factory_bonus_pack": "7+1"
+      },
+      "category_unique_id": "CAT-0006-009",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-003",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Tomato Paste 7+1 Free / معجون طماطم ٧+١ مجاناً; stated size: 8x135g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-003",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Saudia 135 g 7+1 free printed on outer red pack."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 626,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 626: Tomato Paste 7+1 Free, Saudia, 135 g, pack 8; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000005",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Bone-in Camel Meat",
+      "product_name_ar": "لحم حاشي بالعظم",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "cut": "bone-in"
+      },
+      "category_unique_id": "CAT-0002-003",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-004",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Camel Meat With Bones / لحم حاشي بالعظم; stated size: 1kg."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000006",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "38b0f513-9ffc-46ed-bb6a-7d4f9ea2b32e",
+      "brand_en": "Sadia",
+      "brand_ar": "ساديا",
+      "product_name_en": "Whole Chicken Griller",
+      "product_name_ar": "دجاج كامل بدون أحشاء",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1300,
+        "each_unit": "g",
+        "manufacturer_pack_count": 10,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "product_form": "whole",
+        "outer_case": "10 chickens per box"
+      },
+      "category_unique_id": "CAT-0002-004",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-006",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Chicken Griller 10x1300g / دجاج بدون أحشاء ١٠×١٣٠٠ جم; stated size: 10x1300g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-006",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Sadia chicken griller; right pink package, 10 × 1300 g per box; left 1100 g is sibling."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000007",
+      "identity_type": "packaged_product",
+      "existing_product_id": 629,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "909ad101-84c2-448b-9fcb-b23ca086faa6",
+      "brand_en": "Almarai",
+      "brand_ar": "المراعي",
+      "product_name_en": "Milk Powder",
+      "product_name_ar": "حليب مجفف",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 2250,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-002",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-007",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Powder Milk / حليب مجفف; stated size: 2.25kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-007",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Almarai milk powder bag, caption 2.25 kg per bag."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 629,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 629: Powder Milk, Almarai, 2.25 kg, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000008",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Red Onion",
+      "product_name_ar": "بصل أحمر",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0001-002",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-009",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Red Onion / بصل أحمر; stated size: 1kg."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000009",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "156c412f-d5b2-41a7-9323-26d7d1f7f4b2",
+      "brand_en": "Puck",
+      "brand_ar": "بوك",
+      "product_name_en": "Cooking Cream",
+      "product_name_ar": "كريمة الطبخ",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 500,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-008",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-010",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Cooking Cream / كريمة للطبخ; stated size: 500g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-010",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Puck cooking cream carton printed 500 ml in Arabic; leaflet overlay says 500 g."
+        },
+        {
+          "source_type": "retailer",
+          "url": "https://www.panda.sa/en/p/puck-cooking-cream-500ml-20835",
+          "access_date": "2026-12-05",
+          "observation": "Panda lists Puck Cooking Cream, pack size 500 mL.",
+          "supports": [
+            "product_name",
+            "brand",
+            "size"
+          ]
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Mass/volume conflict: product packaging and retailer listing indicate 500 ml, leaflet caption says 500 g; source commercial data unchanged."
+      ]
+    },
+    {
+      "product_ref": "PR-000010",
+      "identity_type": "packaged_product",
+      "existing_product_id": 594,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "7d89ebad-ae36-4aa2-8773-cbe1acfb44be",
+      "brand_en": "Alwalimah",
+      "brand_ar": "الوليمة",
+      "product_name_en": "Sella Basmati Rice",
+      "product_name_ar": "أرز مزة بسمتي",
+      "variant_en": "Sella Basmati",
+      "variant_ar": "مزة بسمتي",
+      "size": {
+        "each_value": 10000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0005-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-011",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Sella Basmati Rice / أرز مزة بسمتي; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-011",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Alwalimah Sella Basmati Rice left bag, 10 kg per bag; alternate Al Aila white is separate sibling."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 594,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 594: Sella Basmati Rice, Alwalimah, 10 kg, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000011",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Strawberry",
+      "product_name_ar": "فراولة",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": null
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-012",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Strawberry / فراولة; stated size: None."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000012",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "825bca37-cfa0-45a0-9c2a-394d2cdd5b03",
+      "brand_en": "Rex",
+      "brand_ar": "ركس",
+      "product_name_en": "Soft White Facial Tissues",
+      "product_name_ar": "مناديل وجه ناعمة بيضاء",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 160,
+        "each_unit": "piece",
+        "manufacturer_pack_count": 10,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {
+        "factory_bonus_pack": "8+2"
+      },
+      "category_unique_id": "CAT-0014-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-013",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Rex Soft Tissue Bag — Assorted / مناديل ركس ناعمة كيس — متنوع; stated size: 10x160pcs."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-013",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Rex soft white tissue 160 tissues, outer wrap 8+2 free, 10 bags total; no assorted variants printed."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000013",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Royal Gala Apple",
+      "product_name_ar": "تفاح رويال جالا",
+      "variant_en": "Royal Gala",
+      "variant_ar": "رويال جالا",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-014",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Apples Royal Gala / تفاح رويال جالا; stated size: 1kg."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000014",
+      "identity_type": "packaged_product",
+      "existing_product_id": 595,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "bcd40a44-9139-4ae9-8069-e26abe6fc9a3",
+      "brand_en": "Al Aila",
+      "brand_ar": "العائلة",
+      "product_name_en": "White Basmati Rice",
+      "product_name_ar": "أرز بسمتي أبيض",
+      "variant_en": "White Basmati",
+      "variant_ar": "بسمتي أبيض",
+      "size": {
+        "each_value": 10000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0005-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-016",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: White Basmati Rice / أرز بسمتي أبيض; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-016",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Al Aila White Basmati Rice right bag, 10 kg; left Alwalimah Sella is sibling."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 595,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 595: White Basmati Rice, Al Aila, 10 kg, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000015",
+      "identity_type": "packaged_product",
+      "existing_product_id": 647,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "a136cbf6-bdbd-44c0-81e9-eced18ea4130",
+      "brand_en": "Langnese",
+      "brand_ar": "لانجنيز",
+      "product_name_en": "Pure Bee Honey",
+      "product_name_ar": "عسل نحل صافي",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 500,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0008-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-017",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Pure Bee Honey / عسل نحل صافي; stated size: 500g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-017",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Langnese pure bee honey jar and 500 g each."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 647,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 647: Pure Bee Honey, Langnese, 500 g, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000016",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "bb2a6520-c0a7-42f0-a31c-b618954410c6",
+      "brand_en": "AlSafi",
+      "brand_ar": "الصافي",
+      "product_name_en": "Cream Cheese Analogue",
+      "product_name_ar": "شبيهة جبن كريم",
+      "variant_en": "Creamy Taste",
+      "variant_ar": "طعم كريمي",
+      "size": {
+        "each_value": 500,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-018",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Cream Cheese Analogue / شبيهة جبن كريم; stated size: 2x500g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-018",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Two separate AlSafi creamy-taste jars 500 g, 2 pcs and 1+1 free caption; no distinct factory outer packaging visible."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Extracted factory bonus conflicts with pictured individual jars; resolve individual jar only, not a new manufacturer multipack."
+      ]
+    },
+    {
+      "product_ref": "PR-000017",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Coscia Pear",
+      "product_name_ar": "كمثرى كوشيا",
+      "variant_en": "Coscia",
+      "variant_ar": "كوشيا",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-019",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Pear Coscia / كمثرى كوشيا; stated size: None."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000018",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Perfetto",
+      "brand_ar": "بيرفيتو",
+      "product_name_en": "Spaghetti",
+      "product_name_ar": "سباغيتي",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 500,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0005-002",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-021",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Perfetto Macaroni — Assorted / مكرونة بيرفيتو — متنوع; stated size: 500g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-021",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Perfetto assorted macaroni 500 g each with 3 pcs checkout offer; spaghetti visibly labeled on long pack."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000019",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "2fd3e05f-7dbd-4ff0-8651-170e80a38ab1",
+      "brand_en": "Haley",
+      "brand_ar": "هالي",
+      "product_name_en": "Calrose Rice",
+      "product_name_ar": "أرز كالروز",
+      "variant_en": "Saving",
+      "variant_ar": "توفير",
+      "size": {
+        "each_value": 5000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0005-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-022",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Saving Calrose Rice / ارز كالروز توفير; stated size: 5kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-022",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Haley Saving Calrose Rice bag, 5 kg per bag."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000020",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "28353f51-de68-421d-a4e3-a83b5ad42122",
+      "brand_en": "Saudia",
+      "brand_ar": "السعودية",
+      "product_name_en": "Flavored Milk",
+      "product_name_ar": "حليب منكه",
+      "variant_en": "Chocolate",
+      "variant_ar": "شوكولاتة",
+      "size": {
+        "each_value": 200,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 18,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "factory_bonus_pack": "15+3"
+      },
+      "category_unique_id": "CAT-0003-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-023",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Saudia Choco Milk D — Assorted / حليب السعودية شوكولاته — متنوع; stated size: 18x200ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-023",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Saudia chocolate milk carton pack with 15+3 free, 200 ml per carton; other flavor boxes pictured."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000021",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Sweet Potato",
+      "product_name_ar": "بطاطا حلوة",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0001-002",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-024",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Sweet Potato / بطاطا حلوة; stated size: None."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000022",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "48ac9fd8-f702-4dfc-8fcd-0613f3eb8cf4",
+      "brand_en": "Finish",
+      "brand_ar": "فينش",
+      "product_name_en": "Powerball Quantum All in 1 Dishwasher Tablets",
+      "product_name_ar": "أقراص غسالة الصحون باوربول كوانتم الكل في واحد",
+      "variant_en": "Lemon",
+      "variant_ar": "ليمون",
+      "size": {
+        "each_value": 50,
+        "each_unit": "piece",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "product_form": "tablets"
+      },
+      "category_unique_id": "CAT-0013-004",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-025",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Powerball Quantum All in 1 Lemon / كوانتم الكل في ١ ليمون; stated size: 50pcs."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-025",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Finish Powerball Quantum All in 1 Lemon pack, 50 tabs printed. Arabic caption also says tablets; English caption incorrectly says powder."
+        },
+        {
+          "source_type": "manufacturer",
+          "url": "https://www.finisharabia.com/products/detergents/quantum/50-lemon/",
+          "access_date": "2026-12-05",
+          "observation": "Manufacturer page identifies Quantum All in 1 50 Tabs.",
+          "supports": [
+            "product_name",
+            "size",
+            "product_form"
+          ]
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "English leaflet caption says powder; package and manufacturer support tablets."
+      ]
+    },
+    {
+      "product_ref": "PR-000023",
+      "identity_type": "packaged_product",
+      "existing_product_id": 596,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "2fd3e05f-7dbd-4ff0-8651-170e80a38ab1",
+      "brand_en": "Haley",
+      "brand_ar": "هالي",
+      "product_name_en": "White Fine Sugar",
+      "product_name_ar": "سكر أبيض ناعم",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 10000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-026",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: White Fine Sugar / سكر أبيض ناعم; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-026",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Haley bag left, Abufahd right, 10 kg each; first sibling."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 596,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 596: White Fine Sugar, Haley, 10 kg, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000024",
+      "identity_type": "packaged_product",
+      "existing_product_id": 649,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "1ecc53aa-9c31-499b-8a1f-805726d7db63",
+      "brand_en": "Rabea",
+      "brand_ar": "ربيع",
+      "product_name_en": "Express Black Tea Bags",
+      "product_name_ar": "شاي أسود إكسبريس أكياس",
+      "variant_en": "Express",
+      "variant_ar": "إكسبريس",
+      "size": {
+        "each_value": 100,
+        "each_unit": "piece",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0012-005",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-027",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Express Tea Bag / شاي اكسبريس كيس; stated size: 100pcs."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-027",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Rabea Express tea bag carton, 100 pcs, black tea."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 649,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 649: Express Tea Bag, Rabea, 100 piece, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000025",
+      "identity_type": "packaged_product",
+      "existing_product_id": 627,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "28353f51-de68-421d-a4e3-a83b5ad42122",
+      "brand_en": "Saudia",
+      "brand_ar": "السعودية",
+      "product_name_en": "Whole Milk",
+      "product_name_ar": "حليب كامل الدسم",
+      "variant_en": "Full Fat",
+      "variant_ar": "كامل الدسم",
+      "size": {
+        "each_value": 200,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 24,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "factory_bonus_pack": "20+4"
+      },
+      "category_unique_id": "CAT-0003-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-028",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Whole Milk / حليب كامل الدسم; stated size: 24x200ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-028",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Saudia whole milk 200 ml carton box 20+4 free."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 627,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 627: Whole Milk, Saudia, 200 ml, pack 24; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000026",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Red Globe Seeded Grapes",
+      "product_name_ar": "عنب أحمر ريد جلوب ببذور",
+      "variant_en": "Red Globe seeded",
+      "variant_ar": "ريد جلوب ببذور",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-029",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Grapes Red Globe Seeded / عنب احمر رد جلوب ببذر; stated size: None."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000027",
+      "identity_type": "packaged_product",
+      "existing_product_id": 625,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "c105a4ee-92c6-416d-b463-c0e97821f7f8",
+      "brand_en": "Abufahd",
+      "brand_ar": "أبو فهد",
+      "product_name_en": "White Fine Sugar",
+      "product_name_ar": "سكر أبيض ناعم",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 10000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-030",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: White Fine Sugar / سكر ناعم; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-030",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Abufahd bag right, Haley left, 10 kg per bag; second sibling."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 625,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 625: White Fine Sugar, Abufahd, 10 kg, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000028",
+      "identity_type": "packaged_product",
+      "existing_product_id": 677,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "8b6a6cb4-650f-4834-ac02-ef8b0527af78",
+      "brand_en": "Seara",
+      "brand_ar": "سيارا",
+      "product_name_en": "Frozen Whole Chicken Griller",
+      "product_name_ar": "دجاج كامل مجمد بدون أحشاء",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1100,
+        "each_unit": "g",
+        "manufacturer_pack_count": 10,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "product_form": "whole frozen",
+        "grade": "A"
+      },
+      "category_unique_id": "CAT-0002-004",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-031",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Chicken Griller / دجاج مجمد; stated size: 10x1100g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-031",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Seara chicken griller, Grade A, 10×1100 g per box."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 677,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 677: Chicken Griller, Seara, 1100 g, pack 10; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000029",
+      "identity_type": "packaged_product",
+      "existing_product_id": 636,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "909ad101-84c2-448b-9fcb-b23ca086faa6",
+      "brand_en": "Almarai",
+      "brand_ar": "المراعي",
+      "product_name_en": "Cheddar Cheese Analogue",
+      "product_name_ar": "شبيهة جبن شيدر",
+      "variant_en": "Cheddar",
+      "variant_ar": "شيدر",
+      "size": {
+        "each_value": 113,
+        "each_unit": "g",
+        "manufacturer_pack_count": 6,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "factory_bonus_pack": "5+1",
+        "product_form": "canned analogue"
+      },
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-032",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Cheddar Can Cheese / شبيهة جبن شيدر علب; stated size: 6x113g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-032",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Almarai cheddar can, 113 g 5+1 free, outer special offer box; Arabic specifies analogue."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 636,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 636: Cheddar Can Cheese, Almarai, 113 g, pack 6; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000030",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Valencia Orange",
+      "product_name_ar": "برتقال فالنسيا",
+      "variant_en": "Valencia",
+      "variant_ar": "فالنسيا",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-033",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Orange Valencia / برتقال عصير; stated size: None."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000031",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Fresh Boneless Veal Shoulder",
+      "product_name_ar": "كتف عجل طازج بدون عظم",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "origin": "local",
+        "cut": "shoulder",
+        "bone": "boneless",
+        "product_form": "fresh"
+      },
+      "category_unique_id": "CAT-0002-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-034",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: VEAL SHOULDER FRESH BONE LESS / لحم كتف عجل بدون عظم محلي بالكيلو; stated size: PER KG."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-034",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "One veal shoulder cut, Arabic specifies local fresh boneless per kg; no assortment shown."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000032",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "cc4d4316-5c8f-4a56-8635-0cfe96b97317",
+      "brand_en": "Nakheel",
+      "brand_ar": "النخيل",
+      "product_name_en": "Vegetable Frying Oil",
+      "product_name_ar": "زيت نباتي للقلي",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1500,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 2,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-035",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: VEG OIL / زيت لأغراض القلي; stated size: 2x1.5l."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-035",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Left Nakheel vegetable frying oil banded twin pack 2×1.5 L; Halah sunflower is separate second sibling."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000033",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Potatoes",
+      "product_name_ar": "بطاطس",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1300,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "packaging": "bag"
+      },
+      "category_unique_id": "CAT-0001-002",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-036",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: POTATO PER BAG / بطاطس - بالكيس; stated size: 1.3kg."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000034",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "71701ab2-06fc-4a91-a46a-5c036011d71b",
+      "brand_en": "Nadec",
+      "brand_ar": "نادك",
+      "product_name_en": "Greek Yogurt",
+      "product_name_ar": "زبادي يوناني",
+      "variant_en": "Plain",
+      "variant_ar": "سادة",
+      "size": {
+        "each_value": 160,
+        "each_unit": "g",
+        "manufacturer_pack_count": 3,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {
+        "factory_bonus_pack": "2+1"
+      },
+      "category_unique_id": "CAT-0003-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-037",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: NADEC PLAIN GREEK YOGURT / نادك زبادي يوناني; stated size: 3x160g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-037",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Nadec plain Greek yogurt 160 g × 2+1 outer pack."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000035",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "9e612875-ea08-4c6a-b9be-9b9b7739fc06",
+      "brand_en": "Sunbulah",
+      "brand_ar": "السنبلة",
+      "product_name_en": "Spring Roll Pastry",
+      "product_name_ar": "رقائق عجين سبرينج رول",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 160,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "product_form": "frozen pastry"
+      },
+      "category_unique_id": "CAT-0009-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-038",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: SPRINGROLL PASTRY / سبرينج رول; stated size: 160g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-038",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Sunbulah Spring Roll Pastry pack says 160 g; caption includes confusing 24G suffix; Arabic 160 g."
+        },
+        {
+          "source_type": "retailer",
+          "url": "https://gcc.luluhypermarket.com/en-sa/grocery-food-cupboard-frozen-food-pastry-sheets-dough/",
+          "access_date": "2026-12-05",
+          "observation": "Lists regular Sunbulah Spring Roll Pastry 160 g separately from egg and whole-wheat variants.",
+          "supports": [
+            "product_name",
+            "brand",
+            "size"
+          ]
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "English caption contains stray 24G; pack and Arabic caption support 160 g."
+      ]
+    },
+    {
+      "product_ref": "PR-000036",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Gala Apple",
+      "product_name_ar": "تفاح جالا",
+      "variant_en": "Gala",
+      "variant_ar": "جالا",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "origin": "Turkey"
+      },
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-039",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: APPLE GALA PER KG - TURKEY / تفاح جالا - بالكيلو - تركيا; stated size: PER KG."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-039",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Single Gala apple listing, Turkey per kg; no alternative indicated."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000037",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "b229366f-3164-4e66-9f28-f5c8e376b557",
+      "brand_en": "Halah",
+      "brand_ar": "هالة",
+      "product_name_en": "Sunflower Oil",
+      "product_name_ar": "زيت دوار الشمس",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1500,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 2,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-040",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: SUNFLOWER OIL / زيت دوار الشمس; stated size: 2x1.5l."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-040",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Right Halah sunflower oil banded twin pack 2×1.5 L; separate from Nakheel left."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000038",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Fresh Whole Goat",
+      "product_name_ar": "تيس محلي كامل طازج",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "origin": "local",
+        "weight_range_g": [
+          10000,
+          12000
+        ],
+        "product_form": "whole carcass"
+      },
+      "category_unique_id": "CAT-0002-002",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-041",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: FRESH GOAT PIECE / تيس محلي كامل; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-041",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Caption says fresh goat piece 10–12 kg, Arabic local whole goat per piece; not fixed 10 kg."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000039",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Danette",
+      "brand_ar": "دانيت",
+      "product_name_en": "Chocolate Pudding",
+      "product_name_ar": "بودنج شوكولاتة",
+      "variant_en": "Chocolate",
+      "variant_ar": "شوكولاتة",
+      "size": {
+        "each_value": 75,
+        "each_unit": "g",
+        "manufacturer_pack_count": 8,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {
+        "factory_bonus_pack": "7+1"
+      },
+      "category_unique_id": "CAT-0003-009",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-042",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: DANETTE CHOCO PUDDING 75G X1+ 7FREE / دانيت بودنج شوكولاتة ٧٥ جم × ٧ + ١ مجاناً; stated size: 8x75g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-042",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Danette chocolate pudding outer pack 7+1 free, Arabic 75 g; English reversed paid/free."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "English text reverses bonus count; outer pack and Arabic support 7+1."
+      ]
+    },
+    {
+      "product_ref": "PR-000040",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Abu Zahra",
+      "brand_ar": "أبو زهرة",
+      "product_name_en": "Sunflower Oil",
+      "product_name_ar": "زيت دوار الشمس",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1500,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-043",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: ABU ZAHRA SUNFLOWER OIL 1.5L / أبو زهره زيت دوار الشمس زيت طبخ ١.٥ لتر; stated size: 1.5l."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000041",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Valencia Orange",
+      "product_name_ar": "برتقال فالنسيا",
+      "variant_en": "Valencia",
+      "variant_ar": "فالنسيا",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "origin": "South Africa"
+      },
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-044",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: ORANGE VALENCIA PER KG - SA / برتقال فالنسيا بالكيلو - جنوب افريقيا; stated size: PER KG."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-044",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Single Valencia orange listing, South Africa per kg."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000042",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Al Osra",
+      "brand_ar": "الأسرة",
+      "product_name_en": "Fine Sugar",
+      "product_name_ar": "سكر ناعم",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 5000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-045",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: FINE SUGAR / سكر ناعم; stated size: 5kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-045",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Al Osra fine sugar 5 kg bag; no alternative indicated."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000043",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Cheese Croissant",
+      "product_name_ar": "كرواسون بالجبنة",
+      "variant_en": "Cheese",
+      "variant_ar": "جبنة",
+      "size": {
+        "each_value": 10,
+        "each_unit": "piece",
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0004-004",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-046",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: CROISSANT CHEESE / كروسان بالجبنة; stated size: 10x10pcs."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-046",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Ten bakery croissants pictured, caption x10; no 10×10 manufacturer pack."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000044",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Quanta",
+      "brand_ar": "كوانتا",
+      "product_name_en": "Mini Almond Ice Cream",
+      "product_name_ar": "آيس كريم ميني باللوز",
+      "variant_en": "Almond",
+      "variant_ar": "لوز",
+      "size": {
+        "each_value": 50,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 6,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {
+        "factory_bonus_pack": "5+1"
+      },
+      "category_unique_id": "CAT-0009-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-047",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: MINI ALMOND ICECREAM / ايسكريم باللوز; stated size: 6x50ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-047",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Quanta Mini Almond pack, 6×50 ml, wrapper 5 minis +1 free."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000045",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Finah",
+      "brand_ar": "فينه",
+      "product_name_en": "Bakeries All-Purpose Flour",
+      "product_name_ar": "طحين المخبوزات لجميع الاستعمالات",
+      "variant_en": "Bakeries / All Purpose",
+      "variant_ar": "للمخبوزات / جميع الاستعمالات",
+      "size": {
+        "each_value": 10000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0005-004",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-048",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Flour All Purpose / دقيق لجميع الاستعمالات; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-048",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Finah bag labeled Bakery Flour; caption all purpose 10 kg."
+        },
+        {
+          "source_type": "manufacturer",
+          "url": "https://finahshop.com/en/products/%D8%AF%D9%82%D9%8A%D9%82-%D9%81%D9%8A%D9%86%D8%A9-10-%D9%83%D9%8A%D9%84%D9%88-%D9%84%D8%AC%D9%85%D9%8A%D8%B9-%D8%A7%D9%84%D8%A7%D8%B3%D8%AA%D8%AE%D8%AF%D8%A7%D9%85%D8%A7%D8%AA",
+          "access_date": "2026-12-05",
+          "observation": "Official shop calls this Bakeries Flour (For All Purpose) 10 kg, one pack.",
+          "supports": [
+            "product_name",
+            "brand",
+            "size",
+            "variant"
+          ]
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000046",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Navel Orange",
+      "product_name_ar": "برتقال أبو صرة",
+      "variant_en": "Navel",
+      "variant_ar": "أبو صرة",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "origin": "South Africa"
+      },
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-049",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: ORANGE NAVEL / برتقال أبو صرة; stated size: 1 KG."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-049",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Single Navel orange listing, South Africa per kg."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000047",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "25851604-c60f-4561-a582-841a061680c2",
+      "brand_en": "Rice King",
+      "brand_ar": "ملك الأرز",
+      "product_name_en": "Sella Basmati Rice",
+      "product_name_ar": "أرز سيلا بسمتي مزة",
+      "variant_en": "Sella Basmati",
+      "variant_ar": "سيلا بسمتي",
+      "size": {
+        "each_value": 10000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0005-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-050",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: SELLA BASMATI / أرز سيلا بسمتي; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-050",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Rice King bag labeled Sella Basmati 10 kg; no alternative indicated."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000048",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Black Forest Cake",
+      "product_name_ar": "كيك الغابة السوداء",
+      "variant_en": "Medium",
+      "variant_ar": "وسط",
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "display_size": "medium"
+      },
+      "category_unique_id": "CAT-0004-005",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-051",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: BLACK FOREST CAKE MEDIUM / كيك الغابة السوداء - حجم وسط; stated size: None."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000049",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Al Osra",
+      "brand_ar": "الأسرة",
+      "product_name_en": "Natural Brown Sugar Sachets",
+      "product_name_ar": "سكر بني طبيعي أظرف",
+      "variant_en": "Sachets",
+      "variant_ar": "أظرف",
+      "size": {
+        "each_value": 5,
+        "each_unit": "g",
+        "manufacturer_pack_count": 100,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-053",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: AL OSRA BROWN SUGAR SACHETS / الأسرة سكر بني طبيعي أظرف; stated size: 500g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-053",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Right box natural brown sugar, 5 g ×100 sachets; left separate cubes box 500 g."
+        },
+        {
+          "source_type": "retailer",
+          "url": "https://www.carrefourksa.com/mafsau/en/brown-sugar/al-osra-brown-sugar-500g-sachets/p/585958",
+          "access_date": "2026-12-05",
+          "observation": "Retail listing confirms natural brown sugar 5 g ×100 sachets.",
+          "supports": [
+            "product_name",
+            "size",
+            "variant"
+          ]
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000050",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Al Osra",
+      "brand_ar": "الأسرة",
+      "product_name_en": "Natural Brown Sugar Cubes",
+      "product_name_ar": "سكر بني طبيعي مكعبات",
+      "variant_en": "Cubes",
+      "variant_ar": "مكعبات",
+      "size": {
+        "each_value": 500,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-053",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: AL OSRA BROWN SUGAR SACHETS / الأسرة سكر بني طبيعي أظرف; stated size: 500g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-053",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Left box labeled natural brown sugar cubes 500 g; distinct from right sachets."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000051",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Banana",
+      "product_name_ar": "موز",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "origin": "Ecuador"
+      },
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-054",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: BANANA / موز; stated size: 1 KG."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-054",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Single banana per kg listing, Ecuador."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000052",
+      "identity_type": "packaged_product",
+      "existing_product_id": 646,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "71042832-1991-4d57-b0cc-1eb7138b5cab",
+      "brand_en": "Protein",
+      "brand_ar": "بروتين",
+      "product_name_en": "Large White Eggs",
+      "product_name_ar": "بيض أبيض كبير",
+      "variant_en": "Large",
+      "variant_ar": "كبير",
+      "size": {
+        "each_value": 30,
+        "each_unit": "piece",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "egg_size": "L",
+        "shell_color": "white"
+      },
+      "category_unique_id": "CAT-0003-010",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-055",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: PROTEIN EGGS L / بروتين بيض كبير; stated size: 30pcs."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-055",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Protein Alyoum eggs L ×30 tray, white eggs; no assortment indicated."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 646,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 646: Egg 30Pcs, Protein, 30 piece, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000053",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Mixed Fruit Cake Portions",
+      "product_name_ar": "قطع كيك فواكه منوعة",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 4,
+        "each_unit": "piece",
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0004-005",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-056",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: MIXED FRUIT CAKE PORTION / كيك الفواكه المنوعة; stated size: 4x4pcs."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-056",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Four cake portions depicted; caption x4, not 4×4."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000054",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "ff22c7ed-c4d7-41a9-90de-51c446ba17a0",
+      "brand_en": "Maog",
+      "brand_ar": "ماوج",
+      "product_name_en": "Laminate Sponge Scourers",
+      "product_name_ar": "إسفنج جلي مغلف",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 12,
+        "each_unit": "piece",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0013-008",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-058",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: LAMINATE SPONGE SCOURER / إسفنجة جلي مغلفة; stated size: None."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-058",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Maog 12 pieces printed on single outer sleeve, not 12 packs."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Input promo/pack conflict corrected from printed count; source unchanged."
+      ]
+    },
+    {
+      "product_ref": "PR-000055",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Cucumber",
+      "product_name_ar": "خيار",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "origin": "Saudi Arabia"
+      },
+      "category_unique_id": "CAT-0001-002",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-059",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: CUCUMBER / خيار; stated size: 1 KG."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-059",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Single cucumber listing per kg, Saudi origin."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000056",
+      "identity_type": "packaged_product",
+      "existing_product_id": 673,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "893d59df-860a-4f17-ae90-b264361081fe",
+      "brand_en": "Doux",
+      "brand_ar": "دو",
+      "product_name_en": "Frozen Whole Chicken",
+      "product_name_ar": "دجاج كامل مجمد",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 10,
+        "sale_unit_type": "box"
+      },
+      "attributes": {
+        "origin": "France",
+        "product_form": "whole frozen"
+      },
+      "category_unique_id": "CAT-0002-004",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-060",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: FROZEN CHICKEN / دجاج فرنسي مجمد; stated size: 10x1kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-060",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Doux French Griller carton, 1 kg ×10, single brand."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 673,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 673: Chicken Frozen, Doux, 1000 g, pack 10; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000057",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Madeleine Cake",
+      "product_name_ar": "كيك مادلين",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 15,
+        "each_unit": "piece",
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "pack"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0004-005",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-061",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: MADELEINE / مادلين كيك; stated size: 15x15pcs."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-061",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Madeleine x15; no 15×15 manufacturer pack."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000058",
+      "identity_type": "packaged_product",
+      "existing_product_id": 891,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "6af42be9-3f7d-4851-a85e-03b207fe9ef0",
+      "brand_en": "Pepsi",
+      "brand_ar": "بيبسي",
+      "product_name_en": "Cola",
+      "product_name_ar": "مشروب كولا غازي",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1000,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0011-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-062",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: PEPSI COLA 1L 1+1 ASSORTED / بيبسي ١ لتر منوع ١+١; stated size: 2x1l."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-062",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Two regular Pepsi 1 L separate bottles with plus sign; no factory outer packaging."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 891,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 891: Pepsi Plastic, Pepsi, 1 liter, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000059",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Plastic Food Storage Container Set",
+      "product_name_ar": "طقم حافظات طعام بلاستيك",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 4,
+        "each_unit": "piece",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "material": "plastic"
+      },
+      "category_unique_id": "CAT-0019-004",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-063",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: PLASTIC FOOD SAVER SET 4PCS / طقم حافظات طعام بلاستيك ٤ قطع; stated size: None."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-063",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Four reusable lidded plastic containers, no visible brand; one four-piece set."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000060",
+      "identity_type": "generic_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "not_applicable",
+      "brand_id": null,
+      "brand_en": null,
+      "brand_ar": null,
+      "product_name_en": "Mandarin",
+      "product_name_ar": "مندرين",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": "weight"
+      },
+      "attributes": {
+        "origin": "Egypt"
+      },
+      "category_unique_id": "CAT-0001-001",
+      "gtin": null,
+      "gtin_status": "not_applicable",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-064",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: MANDARIN / مندرين; stated size: 1 KG."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-064",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Single mandarin per kg listing, Egypt."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000061",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Nestle Pure Life",
+      "brand_ar": "نستله بيور لايف",
+      "product_name_en": "Low Sodium Drinking Water",
+      "product_name_ar": "مياه شرب منخفضة الصوديوم",
+      "variant_en": "Low Sodium",
+      "variant_ar": "منخفضة الصوديوم",
+      "size": {
+        "each_value": 330,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 40,
+        "sale_unit_type": "box"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0011-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-065",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: WATER / مياة; stated size: 40x330ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-065",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Nestlé Pure Life Low Sodium carton 40×330 ml; no alternative indicated."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000062",
+      "identity_type": "packaged_product",
+      "existing_product_id": 110,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "b0c583f6-96dc-4c3b-b8ad-cc8dd8406730",
+      "brand_en": "Abu Minara",
+      "brand_ar": "أبو منارة",
+      "product_name_en": "Indian Parboiled Mazza Rice",
+      "product_name_ar": "أرز مزة هندي مسلوق جزئياً",
+      "variant_en": "Indian Mazza",
+      "variant_ar": "مزة هندي",
+      "size": {
+        "each_value": 10000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "origin": "India",
+        "product_form": "parboiled"
+      },
+      "category_unique_id": "CAT-0005-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-066",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Indian Mazza Rice / أرز مزة هندي; stated size: 10kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-066",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Abu Minara Indian Parboiled Mazza Rice 10 kg bag."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 110,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 110: Indian Mazza Rice, Abu Minara, 10 kg, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000063",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "75e01e01-64ef-4273-9652-1dd497db9be6",
+      "brand_en": "Pran",
+      "brand_ar": "بران",
+      "product_name_en": "Chicken Curry Mix",
+      "product_name_ar": "خلطة كاري الدجاج",
+      "variant_en": "Chicken Curry",
+      "variant_ar": "كاري الدجاج",
+      "size": {
+        "each_value": 100,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-005",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-067",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Chicken Curry Mix — Assorted / خلطة كاري الدجاج — متنوع; stated size: 100g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-067",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Pran caption explicitly names chicken curry mix, fish masala and meat masala 100 g; all three boxes pictured; buy 3 is checkout promotion."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000064",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "75e01e01-64ef-4273-9652-1dd497db9be6",
+      "brand_en": "Pran",
+      "brand_ar": "بران",
+      "product_name_en": "Fish Masala",
+      "product_name_ar": "بهارات السمك",
+      "variant_en": "Fish",
+      "variant_ar": "سمك",
+      "size": {
+        "each_value": 100,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-005",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-067",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Chicken Curry Mix — Assorted / خلطة كاري الدجاج — متنوع; stated size: 100g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-067",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Pran caption explicitly names chicken curry mix, fish masala and meat masala 100 g; all three boxes pictured; buy 3 is checkout promotion."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000065",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "75e01e01-64ef-4273-9652-1dd497db9be6",
+      "brand_en": "Pran",
+      "brand_ar": "بران",
+      "product_name_en": "Meat Masala",
+      "product_name_ar": "بهارات اللحم",
+      "variant_en": "Meat",
+      "variant_ar": "لحم",
+      "size": {
+        "each_value": 100,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-005",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-067",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Chicken Curry Mix — Assorted / خلطة كاري الدجاج — متنوع; stated size: 100g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-067",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Pran caption explicitly names chicken curry mix, fish masala and meat masala 100 g; all three boxes pictured; buy 3 is checkout promotion."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000066",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "f27ee302-e995-407b-b153-3d0d2adf7e9d",
+      "brand_en": "NIVEA",
+      "brand_ar": "نيفيا",
+      "product_name_en": "Soft Moisturizing Cream",
+      "product_name_ar": "كريم سوفت مرطب",
+      "variant_en": "Soft",
+      "variant_ar": "سوفت",
+      "size": {
+        "each_value": 300,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "factory_bonus_size": "200 ml + 100 ml"
+      },
+      "category_unique_id": "CAT-0015-002",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-069",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Nivea Soft Cream 200Ml+100MlFree / كريم نيفيا سوفت ٢٠٠ مل + ١٠٠ مل مجاناً; stated size: 200ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-069",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Nivea Soft tub shows 100 ml free label; caption 200 ml +100 ml free, 1 pc."
+        },
+        {
+          "source_type": "retailer",
+          "url": "https://www.nahdionline.com/en-sa/plp/nivea-selected",
+          "access_date": "2026-12-05",
+          "observation": "Nahdi lists the 200 ml +100 ml free cream separately from regular 200 ml.",
+          "supports": [
+            "product_name",
+            "size",
+            "variant"
+          ]
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Input lists base 200 ml only; bonus tub total 300 ml indicated by caption."
+      ]
+    },
+    {
+      "product_ref": "PR-000067",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "f2929b86-b5be-4bf3-845e-2cc933f83298",
+      "brand_en": "Al Wafa",
+      "brand_ar": "الوفاء",
+      "product_name_en": "Sunflower Oil",
+      "product_name_ar": "زيت دوار الشمس",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 1500,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0006-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-070",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Sunflower Oil / زيت دوار الشمس; stated size: 1.5l."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-070",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Al Wafa sunflower oil 1.5 L, offer one piece; two bottles illustrative."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000068",
+      "identity_type": "packaged_product",
+      "existing_product_id": 113,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "3cd10d88-46d8-4412-8538-0107cbb5c67f",
+      "brand_en": "Nescafe",
+      "brand_ar": "نسكافيه",
+      "product_name_en": "Classic Instant Coffee",
+      "product_name_ar": "قهوة كلاسيك سريعة التحضير",
+      "variant_en": "Classic",
+      "variant_ar": "كلاسيك",
+      "size": {
+        "each_value": 190,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0012-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-072",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Classic Coffee / كلاسيك قهوة; stated size: 190g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-072",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Nescafe Classic jar labeled 190 g; offer one pc."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 113,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 113: Classic Coffee, Nescafe, 190 g, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000069",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "f27ee302-e995-407b-b153-3d0d2adf7e9d",
+      "brand_en": "NIVEA",
+      "brand_ar": "نيفيا",
+      "product_name_en": "Body Lotion",
+      "product_name_ar": "لوشن للجسم",
+      "variant_en": "Cocoa Butter",
+      "variant_ar": "زبدة الكاكاو",
+      "size": {
+        "each_value": 400,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0015-002",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-073",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Lotion Cocoa Butter — Assorted / لوشن بزبدة الكاكاو — متنوع; stated size: 400ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-073",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Tan Nivea Cocoa Nourish bottle pictured; caption Cocoa Butter 400 ml."
+        },
+        {
+          "source_type": "retailer",
+          "url": "https://www.nahdionline.com/en-sa/plp/nivea1",
+          "access_date": "2026-12-05",
+          "observation": "Nahdi lists Nivea Cocoa Butter body lotion 400 ml.",
+          "supports": [
+            "brand",
+            "variant",
+            "size"
+          ]
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000070",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "f27ee302-e995-407b-b153-3d0d2adf7e9d",
+      "brand_en": "NIVEA",
+      "brand_ar": "نيفيا",
+      "product_name_en": "Body Lotion",
+      "product_name_ar": "لوشن للجسم",
+      "variant_en": "Rich Nourishing",
+      "variant_ar": "تغذية غنية",
+      "size": {
+        "each_value": 400,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0015-002",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-073",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Lotion Cocoa Butter — Assorted / لوشن بزبدة الكاكاو — متنوع; stated size: 400ml."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-073",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Blue bottle labeled Rich Nourishing alongside 400 ml assorted lotion offer."
+        },
+        {
+          "source_type": "retailer",
+          "url": "https://www.nahdionline.com/en-sa/plp/nivea1",
+          "access_date": "2026-12-05",
+          "observation": "Nahdi lists Nivea Rich Nourishing body lotion 400 ml.",
+          "supports": [
+            "brand",
+            "variant",
+            "size"
+          ]
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000071",
+      "identity_type": "packaged_product",
+      "existing_product_id": 114,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "a7a6f023-4464-42d7-be8c-7712df63056c",
+      "brand_en": "Taj Al Hind",
+      "brand_ar": "تاج الهند",
+      "product_name_en": "Basmati Rice",
+      "product_name_ar": "أرز بسمتي",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 5000,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0005-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-074",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Basmati Rice / أرز بسمتي; stated size: 5kg."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-074",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Taj Al Hind Basmati Rice 5 kg bag."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 114,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 114: Basmati Rice, Taj Al Hind, 5 kg, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000072",
+      "identity_type": "packaged_product",
+      "existing_product_id": 129,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "83663713-157e-4b04-bc6b-d337595b7dbb",
+      "brand_en": "Lilac",
+      "brand_ar": "ليلاك",
+      "product_name_en": "Natural Honey",
+      "product_name_ar": "عسل طبيعي",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 500,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "packaging": "glass jar"
+      },
+      "category_unique_id": "CAT-0008-003",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-075",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Natural Honey Glass / عسل طبيعي برطمان; stated size: 500g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-075",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Lilac natural honey glass jar 500 g; ketchup alternate is second sibling."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 129,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 129: Natural Honey Glass, Lilac, 500 g, pack 1; consistent with independent offer evidence, not verified."
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000073",
+      "identity_type": "non_grocery_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "d57aa5f3-d858-43bd-90d5-9e11d1467bd4",
+      "brand_en": "Impex",
+      "brand_ar": "إمبكس",
+      "product_name_en": "Gloria 50Q QLED Smart TV",
+      "product_name_ar": "تلفزيون جلوريا 50Q ذكي كيو ليد",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 50,
+        "each_unit": "inch",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "model": "Gloria 50Q",
+        "panel": "QLED",
+        "screen_size_inches": 50,
+        "resolution": "1920 x 1080",
+        "operating_system": "Android 14"
+      },
+      "category_unique_id": "CAT-0020-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-077",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Gloria 50Q 50-Inch QLED Full HD Smart Android 14 TV / تلفزيون إمبكس ذكي ٥٠ بوصة كيو ليد بدقة فل إتش دي أندرويد ١٤; stated size: 50inch."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-077",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Gloria 50Q 50-inch television; screen art says 4K UHD while caption says Full HD."
+        },
+        {
+          "source_type": "retailer",
+          "url": "https://www.jarir.com/sa-en/impex-impexgloria-50-inch-qled-smart-tv-smart-tv-jpp-8904468304378.html",
+          "access_date": "2026-12-05",
+          "observation": "Jarir listing identifies same Gloria 50Q, 50 inch, QLED, Full HD 1920 x 1080 and Android 14.",
+          "supports": [
+            "product_name",
+            "brand",
+            "attributes"
+          ]
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Screen artwork conflicts with caption and retailer Full HD specification; confirm resolution. Retailer SKU not treated as GTIN."
+      ]
+    },
+    {
+      "product_ref": "PR-000074",
+      "identity_type": "non_grocery_product",
+      "existing_product_id": 98,
+      "existing_catalog_status": "candidate_match",
+      "brand_id": "e6e3daf0-575c-4447-81c9-b131024f8c9b",
+      "brand_en": "Fujistar",
+      "brand_ar": "فوجي ستار",
+      "product_name_en": "Drum Vacuum Cleaner",
+      "product_name_ar": "مكنسة كهربائية برميلية",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 21000,
+        "each_unit": "ml",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {
+        "model": "FSVC121",
+        "capacity_l": 21,
+        "power_w": 2300
+      },
+      "category_unique_id": "CAT-0020-009",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-078",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Drum Vacuum Cleaner - 21L Capacity and 2300W Power / مكنسة برميل فوجي ستار - سعة ٢١ لتر بقدرة ٢٣٠٠ واط; stated size: 21l."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-078",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Fujistar drum vacuum 21 L and 2300 W in caption and pictured appliance."
+        },
+        {
+          "source_type": "catalog",
+          "existing_product_id": 98,
+          "supports": [
+            "existing_product_id",
+            "product_name",
+            "brand",
+            "size"
+          ],
+          "observation": "Provisional record 98: Drum Vacuum Cleaner - 21L Capacity and 2300W Power, FUJISTAR, 21 liter, pack 1; consistent with independent offer evidence, not verified."
+        },
+        {
+          "source_type": "manufacturer",
+          "url": "https://www.fujistarappliances.com/products/fujistar-drum-vacuum-cleaner-2300w-max",
+          "access_date": "2026-12-05",
+          "observation": "Manufacturer identifies 21 L 2300 W drum vacuum model FSVC121.",
+          "supports": [
+            "product_name",
+            "brand",
+            "attributes",
+            "size"
+          ]
+        }
+      ],
+      "review_required": true,
+      "review_reasons": [
+        "Model inferred from manufacturer matching specifications, not printed legibly on offer; verify before linking catalog.",
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "product_ref": "PR-000075",
+      "identity_type": "non_grocery_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "d57aa5f3-d858-43bd-90d5-9e11d1467bd4",
+      "brand_en": "Impex",
+      "brand_ar": "إمبكس",
+      "product_name_en": "WM 4204 Twin Tub Washing Machine",
+      "product_name_ar": "غسالة حوضين WM 4204",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": null
+      },
+      "attributes": {
+        "model": "WM 4204",
+        "wash_capacity_kg": 7,
+        "spin_capacity_kg": 5
+      },
+      "category_unique_id": "CAT-0020-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-080",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Washing Machine WM 4204 / غسالة ملابس WM 4204; stated size: None."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-080",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Caption explicitly WM 4204, twin tub washer pictured."
+        },
+        {
+          "source_type": "manufacturer",
+          "url": "https://www.impexappliances.com/sa/products/detail/impex-washing-machine-wm-4204",
+          "access_date": "2026-12-05",
+          "observation": "Manufacturer model WM 4204 lists 7 kg wash and 5 kg spin capacity.",
+          "supports": [
+            "product_name",
+            "brand",
+            "attributes"
+          ]
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000076",
+      "identity_type": "non_grocery_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "d57aa5f3-d858-43bd-90d5-9e11d1467bd4",
+      "brand_en": "Impex",
+      "brand_ar": "إمبكس",
+      "product_name_en": "IRF50 Single Door Mini Refrigerator",
+      "product_name_ar": "ثلاجة صغيرة بباب واحد IRF50",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": null
+      },
+      "attributes": {
+        "model": "IRF50"
+      },
+      "category_unique_id": "CAT-0020-005",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-081",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Single Door Mini Refrigerator / ثلاجة صغيرة بباب واحد; stated size: None."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-081",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Impex and IRF50 visible on the offer; single door mini refrigerator."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000077",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Halwani Brothers",
+      "brand_ar": "حلواني إخوان",
+      "product_name_en": "Sliced Green Olives in Oil",
+      "product_name_ar": "شرائح زيتون أخضر بالزيت",
+      "variant_en": "Sliced in Oil",
+      "variant_ar": "شرائح بالزيت",
+      "size": {
+        "each_value": 325,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0007-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-084",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: GREEN OLIVES SLICE IN OIL / شرائح زيتون أخضر بالزيت; stated size: 325g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-084",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Left Halwani jar green olives sliced, 325 g sibling caption; separate red pepper sibling."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000078",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Al Riyan",
+      "brand_ar": "الريان",
+      "product_name_en": "White Meat Tuna",
+      "product_name_ar": "تونة لحم أبيض",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 200,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0007-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-085",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: WHITE MEAT TUNA / تونة اللحم الأبيض; stated size: 200g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-085",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Al Riyan white meat tuna 200 g; individual tin."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000079",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Halwani Brothers",
+      "brand_ar": "حلواني إخوان",
+      "product_name_en": "Red Pepper in Oil",
+      "product_name_ar": "فلفل أحمر بالزيت",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 370,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0007-007",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-087",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: RED PEPPER IN OIL / فلفل أحمر بالزيت; stated size: 370g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-087",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Right Halwani jar red pepper in oil, 370 g sibling caption; separate olive sibling."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000080",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Al Khair",
+      "brand_ar": "الخير",
+      "product_name_en": "Tuna",
+      "product_name_ar": "تونة",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 95,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0007-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-088",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: TUNA / تونة; stated size: 95g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-088",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Al Khair tuna 95 g tin; two pieces are checkout offer, not a factory pack."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000081",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "c5ca4425-dce2-4262-bbc0-4dff75578bf4",
+      "brand_en": "Afia",
+      "brand_ar": "عافية",
+      "product_name_en": "Solid Tuna in Sunflower Oil",
+      "product_name_ar": "تونة صلبة بزيت دوار الشمس",
+      "variant_en": "Solid in Sunflower Oil",
+      "variant_ar": "صلبة بزيت دوار الشمس",
+      "size": {
+        "each_value": 185,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0007-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-089",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: SOLID TUNA IN SUNFLOWER OIL — Assorted / تونة صلبة في زيت عباد الشمس — متنوع; stated size: 185g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-089",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Afia solid tuna in sunflower oil, 185 g; separately pictured tin."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000082",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "c5ca4425-dce2-4262-bbc0-4dff75578bf4",
+      "brand_en": "Afia",
+      "brand_ar": "عافية",
+      "product_name_en": "Tendrina Tuna in Sunflower Oil",
+      "product_name_ar": "تونة تندرينا بزيت دوار الشمس",
+      "variant_en": "Tendrina",
+      "variant_ar": "تندرينا",
+      "size": {
+        "each_value": 185,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0007-001",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-089",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: SOLID TUNA IN SUNFLOWER OIL — Assorted / تونة صلبة في زيت عباد الشمس — متنوع; stated size: 185g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-089",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Afia Tendrina tuna in sunflower oil, 185 g; separately pictured tin."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000083",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Christis",
+      "brand_ar": "كريستيس",
+      "product_name_en": "Halloumi Cheese",
+      "product_name_ar": "جبنة حلومي",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 200,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-090",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Halloumi Cheese / جبنة حلومي; stated size: 200g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-090",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Christis Halloumi 200 g pack, classic halloumi."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000084",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Frico",
+      "brand_ar": "فريكو",
+      "product_name_en": "Gouda Cheese Slices",
+      "product_name_ar": "شرائح جبنة جودا",
+      "variant_en": "Gouda",
+      "variant_ar": "جودا",
+      "size": {
+        "each_value": 150,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-091",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Slices Gouda — Assorted / جبنة شرائح جودا — متنوع; stated size: 150g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-091",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Green Frico Gouda slices, 150 g caption."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000085",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Frico",
+      "brand_ar": "فريكو",
+      "product_name_en": "Red Hot Cheese Slices",
+      "product_name_ar": "شرائح جبنة ريد هوت",
+      "variant_en": "Red Hot",
+      "variant_ar": "ريد هوت",
+      "size": {
+        "each_value": 150,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-091",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Slices Gouda — Assorted / جبنة شرائح جودا — متنوع; stated size: 150g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-091",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Red Frico Red Hot slices, 150 g caption."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000086",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "9617abac-0e9f-4adc-a838-8c6d6dac6717",
+      "brand_en": "Nada",
+      "brand_ar": "ندى",
+      "product_name_en": "Greek Labneh Smooth and Creamy",
+      "product_name_ar": "لبنة يونانية ناعمة وكريمية",
+      "variant_en": "Smooth and Creamy",
+      "variant_ar": "ناعمة وكريمية",
+      "size": {
+        "each_value": 700,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-005",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-093",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Greek Labneh Smooth Creamy / لبنة يونانية; stated size: 700g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-093",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Nada Greek labneh smooth and creamy, 700 g pack."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000087",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "f78ec597-3641-4965-945d-1a553b689592",
+      "brand_en": "President",
+      "brand_ar": "بريزيدن",
+      "product_name_en": "Cheddar Cheese",
+      "product_name_ar": "جبنة شيدر",
+      "variant_en": "Cheddar",
+      "variant_ar": "شيدر",
+      "size": {
+        "each_value": 450,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-094",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Mozzarella Cheese — Assorted / جبنة موزاريلا — متنوع; stated size: 450g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-094",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Orange Cheddar pack under shared 450 g assortment caption."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000088",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "f78ec597-3641-4965-945d-1a553b689592",
+      "brand_en": "President",
+      "brand_ar": "بريزيدن",
+      "product_name_en": "Mozzarella and Cheddar Cheese",
+      "product_name_ar": "جبنة موزاريلا وشيدر",
+      "variant_en": "Mozzarella and Cheddar",
+      "variant_ar": "موزاريلا وشيدر",
+      "size": {
+        "each_value": 450,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-094",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Mozzarella Cheese — Assorted / جبنة موزاريلا — متنوع; stated size: 450g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-094",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Green Mozzarella & Cheddar pack under shared 450 g assortment caption."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000089",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": "f78ec597-3641-4965-945d-1a553b689592",
+      "brand_en": "President",
+      "brand_ar": "بريزيدن",
+      "product_name_en": "Mozzarella and Emmental Cheese",
+      "product_name_ar": "جبنة موزاريلا وإمنتال",
+      "variant_en": "Mozzarella and Emmental",
+      "variant_ar": "موزاريلا وإمنتال",
+      "size": {
+        "each_value": 450,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-094",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Mozzarella Cheese — Assorted / جبنة موزاريلا — متنوع; stated size: 450g."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-094",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Red Mozzarella & Emmental pack under shared 450 g assortment caption."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000090",
+      "identity_type": "packaged_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Trofos",
+      "brand_ar": "تروفوس",
+      "product_name_en": "Greek Feta Cheese",
+      "product_name_ar": "جبنة فيتا يونانية",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": 200,
+        "each_unit": "g",
+        "manufacturer_pack_count": 1,
+        "sale_unit_type": "piece"
+      },
+      "attributes": {},
+      "category_unique_id": "CAT-0003-006",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-095",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Trofos Feta Cheese / جبنة فيتا يونانية تروفوس; stated size: 200g."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000091",
+      "identity_type": "non_grocery_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Sanford",
+      "brand_ar": "سانفورد",
+      "product_name_en": "SF5951BBQ Smokeless Barbecue Grill",
+      "product_name_ar": "شواية باربكيو بدون دخان SF5951BBQ",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": null
+      },
+      "attributes": {
+        "model": "SF5951BBQ",
+        "power_w": 2000
+      },
+      "category_unique_id": "CAT-0020-008",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-096",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Smokeless BBQ 2000w SF5951BBQ / None; stated size: None."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-096",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Sanford smokeless BBQ SF5951BBQ 2000 W."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000092",
+      "identity_type": "non_grocery_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Fei",
+      "brand_ar": "في",
+      "product_name_en": "F013 Single Solid Hot Plate",
+      "product_name_ar": "سخان كهربائي بعين واحدة F013",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": null
+      },
+      "attributes": {
+        "model": "F013"
+      },
+      "category_unique_id": "CAT-0020-008",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-098",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Single Soild Hot Plate /F013 / سخان كهربائي بعين واحدة موديل F013; stated size: None."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-098",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Fei single solid hot plate F013; one appliance."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "product_ref": "PR-000093",
+      "identity_type": "non_grocery_product",
+      "existing_product_id": null,
+      "existing_catalog_status": "no_match_found",
+      "brand_id": null,
+      "brand_en": "Bastec",
+      "brand_ar": "باستك",
+      "product_name_en": "BC98 Dual SIM Feature Phone",
+      "product_name_ar": "هاتف تقليدي بشريحتي اتصال BC98",
+      "variant_en": null,
+      "variant_ar": null,
+      "size": {
+        "each_value": null,
+        "each_unit": null,
+        "manufacturer_pack_count": null,
+        "sale_unit_type": null
+      },
+      "attributes": {
+        "model": "BC98",
+        "sim_slots": 2
+      },
+      "category_unique_id": "CAT-0020-002",
+      "gtin": null,
+      "gtin_status": "not_researched",
+      "evidence": [
+        {
+          "source_type": "offer_text",
+          "offer_unique_id": "WPR001-100",
+          "supports": [
+            "product_name",
+            "size"
+          ],
+          "observation": "Input titles: Feature Phone Dual Sim BC98 / None; stated size: None."
+        },
+        {
+          "source_type": "offer_image",
+          "offer_unique_id": "WPR001-100",
+          "supports": [
+            "product_name",
+            "brand",
+            "variant",
+            "size"
+          ],
+          "observation": "Bastec BC98 dual SIM feature phone, pictured box and caption."
+        }
+      ],
+      "review_required": false,
+      "review_reasons": []
+    }
+  ],
+  "offers": [
+    {
+      "offer_unique_id": "WPR001-001",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000001",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0002-004",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-002",
+      "resolution_status": "resolved_exact",
+      "relationship": "bundle",
+      "product_refs": [
+        {
+          "product_ref": "PR-000002",
+          "sub_item_ref": null
+        },
+        {
+          "product_ref": "PR-000003",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0006-001",
+      "review_required": true,
+      "review_reasons": [
+        "Mixed-size pack; no separate manufacturer bundle GTIN established."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-003",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000004",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0006-009",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-004",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000005",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0002-003",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-005",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0003-005",
+      "review_required": true,
+      "review_reasons": [
+        "AlSafi creamy labneh image says 700 g on tub; offer caption and extracted size say 500 g. Fattuta lists 700 g (https://fattuta.com/sa/en/product/al-safi-creamy-labneh-700g-fseffab774c0, accessed 2026-12-05); cannot establish the promoted size."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-006",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000006",
+          "sub_item_ref": "2"
+        }
+      ],
+      "category_unique_id": "CAT-0002-004",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-007",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000007",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-002",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-008",
+      "resolution_status": "ambiguous",
+      "relationship": "bundle",
+      "product_refs": [],
+      "category_unique_id": "CAT-0013-003",
+      "review_required": true,
+      "review_reasons": [
+        "Rex lemon liquid bleach 3.78 L plus gift; image shows a distinctly smaller gift bottle, contradicting 2×3.78 L extraction. Gift size and manufacturer bundle identity unknown."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-009",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000008",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-002",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-010",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000009",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-008",
+      "review_required": true,
+      "review_reasons": [
+        "Mass/volume conflict: product packaging and retailer listing indicate 500 ml, leaflet caption says 500 g; source commercial data unchanged."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-011",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000010",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0005-001",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-012",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000011",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-013",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000012",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0014-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-014",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000013",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-015",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0015-001",
+      "review_required": true,
+      "review_reasons": [
+        "Bottle shows L’Oréal Elvive Glycolic Gloss Extra Gloss Shampoo 600 ml; leaflet caption says Collagen Lifter, a different line. No unambiguous promoted SKU."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-016",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000014",
+          "sub_item_ref": "2"
+        }
+      ],
+      "category_unique_id": "CAT-0005-001",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-017",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000015",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0008-003",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-018",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000016",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-006",
+      "review_required": true,
+      "review_reasons": [
+        "Extracted factory bonus conflicts with pictured individual jars; resolve individual jar only, not a new manufacturer multipack."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-019",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000017",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-020",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0015-002",
+      "review_required": true,
+      "review_reasons": [
+        "Pictured L’Oréal Paris Collagen Expert age-correcting serum 30 ml versus leaflet Garnier Collagen Expert caption. Brand conflict not resolved."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-021",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000018",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0005-002",
+      "review_required": true,
+      "review_reasons": [
+        "Assorted shapes; other boxes not sufficiently legible to enumerate exact members."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-022",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000019",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0005-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-023",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000020",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0003-001",
+      "review_required": true,
+      "review_reasons": [
+        "Assorted flavors pictured, exact complete member list not established."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-024",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000021",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-002",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-025",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000022",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0013-004",
+      "review_required": true,
+      "review_reasons": [
+        "English leaflet caption says powder; package and manufacturer support tablets."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-026",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000023",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0006-003",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-027",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000024",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0012-005",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-028",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000025",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-001",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-029",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000026",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-030",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000027",
+          "sub_item_ref": "2"
+        }
+      ],
+      "category_unique_id": "CAT-0006-003",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-031",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000028",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0002-004",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-032",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000029",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-006",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-033",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000030",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-034",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000031",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0002-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-035",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000032",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0006-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-036",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000033",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-002",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-037",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000034",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-003",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-038",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000035",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0009-003",
+      "review_required": true,
+      "review_reasons": [
+        "English caption contains stray 24G; pack and Arabic caption support 160 g."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-039",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000036",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-040",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000037",
+          "sub_item_ref": "2"
+        }
+      ],
+      "category_unique_id": "CAT-0006-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-041",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000038",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0002-002",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-042",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000039",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-009",
+      "review_required": true,
+      "review_reasons": [
+        "English text reverses bonus count; outer pack and Arabic support 7+1."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-043",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000040",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0006-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-044",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000041",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-045",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000042",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0006-003",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-046",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000043",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0004-004",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-047",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000044",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0009-006",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-048",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000045",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0005-004",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-049",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000046",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-050",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000047",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0005-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-051",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000048",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0004-005",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-052",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [],
+      "category_unique_id": "CAT-0004-004",
+      "review_required": true,
+      "review_reasons": [
+        "7Days Midi croissants 55 g, 5+1 outer packs; red and green variants shown but flavor wording illegible; complete list not established."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-053",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000049",
+          "sub_item_ref": null
+        },
+        {
+          "product_ref": "PR-000050",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0006-003",
+      "review_required": true,
+      "review_reasons": [
+        "Two different pack forms shown under same offer; English/Arabic caption specifies sachets; verify whether cubes included."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-054",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000051",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-055",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000052",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-010",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-056",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000053",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0004-005",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-057",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [],
+      "category_unique_id": "CAT-0003-003",
+      "review_required": true,
+      "review_reasons": [
+        "Almarai Greek yogurt assorted 150 g 2+1 packs; three variants pictured, flavors not sufficiently legible for exact individual identities."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-058",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000054",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0013-008",
+      "review_required": true,
+      "review_reasons": [
+        "Input promo/pack conflict corrected from printed count; source unchanged."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-059",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000055",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-002",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-060",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000056",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0002-004",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-061",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000057",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0004-005",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-062",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000058",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0011-003",
+      "review_required": true,
+      "review_reasons": [
+        "Caption explicitly assorted 1+1; only regular Pepsi 1 L is pictured, other variants unconfirmed.",
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-063",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000059",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0019-004",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-064",
+      "resolution_status": "resolved_generic",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000060",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0001-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-065",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000061",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0011-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-066",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000062",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0005-001",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-067",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000063",
+          "sub_item_ref": "1"
+        },
+        {
+          "product_ref": "PR-000064",
+          "sub_item_ref": "2"
+        },
+        {
+          "product_ref": "PR-000065",
+          "sub_item_ref": "3"
+        }
+      ],
+      "category_unique_id": "CAT-0006-005",
+      "review_required": true,
+      "review_reasons": [
+        "Three named variants are evidenced; source does not confirm list exhaustive."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-068",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [],
+      "category_unique_id": "CAT-0004-004",
+      "review_required": true,
+      "review_reasons": [
+        "Pronto assorted croissant multipacks 55 g ×7 (5+2 free); red/brown and orange boxes shown but exact flavors not legible."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-069",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000066",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0015-002",
+      "review_required": true,
+      "review_reasons": [
+        "Input lists base 200 ml only; bonus tub total 300 ml indicated by caption."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-070",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000067",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0006-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-071",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [],
+      "category_unique_id": "CAT-0015-001",
+      "review_required": true,
+      "review_reasons": [
+        "Sunsilk shampoo assorted; English says 400 ml, Arabic says 700 ml; bottles do not establish exact size/variants. No SKU proposed."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-072",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000068",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0012-003",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-073",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000069",
+          "sub_item_ref": null
+        },
+        {
+          "product_ref": "PR-000070",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0015-002",
+      "review_required": true,
+      "review_reasons": [
+        "Other white bottle also shown; exact third variant not established."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-074",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000071",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0005-001",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-075",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000072",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0008-003",
+      "review_required": true,
+      "review_reasons": [
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-076",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0020-008",
+      "review_required": true,
+      "review_reasons": [
+        "Fujistar 350 W 1.5 L blender: Arabic caption and pictured body white, English caption and provisional catalog 97 black; exact color/model not established by research."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-077",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000073",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0020-001",
+      "review_required": true,
+      "review_reasons": [
+        "Screen artwork conflicts with caption and retailer Full HD specification; confirm resolution. Retailer SKU not treated as GTIN."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-078",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000074",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0020-009",
+      "review_required": true,
+      "review_reasons": [
+        "Model inferred from manufacturer matching specifications, not printed legibly on offer; verify before linking catalog.",
+        "Provisional catalog candidate; independent catalog verification required before persistence."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-079",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0020-006",
+      "review_required": true,
+      "review_reasons": [
+        "Impex 7 kg top-load washing machine, grey pictured; provisional catalog 99 matches generic specifications, but exact model not established by crop or research."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-080",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000075",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0020-006",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-081",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000076",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0020-005",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-082",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0020-005",
+      "review_required": true,
+      "review_reasons": [
+        "Impex 138 L double-door fridge, dark grey pictured, model not printed. Manufacturer has IRF138 and IRF138C variants; cannot confirm exact model or select provisional catalog 100."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-083",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0020-008",
+      "review_required": true,
+      "review_reasons": [
+        "Koolen filter coffee maker 900 W; different 900 W variants exist, capacity/model not established from offer or research."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-084",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000077",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0007-006",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-085",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000078",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0007-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-086",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0006-007",
+      "review_required": true,
+      "review_reasons": [
+        "Heinz Original Hot Sauce: English 165 ml and Arabic 165 g; crop does not resolve unit, online listings disagree and attempted page access did not verify exact pack."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-087",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000079",
+          "sub_item_ref": "2"
+        }
+      ],
+      "category_unique_id": "CAT-0007-007",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-088",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000080",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0007-001",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-089",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000081",
+          "sub_item_ref": "1"
+        },
+        {
+          "product_ref": "PR-000082",
+          "sub_item_ref": "2"
+        }
+      ],
+      "category_unique_id": "CAT-0007-001",
+      "review_required": true,
+      "review_reasons": [
+        "Two explicitly named variants; completeness of assortment not independently established."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-090",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000083",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-006",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-091",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000084",
+          "sub_item_ref": "1"
+        },
+        {
+          "product_ref": "PR-000085",
+          "sub_item_ref": "2"
+        }
+      ],
+      "category_unique_id": "CAT-0003-006",
+      "review_required": true,
+      "review_reasons": [
+        "Two named variants evidenced; other pictured variants not sufficiently legible."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-092",
+      "resolution_status": "ambiguous",
+      "relationship": "single",
+      "product_refs": [],
+      "category_unique_id": "CAT-0003-006",
+      "review_required": true,
+      "review_reasons": [
+        "President cheddar spread jar: English 870 g and Arabic 450 g, crop size not legible; both sizes sold (Fattuta retailer 870 g listing also links 450 g); provisional catalog 739 cannot be selected."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-093",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000086",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-005",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-094",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [
+        {
+          "product_ref": "PR-000087",
+          "sub_item_ref": null
+        },
+        {
+          "product_ref": "PR-000088",
+          "sub_item_ref": null
+        },
+        {
+          "product_ref": "PR-000089",
+          "sub_item_ref": null
+        }
+      ],
+      "category_unique_id": "CAT-0003-006",
+      "review_required": true,
+      "review_reasons": [
+        "Three pictured variants; shared 450 g size, complete assortment not confirmed."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-095",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000090",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0003-006",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-096",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000091",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0020-008",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-097",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [],
+      "category_unique_id": "CAT-0013-002",
+      "review_required": true,
+      "review_reasons": [
+        "Downy fabric softener 3 L, blue and pink bottles; scent labels not legible enough to identify exact variants or link provisional catalog 142/143."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-098",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000092",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0020-008",
+      "review_required": false,
+      "review_reasons": []
+    },
+    {
+      "offer_unique_id": "WPR001-099",
+      "resolution_status": "resolved_assortment",
+      "relationship": "assortment",
+      "product_refs": [],
+      "category_unique_id": "CAT-0015-004",
+      "review_required": true,
+      "review_reasons": [
+        "Dove beauty soap 4 x 125 g packs, pink and white variants pictured; exact variant labels insufficiently legible."
+      ]
+    },
+    {
+      "offer_unique_id": "WPR001-100",
+      "resolution_status": "resolved_exact",
+      "relationship": "single",
+      "product_refs": [
+        {
+          "product_ref": "PR-000093",
+          "sub_item_ref": "1"
+        }
+      ],
+      "category_unique_id": "CAT-0020-002",
+      "review_required": false,
+      "review_reasons": []
+    }
+  ],
+  "summary": {
+    "input_offer_count": 100,
+    "output_offer_count": 100,
+    "offer_status_counts": {
+      "ambiguous": 10,
+      "pending": 0,
+      "resolved_assortment": 15,
+      "resolved_exact": 53,
+      "resolved_generic": 22,
+      "unresolved": 0
+    },
+    "product_count": 93,
+    "product_identity_type_counts": {
+      "generic_product": 22,
+      "non_grocery_product": 7,
+      "packaged_product": 64
+    },
+    "gtin_status_counts": {
+      "conflicting": 0,
+      "not_applicable": 22,
+      "not_found": 0,
+      "not_researched": 71,
+      "verified": 0
+    },
+    "images_inspected": 88,
+    "image_inspection_count_basis": "recorded_by_operator_or_model",
+    "review_required_offer_count": 52,
+    "review_required_product_count": 27,
+    "unresolved_or_ambiguous_offer_count": 10,
+    "structural_coverage_count": 100,
+    "processed_offer_count": 100,
+    "exact_resolution_count": 53,
+    "semantic_accuracy_verified": false,
+    "research_identities_logged": 19
+  }
+}

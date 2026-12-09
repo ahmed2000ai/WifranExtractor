@@ -25,6 +25,7 @@ import {
   computeTitleTokenSimilarity,
   computeTitleLevenshteinSimilarity
 } from '../../shared/utils/sourceIdentityAndDuplicateUtils'
+import { formatCalendarDateOnly } from '../../shared/utils/sharedOfferNormalization'
 import type { SqlQueryable } from './schemaCompatibilityService'
 
 export type PrePublicationOfferClassification =
@@ -109,7 +110,7 @@ export interface CandidateOfferSnapshot {
 
 function normVal(v: unknown): string {
   if (v === null || v === undefined) return ''
-  if (v instanceof Date) return v.toISOString().slice(0, 10)
+  if (v instanceof Date) return formatCalendarDateOnly(v) || ''
   if (typeof v === 'number') return Number.isFinite(v) ? v.toFixed(4).replace(/\.?0+$/, '') : ''
   return String(v).trim()
 }
@@ -121,10 +122,7 @@ function normNumeric(v: unknown): string {
 }
 
 function normDate(v: unknown): string {
-  if (!v) return ''
-  if (v instanceof Date) return v.toISOString().slice(0, 10)
-  const s = String(v).trim()
-  return s.length >= 10 ? s.slice(0, 10) : s
+  return formatCalendarDateOnly(v) || ''
 }
 
 function datesOverlap(
@@ -154,13 +152,19 @@ export function computeOfferFieldDiffs(
 
   const existingCatStatus = (normVal(existingRow.catalog_match_status) || 'unresolved').toLowerCase()
   const candCatStatus = (normVal(candidate.catalogMatchStatus) || 'unresolved').toLowerCase()
+  const hasStoredUnitPrice = Object.prototype.hasOwnProperty.call(existingRow, 'unit_price')
+  const hasStoredCatalogMatchStatus = Object.prototype.hasOwnProperty.call(existingRow, 'catalog_match_status')
+  const hasStoredProductId =
+    Object.prototype.hasOwnProperty.call(existingRow, 'product_id') ||
+    Object.prototype.hasOwnProperty.call(existingRow, 'primary_assoc_product_id')
+  const existingEffectiveProductId = existingRow.primary_assoc_product_id ?? existingRow.product_id ?? null
   // Provisional ('temporary') proposals carry candidate.productId=null during preflight before TX resolves createdProductMap
   const effectiveCandidateProductId =
-    existingCatStatus === 'candidate_pending_review' &&
+    (existingCatStatus === 'candidate_pending_review' || !hasStoredCatalogMatchStatus) &&
     candCatStatus === 'candidate_pending_review' &&
-    existingRow.product_id != null &&
+    existingEffectiveProductId != null &&
     candidate.productId == null
-      ? existingRow.product_id
+      ? existingEffectiveProductId
       : candidate.productId
 
   const comparisons: Array<[string, unknown, unknown, boolean?]> = [
@@ -168,16 +172,22 @@ export function computeOfferFieldDiffs(
     ['city_id', existingRow.city_id, candidate.cityId],
     ['region_id', existingRow.region_id, effectiveCandidateRegionId],
     ['location_scope', existingRow.location_scope, candidate.locationScope],
-    ['product_id', existingRow.product_id, effectiveCandidateProductId, true],
+    ...(hasStoredProductId ? [['product_id', existingEffectiveProductId, effectiveCandidateProductId, true] as [string, unknown, unknown, boolean?]] : []),
     ['title_ar', existingRow.title_ar, candidate.titleAr],
     ['title_en', existingRow.title_en, candidate.titleEn],
     ['offer_start_date', normDate(existingRow._offer_start_date_txt ?? existingRow.offer_start_date), normDate(candidate.offerStartDate)],
     ['offer_end_date', normDate(existingRow._offer_end_date_txt ?? existingRow.offer_end_date), normDate(candidate.offerEndDate)],
     ['offer_price', existingRow.offer_price, candidate.offerPrice, true],
     ['original_price', existingRow.original_price, candidate.originalPrice, true],
-    ['unit_price', existingRow.unit_price, candidate.unitPrice ?? null, true],
-    ['unit_price_unit', normalizeMeasurementUnitCode(existingRow.unit_price_unit), normalizeMeasurementUnitCode(candidate.unitPriceUnit ?? null)],
-    ['catalog_match_status', (normVal(existingRow.catalog_match_status) || 'unresolved').toLowerCase(), (normVal(candidate.catalogMatchStatus) || 'unresolved').toLowerCase()],
+    ...(hasStoredUnitPrice
+      ? [
+          ['unit_price', existingRow.unit_price, candidate.unitPrice ?? null, true] as [string, unknown, unknown, boolean?],
+          ['unit_price_unit', normalizeMeasurementUnitCode(existingRow.unit_price_unit), normalizeMeasurementUnitCode(candidate.unitPriceUnit ?? null)] as [string, unknown, unknown, boolean?]
+        ]
+      : []),
+    ...(hasStoredCatalogMatchStatus
+      ? [['catalog_match_status', (normVal(existingRow.catalog_match_status) || 'unresolved').toLowerCase(), (normVal(candidate.catalogMatchStatus) || 'unresolved').toLowerCase()] as [string, unknown, unknown, boolean?]]
+      : []),
     ['sale_unit_type', (normVal(existingRow.sale_unit_type) || '').toLowerCase(), (normVal(candidate.saleUnitType) || '').toLowerCase()],
     ['inner_pack_count', normNumeric(existingRow.inner_pack_count), normNumeric(candidate.innerPackCount), true],
     ['each_size_value', existingRow.each_size_value, candidate.eachSizeValue, true],
@@ -803,9 +813,51 @@ export async function reconcileOffersAgainstDatabase(params: {
         ? 'o.source_document_id'
         : 'NULL::text'
 
+  const optionalOfferCols: string[] = []
+  if (offerCols.has('sale_unit_type') || offerCols.size === 0) optionalOfferCols.push('o.sale_unit_type')
+  if (offerCols.has('retailer_checkout_multibuy_qty')) optionalOfferCols.push('o.retailer_checkout_multibuy_qty')
+  if (offerCols.has('factory_bonus_paid_qty')) optionalOfferCols.push('o.factory_bonus_paid_qty')
+  if (offerCols.has('factory_bonus_free_qty')) optionalOfferCols.push('o.factory_bonus_free_qty')
+  if (offerCols.has('original_price_basis')) optionalOfferCols.push('o.original_price_basis')
+  if (offerCols.has('known_options')) optionalOfferCols.push('o.known_options')
+  if (offerCols.has('brand_id')) optionalOfferCols.push('o.brand_id')
+  if (offerCols.has('exception_brand_id')) optionalOfferCols.push('o.exception_brand_id')
+  if (offerCols.has('exception_category_id')) optionalOfferCols.push('o.exception_category_id')
+  if (offerCols.has('catalog_match_status')) optionalOfferCols.push('o.catalog_match_status')
+  if (offerCols.has('brand_candidate_text')) optionalOfferCols.push('o.brand_candidate_text')
+
+  const hasOfferProdId = offerCols.size === 0 || offerCols.has('product_id')
+  const hasOfferAssocTbl =
+    params.preloadedTableColsMap?.has('offer_product_associations') &&
+    (params.preloadedTableColsMap.get('offer_product_associations')?.size || 0) > 0
+  let useAssocJoin = !hasOfferProdId
+  if (!hasOfferProdId && !params.preloadedTableColsMap) {
+    try {
+      const regRes = await params.client.query<{ reg: string | null }>(
+        `SELECT to_regclass('public.offer_product_associations')::text AS reg`
+      )
+      useAssocJoin = Boolean(regRes.rows?.[0]?.reg)
+    } catch {
+      useAssocJoin = false
+    }
+  } else if (!hasOfferProdId && hasOfferAssocTbl) {
+    useAssocJoin = true
+  }
+
+  const assocProdSelect = hasOfferProdId
+    ? 'o.product_id'
+    : useAssocJoin
+      ? 'opa_pri.product_id'
+      : 'NULL::bigint AS product_id'
+  const assocJoinSql =
+    !hasOfferProdId && useAssocJoin
+      ? 'LEFT JOIN public.offer_product_associations opa_pri ON opa_pri.offer_id = o.id AND opa_pri.is_primary = true'
+      : ''
+
   const sourceIds = Array.from(new Set(params.candidates.map((c) => c.sourceOfferId).filter(Boolean)))
   const existingBySourceRes = await params.client.query<Record<string, any>>(
     `SELECT o.*,
+            ${!hasOfferProdId && useAssocJoin ? 'opa_pri.product_id AS primary_assoc_product_id,' : ''}
             ${effSupermarketExpr} AS supermarket_id,
             ${effScopeExpr} AS location_scope,
             ${effCityExpr} AS city_id,
@@ -817,6 +869,7 @@ export async function reconcileOffersAgainstDatabase(params: {
             ${effEndExpr} AS offer_end_date
      FROM public.offers o
      LEFT JOIN public.offer_sources os ON os.id = o.source_id
+     ${assocJoinSql}
      WHERE o.source_offer_id = ANY($1::text[])`,
     [sourceIds]
   )
@@ -825,16 +878,9 @@ export async function reconcileOffersAgainstDatabase(params: {
   const supermarketIds = Array.from(
     new Set(params.candidates.map((c) => c.supermarketId).filter(Boolean))
   )
-  const optionalOfferCols: string[] = []
-  if (offerCols.has('sale_unit_type') || offerCols.size === 0) optionalOfferCols.push('o.sale_unit_type')
-  if (offerCols.has('retailer_checkout_multibuy_qty')) optionalOfferCols.push('o.retailer_checkout_multibuy_qty')
-  if (offerCols.has('factory_bonus_paid_qty')) optionalOfferCols.push('o.factory_bonus_paid_qty')
-  if (offerCols.has('factory_bonus_free_qty')) optionalOfferCols.push('o.factory_bonus_free_qty')
-  if (offerCols.has('original_price_basis')) optionalOfferCols.push('o.original_price_basis')
-  if (offerCols.has('known_options')) optionalOfferCols.push('o.known_options')
-  if (offerCols.has('brand_id')) optionalOfferCols.push('o.brand_id')
 
-  const joinBrands = brandCols.size > 0 && offerCols.has('brand_id')
+  const joinBrands =
+    brandCols.size > 0 && (offerCols.has('brand_id') || offerCols.has('exception_brand_id') || !hasOfferProdId)
   const brandSelectCols: string[] = []
   if (joinBrands) {
     if (brandCols.has('name_en')) brandSelectCols.push('br.name_en AS joined_brand_en')
@@ -849,7 +895,13 @@ export async function reconcileOffersAgainstDatabase(params: {
     if (prodCols.has('fat_content')) prodSelectCols.push('pr.fat_content AS prod_fat')
     if (prodCols.has('sale_unit_type')) prodSelectCols.push('pr.sale_unit_type AS prod_sale_unit_type')
   }
-  const joinProducts = prodSelectCols.length > 0
+  const joinProducts = prodSelectCols.length > 0 && (hasOfferProdId || useAssocJoin)
+  const prodJoinOn = hasOfferProdId ? 'pr.id = o.product_id' : 'pr.id = opa_pri.product_id'
+  const brandJoinOn = offerCols.has('exception_brand_id')
+    ? 'br.id = COALESCE(o.exception_brand_id, pr.brand_id)'
+    : offerCols.has('brand_id')
+      ? 'br.id = o.brand_id'
+      : 'br.id = pr.brand_id'
   const brandSelectPart = brandSelectCols.length > 0 ? `, ${brandSelectCols.join(', ')}` : ''
   const prodSelectPart = prodSelectCols.length > 0 ? `, ${prodSelectCols.join(', ')}` : ''
 
@@ -861,18 +913,18 @@ export async function reconcileOffersAgainstDatabase(params: {
                   ${effCityExpr} AS city_id,
                   ${effRegionExpr} AS region_id,
                   ${effScopeExpr} AS location_scope,
-                  o.product_id, o.title_en, o.title_ar,
+                  ${assocProdSelect}, o.title_en, o.title_ar,
                   ${effStartExpr} AS offer_start_date,
                   ${effEndExpr} AS offer_end_date,
                   o.offer_price, o.inner_pack_count, o.each_size_value, o.each_size_unit,
-                  o.promo_mechanic, o.catalog_match_status,
+                  o.promo_mechanic,
                   ${effDocExpr} AS source_document_id,
-                  o.source_page_number, o.source_offer_anchor, o.source_item_number,
-                  o.brand_candidate_text${optionalOfferCols.length > 0 ? `, ${optionalOfferCols.join(', ')}` : ''}${brandSelectPart}${prodSelectPart}
+                  o.source_page_number, o.source_offer_anchor, o.source_item_number${optionalOfferCols.length > 0 ? `, ${optionalOfferCols.join(', ')}` : ''}${brandSelectPart}${prodSelectPart}
            FROM public.offers o
            LEFT JOIN public.offer_sources os ON os.id = o.source_id
-           ${joinBrands ? 'LEFT JOIN public.brands br ON br.id = o.brand_id' : ''}
-           ${joinProducts ? 'LEFT JOIN public.products pr ON pr.id = o.product_id' : ''}
+           ${assocJoinSql}
+           ${joinProducts ? `LEFT JOIN public.products pr ON ${prodJoinOn}` : ''}
+           ${joinBrands ? `LEFT JOIN public.brands br ON ${brandJoinOn}` : ''}
            WHERE ${effSupermarketExpr}::text = ANY($1::text[])
              AND o.status IN ('published', 'approved')`,
           [supermarketIds]

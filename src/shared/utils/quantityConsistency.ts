@@ -35,6 +35,9 @@ export function validateOfferQuantityConsistency(offer: {
   quantity_semantics?: string | null
   assortment_status?: string | null
   is_per_weight_pricing?: boolean | null
+  factory_bonus_extra_value?: number | null
+  factory_bonus_extra_unit?: string | null
+  free_units_text?: string | null
   canonical?: any
 }): QuantityConsistencyResult {
   // 1. Variable-weight goods (e.g. per-kg produce, butchery, deli, fish) are exempt
@@ -107,6 +110,8 @@ export function validateOfferQuantityConsistency(offer: {
   const isG = (u: string) => u === 'g' || u === 'gm' || u === 'gms' || u === 'gram' || u === 'grams'
   const isKgUnit = (u: string) => u === 'kg' || u === 'kilo' || u === 'kilogram' || u === 'kilograms'
   const isMl = (u: string) => u === 'ml' || u === 'milliliter' || u === 'millilitre' || u === 'мл'
+  const isCountUnit = (u: string) =>
+    u === 'pcs' || u === 'pc' || u === 'piece' || u === 'pieces' || u === 'egg' || u === 'eggs' || u === 'each'
   const isL = (u: string) => u === 'l' || u === 'ltr' || u === 'lt' || u === 'liter' || u === 'litre' || u === 'liters'
 
   // Convert to common base if units differ (g vs kg, ml vs l/liter)
@@ -118,7 +123,10 @@ export function validateOfferQuantityConsistency(offer: {
   } else if ((isMl(eachUnit) || isL(eachUnit)) && (isMl(totalUnit) || isL(totalUnit))) {
     if (isL(eachUnit)) eachBase = eachVal * 1000
     if (isL(totalUnit)) totalBase = totalVal * 1000
-  } else if (eachUnit !== totalUnit) {
+  } else if (
+    eachUnit !== totalUnit &&
+    !(isCountUnit(eachUnit) && isCountUnit(totalUnit))
+  ) {
     return {
       isValid: false,
       code: 'CONTRADICTORY_QUANTITY_FIELDS',
@@ -133,6 +141,16 @@ export function validateOfferQuantityConsistency(offer: {
   const maxVal = Math.max(expectedTotal, totalBase)
 
   if (maxVal > 0 && diff / maxVal > 0.05) {
+    const extraVal = Number(anyOffer.factory_bonus_extra_value)
+    const extraUnit = String(anyOffer.factory_bonus_extra_unit || '').toLowerCase().trim()
+    if (Number.isFinite(extraVal) && extraVal > 0 && extraUnit) {
+      let extraBase = extraVal
+      if ((isG(eachUnit) || isKgUnit(eachUnit)) && isKgUnit(extraUnit)) extraBase = extraVal * 1000
+      else if ((isMl(eachUnit) || isL(eachUnit)) && isL(extraUnit)) extraBase = extraVal * 1000
+      if (Math.abs(expectedTotal + extraBase - totalBase) / Math.max(totalBase, 1) <= 0.05) {
+        return { isValid: true }
+      }
+    }
     const rawBonusText = [
       offer.sizeOrWeight,
       anyOffer.free_units_text,

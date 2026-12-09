@@ -1,0 +1,389 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { dialog, ipcMain } from 'electron'
+import { sharedBatchOrchestrationService } from '../batch/batchOrchestrationService'
+import {
+  createGuardedPgClient,
+  type DatabaseContext
+} from '../db/databaseEnvironmentResolver'
+import type { SqlQueryable } from '../db/schemaCompatibilityService'
+import { error as logError, info as logInfo } from '../logging/logger'
+import {
+  loadActiveCatalogSnapshotFromDb,
+  sharedWprBatchExportService,
+  type WprCatalogSnapshotData
+} from '../resolution/wprBatchExportService'
+import { sharedWprReconciliationService } from '../resolution/wprReconciliationService'
+import {
+  evaluateBatchEpochStaleness,
+  loadSystemRuntimeState,
+  resetStaleOfferPublicationStates
+} from '../resolution/wprSessionEpochGuard'
+import { VerifiedMatchCacheService } from '../db/verifiedMatchCacheService'
+
+function resolveTargetDbContext(explicit?: DatabaseContext): DatabaseContext {
+  if (process.env.WIFRAN_DEV_UAT_HARNESS === '1') return 'DEVELOPMENT_TEST'
+  return explicit === 'DEVELOPMENT_TEST' ? 'DEVELOPMENT_TEST' : 'PRODUCTION_UI'
+}
+
+async function withOptionalDbClient<T>(
+  context: DatabaseContext,
+  opts: { allowOfflineFallback?: boolean },
+  fn: (client: SqlQueryable | null) => Promise<T>
+): Promise<T> {
+  let pg: ReturnType<typeof createGuardedPgClient> | null = null
+  try {
+    pg = createGuardedPgClient(context)
+    await pg.connect()
+    return await fn(pg)
+  } catch (err: any) {
+    if (
+      opts.allowOfflineFallback === true &&
+      process.env.WIFRAN_OFFLINE_UAT === '1' &&
+      context === 'DEVELOPMENT_TEST'
+    ) {
+      logInfo(
+        `WPR explicit isolated offline test mode active (${err?.message || err}); using isolated empty/synthetic catalog.`
+      )
+      return await fn(null)
+    }
+    throw new Error(
+      `WPR_LIVE_CATALOG_REQUIRED: Live ${context} database connection failed (${err?.message || err}). Refusing to substitute an empty catalog.`
+    )
+  } finally {
+    if (pg) {
+      await pg.end().catch(() => {})
+    }
+  }
+}
+
+export function registerProductResolutionIpcHandlers(): void {
+  ipcMain.handle('wpr:getSession', async (_event, batchId: string) => {
+    try {
+      const batchDir = sharedBatchOrchestrationService.getBatchDir(batchId)
+      return sharedWprBatchExportService.loadSession(batchDir)
+    } catch (err: any) {
+      logError(`wpr:getSession error: ${err.message}`)
+      throw err
+    }
+  })
+
+  ipcMain.handle(
+    'wpr:exportBatches',
+    async (
+      _event,
+      input: {
+        batchId: string
+        regenerate?: boolean
+        excludeAlreadyPublished?: boolean
+        databaseContext?: DatabaseContext
+        allowOfflineEmptyCatalog?: boolean
+      }
+    ) => {
+      try {
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
+        const allowOfflineFallback =
+          input.allowOfflineEmptyCatalog === true &&
+          process.env.WIFRAN_OFFLINE_UAT === '1' &&
+          ctx === 'DEVELOPMENT_TEST'
+
+        return await withOptionalDbClient(ctx, { allowOfflineFallback }, async (client) => {
+          const catalogSnapshot: WprCatalogSnapshotData = client
+            ? await loadActiveCatalogSnapshotFromDb(client)
+            : { brands: [], products: [] }
+
+          return await sharedWprBatchExportService.exportResolutionBatches({
+            batchId: input.batchId,
+            batchDir,
+            offers,
+            databaseContext: ctx,
+            catalogSnapshot,
+            regenerate: Boolean(input.regenerate),
+            excludeAlreadyPublished: input.excludeAlreadyPublished ?? true,
+            allowOfflineEmptyCatalog: Boolean(input.allowOfflineEmptyCatalog && !client),
+            pgClient: client
+          })
+        })
+      } catch (err: any) {
+        logError(`wpr:exportBatches error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wpr:downloadBatchZip',
+    async (_event, input: { batchId: string; resBatchId: string }) => {
+      try {
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const session = sharedWprBatchExportService.loadSession(batchDir)
+        if (!session) throw new Error(`No WPR session found for batch ${input.batchId}`)
+        const target = session.batches.find((b) => b.resBatchId === input.resBatchId && b.status !== 'superseded')
+        if (!target || !fs.existsSync(target.zipPath)) {
+          throw new Error(`Resolution ZIP archive not found for ${input.resBatchId}`)
+        }
+
+        const result = await dialog.showSaveDialog({
+          title: `Save Resolution Batch ZIP (${target.resBatchId})`,
+          defaultPath: target.zipFileName,
+          filters: [{ name: 'ZIP Archives', extensions: ['zip'] }]
+        })
+        if (result.canceled || !result.filePath) {
+          return { canceled: true, savedPath: null }
+        }
+        fs.copyFileSync(target.zipPath, result.filePath)
+        return {
+          canceled: false,
+          savedPath: result.filePath,
+          sha256: target.inputArchiveSha256
+        }
+      } catch (err: any) {
+        logError(`wpr:downloadBatchZip error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wpr:downloadAllZips',
+    async (_event, input: { batchId: string }) => {
+      try {
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const session = sharedWprBatchExportService.loadSession(batchDir)
+        if (!session) throw new Error(`No WPR session found for batch ${input.batchId}`)
+        const activeBatches = session.batches.filter((b) => b.status !== 'superseded')
+        if (activeBatches.length === 0) throw new Error('No active resolution ZIPs to download.')
+
+        const dirPick = await dialog.showOpenDialog({
+          title: 'Select Destination Folder for Resolution Batch ZIPs',
+          properties: ['openDirectory', 'createDirectory']
+        })
+        if (dirPick.canceled || dirPick.filePaths.length === 0) {
+          return { canceled: true, savedPaths: [] as string[] }
+        }
+        const destDir = dirPick.filePaths[0]
+        const savedPaths: string[] = []
+        for (const b of activeBatches) {
+          if (!fs.existsSync(b.zipPath)) {
+            throw new Error(`Missing persisted ZIP file: ${b.zipPath}`)
+          }
+          const destPath = path.join(destDir, b.zipFileName)
+          fs.copyFileSync(b.zipPath, destPath)
+          savedPaths.push(destPath)
+        }
+        return { canceled: false, savedPaths }
+      } catch (err: any) {
+        logError(`wpr:downloadAllZips error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wpr:importJsonFiles',
+    async (
+      _event,
+      input: {
+        batchId: string
+        files: Array<{ fileName: string; rawJsonText: string }>
+        allowConflictReplacement?: boolean
+        databaseContext?: DatabaseContext
+      }
+    ) => {
+      try {
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
+        const existingSession = sharedWprBatchExportService.loadSession(batchDir)
+        const allowOfflineFallback =
+          Boolean(existingSession?.isolatedOfflineTestOnly) &&
+          process.env.WIFRAN_OFFLINE_UAT === '1' &&
+          ctx === 'DEVELOPMENT_TEST'
+
+        return await withOptionalDbClient(ctx, { allowOfflineFallback }, async (client) => {
+          const catalogSnapshot = client ? await loadActiveCatalogSnapshotFromDb(client) : null
+          const results: Array<{
+            fileName: string
+            outcome: 'accepted' | 'idempotent_replay' | 'rejected'
+            resBatchId: string | null
+            errors: string[]
+            warnings: string[]
+          }> = []
+
+          for (const f of input.files || []) {
+            const res = await sharedWprReconciliationService.importResolutionJson({
+              batchDir,
+              rawJsonText: f.rawJsonText,
+              fileName: f.fileName,
+              offers,
+              catalogSnapshot,
+              pgClient: client,
+              allowConflictReplacement: Boolean(input.allowConflictReplacement)
+            })
+            results.push({
+              fileName: f.fileName,
+              outcome: res.outcome,
+              resBatchId: res.resBatchId,
+              errors: res.errors,
+              warnings: res.warnings
+            })
+          }
+
+          return {
+            results,
+            session: sharedWprBatchExportService.loadSession(batchDir)
+          }
+        })
+      } catch (err: any) {
+        logError(`wpr:importJsonFiles error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wpr:selectAndImportJsonFiles',
+    async (
+      _event,
+      input: {
+        batchId: string
+        allowConflictReplacement?: boolean
+        databaseContext?: DatabaseContext
+      }
+    ) => {
+      try {
+        const picked = await dialog.showOpenDialog({
+          title: 'Select Consolidated Product Resolver v2.0 Output JSON Files',
+          properties: ['openFile', 'multiSelections'],
+          filters: [{ name: 'JSON Files', extensions: ['json'] }]
+        })
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return { canceled: true, results: [], session: null }
+        }
+        const files = picked.filePaths.map((p) => ({
+          fileName: path.basename(p),
+          rawJsonText: fs.readFileSync(p, 'utf8')
+        }))
+
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
+        const existingSession = sharedWprBatchExportService.loadSession(batchDir)
+        const allowOfflineFallback =
+          Boolean(existingSession?.isolatedOfflineTestOnly) &&
+          process.env.WIFRAN_OFFLINE_UAT === '1' &&
+          ctx === 'DEVELOPMENT_TEST'
+
+        return await withOptionalDbClient(ctx, { allowOfflineFallback }, async (client) => {
+          const catalogSnapshot = client ? await loadActiveCatalogSnapshotFromDb(client) : null
+          const results: Array<{
+            fileName: string
+            outcome: 'accepted' | 'idempotent_replay' | 'rejected'
+            resBatchId: string | null
+            errors: string[]
+            warnings: string[]
+          }> = []
+
+          for (const f of files) {
+            const res = await sharedWprReconciliationService.importResolutionJson({
+              batchDir,
+              rawJsonText: f.rawJsonText,
+              fileName: f.fileName,
+              offers,
+              catalogSnapshot,
+              pgClient: client,
+              allowConflictReplacement: Boolean(input.allowConflictReplacement)
+            })
+            results.push({
+              fileName: f.fileName,
+              outcome: res.outcome,
+              resBatchId: res.resBatchId,
+              errors: res.errors,
+              warnings: res.warnings
+            })
+          }
+
+          return {
+            canceled: false,
+            results,
+            session: sharedWprBatchExportService.loadSession(batchDir)
+          }
+        })
+      } catch (err: any) {
+        logError(`wpr:selectAndImportJsonFiles error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wpr:checkAndInvalidateStaleEpoch',
+    async (_event, input: { batchId: string; databaseContext?: DatabaseContext; invalidateStalePublishedState?: boolean }) => {
+      try {
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const session = sharedWprBatchExportService.loadSession(batchDir)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
+        return await withOptionalDbClient(ctx, { allowOfflineFallback: false }, async (client) => {
+          const liveState = await loadSystemRuntimeState(client)
+          const report = evaluateBatchEpochStaleness({ liveState, session, offers })
+          let clearedOfferKeys: string[] = []
+          if (input.invalidateStalePublishedState && report.anyStalePublishedState) {
+            const res = resetStaleOfferPublicationStates(offers, liveState)
+            clearedOfferKeys = res.clearedOfferKeys
+            if (clearedOfferKeys.length > 0 && typeof (sharedBatchOrchestrationService as any).saveUpdatedOffers === 'function') {
+              await (sharedBatchOrchestrationService as any).saveUpdatedOffers(input.batchId, res.updatedOffers)
+            }
+          }
+          if (session && report.sessionStale) {
+            session.staleEpochReason = report.sessionStaleReason
+            sharedWprBatchExportService.saveSessionAtomic(batchDir, session)
+          }
+          const cache = new VerifiedMatchCacheService(
+            undefined,
+            ctx === 'PRODUCTION_UI' ? 'production' : 'development'
+          )
+          const cacheSync = cache.syncWithSystemRuntimeEpoch(liveState)
+          return {
+            ...report,
+            clearedOfferKeys,
+            cacheInvalidated: cacheSync.invalidated,
+            cacheClearedCount: cacheSync.clearedCount
+          }
+        })
+      } catch (err: any) {
+        logError(`wpr:checkAndInvalidateStaleEpoch error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wpr:reconcile',
+    async (_event, input: { batchId: string; databaseContext?: DatabaseContext }) => {
+      try {
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
+        const existingSession = sharedWprBatchExportService.loadSession(batchDir)
+        const allowOfflineFallback =
+          Boolean(existingSession?.isolatedOfflineTestOnly) &&
+          process.env.WIFRAN_OFFLINE_UAT === '1' &&
+          ctx === 'DEVELOPMENT_TEST'
+
+        return await withOptionalDbClient(ctx, { allowOfflineFallback }, async (client) => {
+          return await sharedWprReconciliationService.reconcileSessionBatches({
+            batchDir,
+            offers,
+            pgClient: client
+          })
+        })
+      } catch (err: any) {
+        logError(`wpr:reconcile error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+}

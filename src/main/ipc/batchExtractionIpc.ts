@@ -159,7 +159,7 @@ export function registerBatchExtractionIpcHandlers(): void {
         process.env.WIFRAN_DEV_UAT_HARNESS === '1'
           ? 'DEVELOPMENT_TEST'
           : (input.targetDatabaseContext || defaultCtx);
-      const autoRunCatalogMatching = input.autoRunCatalogMatching ?? true;
+      const autoRunCatalogMatching = input.autoRunCatalogMatching ?? false;
       const catalogMatchingSupabase = autoRunCatalogMatching
         ? resolveOptionalSupabaseClient(targetDatabaseContext)
         : null;
@@ -231,7 +231,7 @@ export function registerBatchExtractionIpcHandlers(): void {
             existing?.approvedScope?.targetDatabaseContext ||
             'PRODUCTION_UI');
       const autoRunCatalogMatching =
-        input.autoRunCatalogMatching ?? existing?.approvedScope?.autoRunCatalogMatching ?? true;
+        input.autoRunCatalogMatching ?? existing?.approvedScope?.autoRunCatalogMatching ?? false;
       const catalogMatchingSupabase = autoRunCatalogMatching
         ? resolveOptionalSupabaseClient(targetDatabaseContext)
         : null;

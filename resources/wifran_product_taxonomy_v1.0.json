@@ -1,0 +1,1058 @@
+{
+  "taxonomy_version": "1.0",
+  "taxonomy_id": "wifran.product_taxonomy",
+  "main_category_count": 21,
+  "subcategory_count": 154,
+  "categories": [
+    {
+      "category_unique_id": "CAT-0001",
+      "parent_category_unique_id": null,
+      "category_name": "Fruits & Vegetables",
+      "category_name_ar": "الفواكه والخضروات"
+    },
+    {
+      "category_unique_id": "CAT-0001-001",
+      "parent_category_unique_id": "CAT-0001",
+      "category_name": "Fruits & Vegetables:Fresh Fruits",
+      "category_name_ar": "الفواكه والخضروات:الفواكه الطازجة"
+    },
+    {
+      "category_unique_id": "CAT-0001-002",
+      "parent_category_unique_id": "CAT-0001",
+      "category_name": "Fruits & Vegetables:Fresh Vegetables",
+      "category_name_ar": "الفواكه والخضروات:الخضروات الطازجة"
+    },
+    {
+      "category_unique_id": "CAT-0001-003",
+      "parent_category_unique_id": "CAT-0001",
+      "category_name": "Fruits & Vegetables:Fresh Herbs",
+      "category_name_ar": "الفواكه والخضروات:الأعشاب الطازجة"
+    },
+    {
+      "category_unique_id": "CAT-0001-004",
+      "parent_category_unique_id": "CAT-0001",
+      "category_name": "Fruits & Vegetables:Dates",
+      "category_name_ar": "الفواكه والخضروات:التمور"
+    },
+    {
+      "category_unique_id": "CAT-0001-005",
+      "parent_category_unique_id": "CAT-0001",
+      "category_name": "Fruits & Vegetables:Fresh Mushrooms",
+      "category_name_ar": "الفواكه والخضروات:الفطر الطازج"
+    },
+    {
+      "category_unique_id": "CAT-0001-006",
+      "parent_category_unique_id": "CAT-0001",
+      "category_name": "Fruits & Vegetables:Fresh-Cut Produce",
+      "category_name_ar": "الفواكه والخضروات:الفواكه والخضروات المقطعة الطازجة"
+    },
+    {
+      "category_unique_id": "CAT-0002",
+      "parent_category_unique_id": null,
+      "category_name": "Meat, Poultry & Seafood",
+      "category_name_ar": "اللحوم والدواجن والأسماك"
+    },
+    {
+      "category_unique_id": "CAT-0002-001",
+      "parent_category_unique_id": "CAT-0002",
+      "category_name": "Meat, Poultry & Seafood:Beef & Veal",
+      "category_name_ar": "اللحوم والدواجن والأسماك:لحوم الأبقار والعجول"
+    },
+    {
+      "category_unique_id": "CAT-0002-002",
+      "parent_category_unique_id": "CAT-0002",
+      "category_name": "Meat, Poultry & Seafood:Lamb & Goat",
+      "category_name_ar": "اللحوم والدواجن والأسماك:لحوم الأغنام والماعز"
+    },
+    {
+      "category_unique_id": "CAT-0002-003",
+      "parent_category_unique_id": "CAT-0002",
+      "category_name": "Meat, Poultry & Seafood:Camel Meat",
+      "category_name_ar": "اللحوم والدواجن والأسماك:لحوم الإبل"
+    },
+    {
+      "category_unique_id": "CAT-0002-004",
+      "parent_category_unique_id": "CAT-0002",
+      "category_name": "Meat, Poultry & Seafood:Poultry",
+      "category_name_ar": "اللحوم والدواجن والأسماك:الدواجن"
+    },
+    {
+      "category_unique_id": "CAT-0002-005",
+      "parent_category_unique_id": "CAT-0002",
+      "category_name": "Meat, Poultry & Seafood:Fish",
+      "category_name_ar": "اللحوم والدواجن والأسماك:الأسماك"
+    },
+    {
+      "category_unique_id": "CAT-0002-006",
+      "parent_category_unique_id": "CAT-0002",
+      "category_name": "Meat, Poultry & Seafood:Shellfish & Seafood",
+      "category_name_ar": "اللحوم والدواجن والأسماك:القشريات والمأكولات البحرية"
+    },
+    {
+      "category_unique_id": "CAT-0002-007",
+      "parent_category_unique_id": "CAT-0002",
+      "category_name": "Meat, Poultry & Seafood:Processed Meat",
+      "category_name_ar": "اللحوم والدواجن والأسماك:اللحوم المصنعة"
+    },
+    {
+      "category_unique_id": "CAT-0003",
+      "parent_category_unique_id": null,
+      "category_name": "Dairy & Eggs",
+      "category_name_ar": "الألبان والبيض"
+    },
+    {
+      "category_unique_id": "CAT-0003-001",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Milk",
+      "category_name_ar": "الألبان والبيض:الحليب"
+    },
+    {
+      "category_unique_id": "CAT-0003-002",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Milk Powder",
+      "category_name_ar": "الألبان والبيض:الحليب المجفف"
+    },
+    {
+      "category_unique_id": "CAT-0003-003",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Yogurt",
+      "category_name_ar": "الألبان والبيض:الزبادي"
+    },
+    {
+      "category_unique_id": "CAT-0003-004",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Laban",
+      "category_name_ar": "الألبان والبيض:اللبن"
+    },
+    {
+      "category_unique_id": "CAT-0003-005",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Labneh",
+      "category_name_ar": "الألبان والبيض:اللبنة"
+    },
+    {
+      "category_unique_id": "CAT-0003-006",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Cheese",
+      "category_name_ar": "الألبان والبيض:الأجبان"
+    },
+    {
+      "category_unique_id": "CAT-0003-007",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Butter",
+      "category_name_ar": "الألبان والبيض:الزبدة"
+    },
+    {
+      "category_unique_id": "CAT-0003-008",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Cream",
+      "category_name_ar": "الألبان والبيض:القشطة والكريمة"
+    },
+    {
+      "category_unique_id": "CAT-0003-009",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Dairy Desserts",
+      "category_name_ar": "الألبان والبيض:حلويات الألبان"
+    },
+    {
+      "category_unique_id": "CAT-0003-010",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Eggs",
+      "category_name_ar": "الألبان والبيض:البيض"
+    },
+    {
+      "category_unique_id": "CAT-0003-011",
+      "parent_category_unique_id": "CAT-0003",
+      "category_name": "Dairy & Eggs:Dairy Alternatives",
+      "category_name_ar": "الألبان والبيض:بدائل الألبان"
+    },
+    {
+      "category_unique_id": "CAT-0004",
+      "parent_category_unique_id": null,
+      "category_name": "Bakery & Pastries",
+      "category_name_ar": "المخبوزات والمعجنات"
+    },
+    {
+      "category_unique_id": "CAT-0004-001",
+      "parent_category_unique_id": "CAT-0004",
+      "category_name": "Bakery & Pastries:Bread",
+      "category_name_ar": "المخبوزات والمعجنات:الخبز"
+    },
+    {
+      "category_unique_id": "CAT-0004-002",
+      "parent_category_unique_id": "CAT-0004",
+      "category_name": "Bakery & Pastries:Flatbread",
+      "category_name_ar": "المخبوزات والمعجنات:الخبز المسطح"
+    },
+    {
+      "category_unique_id": "CAT-0004-003",
+      "parent_category_unique_id": "CAT-0004",
+      "category_name": "Bakery & Pastries:Toast & Buns",
+      "category_name_ar": "المخبوزات والمعجنات:خبز التوست والخبز الصغير"
+    },
+    {
+      "category_unique_id": "CAT-0004-004",
+      "parent_category_unique_id": "CAT-0004",
+      "category_name": "Bakery & Pastries:Croissants & Pastries",
+      "category_name_ar": "المخبوزات والمعجنات:الكرواسون والمعجنات"
+    },
+    {
+      "category_unique_id": "CAT-0004-005",
+      "parent_category_unique_id": "CAT-0004",
+      "category_name": "Bakery & Pastries:Cakes & Desserts",
+      "category_name_ar": "المخبوزات والمعجنات:الكيك والحلويات"
+    },
+    {
+      "category_unique_id": "CAT-0004-006",
+      "parent_category_unique_id": "CAT-0004",
+      "category_name": "Bakery & Pastries:Arabic Sweets",
+      "category_name_ar": "المخبوزات والمعجنات:الحلويات العربية"
+    },
+    {
+      "category_unique_id": "CAT-0005",
+      "parent_category_unique_id": null,
+      "category_name": "Rice, Pasta & Grains",
+      "category_name_ar": "الأرز والمعكرونة والحبوب"
+    },
+    {
+      "category_unique_id": "CAT-0005-001",
+      "parent_category_unique_id": "CAT-0005",
+      "category_name": "Rice, Pasta & Grains:Rice",
+      "category_name_ar": "الأرز والمعكرونة والحبوب:الأرز"
+    },
+    {
+      "category_unique_id": "CAT-0005-002",
+      "parent_category_unique_id": "CAT-0005",
+      "category_name": "Rice, Pasta & Grains:Pasta",
+      "category_name_ar": "الأرز والمعكرونة والحبوب:المعكرونة"
+    },
+    {
+      "category_unique_id": "CAT-0005-003",
+      "parent_category_unique_id": "CAT-0005",
+      "category_name": "Rice, Pasta & Grains:Noodles",
+      "category_name_ar": "الأرز والمعكرونة والحبوب:النودلز"
+    },
+    {
+      "category_unique_id": "CAT-0005-004",
+      "parent_category_unique_id": "CAT-0005",
+      "category_name": "Rice, Pasta & Grains:Flour",
+      "category_name_ar": "الأرز والمعكرونة والحبوب:الدقيق"
+    },
+    {
+      "category_unique_id": "CAT-0005-005",
+      "parent_category_unique_id": "CAT-0005",
+      "category_name": "Rice, Pasta & Grains:Grains",
+      "category_name_ar": "الأرز والمعكرونة والحبوب:الحبوب"
+    },
+    {
+      "category_unique_id": "CAT-0005-006",
+      "parent_category_unique_id": "CAT-0005",
+      "category_name": "Rice, Pasta & Grains:Dried Pulses",
+      "category_name_ar": "الأرز والمعكرونة والحبوب:البقوليات الجافة"
+    },
+    {
+      "category_unique_id": "CAT-0005-007",
+      "parent_category_unique_id": "CAT-0005",
+      "category_name": "Rice, Pasta & Grains:Semolina & Starch",
+      "category_name_ar": "الأرز والمعكرونة والحبوب:السميد والنشا"
+    },
+    {
+      "category_unique_id": "CAT-0006",
+      "parent_category_unique_id": null,
+      "category_name": "Cooking & Baking Essentials",
+      "category_name_ar": "مستلزمات الطبخ والخبز"
+    },
+    {
+      "category_unique_id": "CAT-0006-001",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Cooking Oils",
+      "category_name_ar": "مستلزمات الطبخ والخبز:زيوت الطبخ"
+    },
+    {
+      "category_unique_id": "CAT-0006-002",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Ghee",
+      "category_name_ar": "مستلزمات الطبخ والخبز:السمن"
+    },
+    {
+      "category_unique_id": "CAT-0006-003",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Sugar & Sweeteners",
+      "category_name_ar": "مستلزمات الطبخ والخبز:السكر والمحليات"
+    },
+    {
+      "category_unique_id": "CAT-0006-004",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Salt",
+      "category_name_ar": "مستلزمات الطبخ والخبز:الملح"
+    },
+    {
+      "category_unique_id": "CAT-0006-005",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Spices & Seasonings",
+      "category_name_ar": "مستلزمات الطبخ والخبز:البهارات والتوابل"
+    },
+    {
+      "category_unique_id": "CAT-0006-006",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Baking Ingredients",
+      "category_name_ar": "مستلزمات الطبخ والخبز:مكونات الخَبز"
+    },
+    {
+      "category_unique_id": "CAT-0006-007",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Sauces & Condiments",
+      "category_name_ar": "مستلزمات الطبخ والخبز:الصلصات والمنكهات"
+    },
+    {
+      "category_unique_id": "CAT-0006-008",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Vinegar & Dressings",
+      "category_name_ar": "مستلزمات الطبخ والخبز:الخل وتتبيلات السلطات"
+    },
+    {
+      "category_unique_id": "CAT-0006-009",
+      "parent_category_unique_id": "CAT-0006",
+      "category_name": "Cooking & Baking Essentials:Tomato Paste",
+      "category_name_ar": "مستلزمات الطبخ والخبز:معجون الطماطم"
+    },
+    {
+      "category_unique_id": "CAT-0007",
+      "parent_category_unique_id": null,
+      "category_name": "Canned & Preserved Food",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة"
+    },
+    {
+      "category_unique_id": "CAT-0007-001",
+      "parent_category_unique_id": "CAT-0007",
+      "category_name": "Canned & Preserved Food:Canned Seafood",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة:المأكولات البحرية المعلبة"
+    },
+    {
+      "category_unique_id": "CAT-0007-002",
+      "parent_category_unique_id": "CAT-0007",
+      "category_name": "Canned & Preserved Food:Canned Meat",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة:اللحوم المعلبة"
+    },
+    {
+      "category_unique_id": "CAT-0007-003",
+      "parent_category_unique_id": "CAT-0007",
+      "category_name": "Canned & Preserved Food:Canned Vegetables",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة:الخضروات المعلبة"
+    },
+    {
+      "category_unique_id": "CAT-0007-004",
+      "parent_category_unique_id": "CAT-0007",
+      "category_name": "Canned & Preserved Food:Canned Fruits",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة:الفواكه المعلبة"
+    },
+    {
+      "category_unique_id": "CAT-0007-005",
+      "parent_category_unique_id": "CAT-0007",
+      "category_name": "Canned & Preserved Food:Canned Pulses",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة:البقوليات المعلبة"
+    },
+    {
+      "category_unique_id": "CAT-0007-006",
+      "parent_category_unique_id": "CAT-0007",
+      "category_name": "Canned & Preserved Food:Olives & Pickles",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة:الزيتون والمخللات"
+    },
+    {
+      "category_unique_id": "CAT-0007-007",
+      "parent_category_unique_id": "CAT-0007",
+      "category_name": "Canned & Preserved Food:Preserved Food",
+      "category_name_ar": "الأغذية المعلبة والمحفوظة:الأغذية المحفوظة"
+    },
+    {
+      "category_unique_id": "CAT-0008",
+      "parent_category_unique_id": null,
+      "category_name": "Breakfast & Spreads",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن"
+    },
+    {
+      "category_unique_id": "CAT-0008-001",
+      "parent_category_unique_id": "CAT-0008",
+      "category_name": "Breakfast & Spreads:Breakfast Cereals",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن:حبوب الإفطار"
+    },
+    {
+      "category_unique_id": "CAT-0008-002",
+      "parent_category_unique_id": "CAT-0008",
+      "category_name": "Breakfast & Spreads:Oats & Granola",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن:الشوفان والجرانولا"
+    },
+    {
+      "category_unique_id": "CAT-0008-003",
+      "parent_category_unique_id": "CAT-0008",
+      "category_name": "Breakfast & Spreads:Honey",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن:العسل"
+    },
+    {
+      "category_unique_id": "CAT-0008-004",
+      "parent_category_unique_id": "CAT-0008",
+      "category_name": "Breakfast & Spreads:Jam",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن:المربى"
+    },
+    {
+      "category_unique_id": "CAT-0008-005",
+      "parent_category_unique_id": "CAT-0008",
+      "category_name": "Breakfast & Spreads:Nut Butters",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن:زبدة المكسرات"
+    },
+    {
+      "category_unique_id": "CAT-0008-006",
+      "parent_category_unique_id": "CAT-0008",
+      "category_name": "Breakfast & Spreads:Chocolate Spreads",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن:الشوكولاتة القابلة للدهن"
+    },
+    {
+      "category_unique_id": "CAT-0008-007",
+      "parent_category_unique_id": "CAT-0008",
+      "category_name": "Breakfast & Spreads:Tahini",
+      "category_name_ar": "أطعمة الإفطار والأطعمة القابلة للدهن:الطحينة"
+    },
+    {
+      "category_unique_id": "CAT-0009",
+      "parent_category_unique_id": null,
+      "category_name": "Frozen Food",
+      "category_name_ar": "الأغذية المجمدة"
+    },
+    {
+      "category_unique_id": "CAT-0009-001",
+      "parent_category_unique_id": "CAT-0009",
+      "category_name": "Frozen Food:Frozen Vegetables",
+      "category_name_ar": "الأغذية المجمدة:الخضروات المجمدة"
+    },
+    {
+      "category_unique_id": "CAT-0009-002",
+      "parent_category_unique_id": "CAT-0009",
+      "category_name": "Frozen Food:Frozen Fruits",
+      "category_name_ar": "الأغذية المجمدة:الفواكه المجمدة"
+    },
+    {
+      "category_unique_id": "CAT-0009-003",
+      "parent_category_unique_id": "CAT-0009",
+      "category_name": "Frozen Food:Frozen Pastries & Dough",
+      "category_name_ar": "الأغذية المجمدة:المعجنات والعجائن المجمدة"
+    },
+    {
+      "category_unique_id": "CAT-0009-004",
+      "parent_category_unique_id": "CAT-0009",
+      "category_name": "Frozen Food:Frozen Prepared Meals",
+      "category_name_ar": "الأغذية المجمدة:الوجبات الجاهزة المجمدة"
+    },
+    {
+      "category_unique_id": "CAT-0009-005",
+      "parent_category_unique_id": "CAT-0009",
+      "category_name": "Frozen Food:Frozen Potato Products",
+      "category_name_ar": "الأغذية المجمدة:منتجات البطاطس المجمدة"
+    },
+    {
+      "category_unique_id": "CAT-0009-006",
+      "parent_category_unique_id": "CAT-0009",
+      "category_name": "Frozen Food:Ice Cream & Frozen Desserts",
+      "category_name_ar": "الأغذية المجمدة:الآيس كريم والحلويات المجمدة"
+    },
+    {
+      "category_unique_id": "CAT-0010",
+      "parent_category_unique_id": null,
+      "category_name": "Snacks & Confectionery",
+      "category_name_ar": "الوجبات الخفيفة والحلويات"
+    },
+    {
+      "category_unique_id": "CAT-0010-001",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Chips & Savory Snacks",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:رقائق البطاطس والوجبات الخفيفة المالحة"
+    },
+    {
+      "category_unique_id": "CAT-0010-002",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Biscuits & Cookies",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:البسكويت والكوكيز"
+    },
+    {
+      "category_unique_id": "CAT-0010-003",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Crackers",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:المقرمشات"
+    },
+    {
+      "category_unique_id": "CAT-0010-004",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Chocolate",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:الشوكولاتة"
+    },
+    {
+      "category_unique_id": "CAT-0010-005",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Candy & Gum",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:الحلوى والعلكة"
+    },
+    {
+      "category_unique_id": "CAT-0010-006",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Nuts & Seeds",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:المكسرات والبذور"
+    },
+    {
+      "category_unique_id": "CAT-0010-007",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Dried Fruits",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:الفواكه المجففة"
+    },
+    {
+      "category_unique_id": "CAT-0010-008",
+      "parent_category_unique_id": "CAT-0010",
+      "category_name": "Snacks & Confectionery:Snack Bars",
+      "category_name_ar": "الوجبات الخفيفة والحلويات:ألواح الوجبات الخفيفة"
+    },
+    {
+      "category_unique_id": "CAT-0011",
+      "parent_category_unique_id": null,
+      "category_name": "Beverages",
+      "category_name_ar": "المشروبات"
+    },
+    {
+      "category_unique_id": "CAT-0011-001",
+      "parent_category_unique_id": "CAT-0011",
+      "category_name": "Beverages:Drinking Water",
+      "category_name_ar": "المشروبات:مياه الشرب"
+    },
+    {
+      "category_unique_id": "CAT-0011-002",
+      "parent_category_unique_id": "CAT-0011",
+      "category_name": "Beverages:Juices",
+      "category_name_ar": "المشروبات:العصائر"
+    },
+    {
+      "category_unique_id": "CAT-0011-003",
+      "parent_category_unique_id": "CAT-0011",
+      "category_name": "Beverages:Soft Drinks",
+      "category_name_ar": "المشروبات:المشروبات الغازية"
+    },
+    {
+      "category_unique_id": "CAT-0011-004",
+      "parent_category_unique_id": "CAT-0011",
+      "category_name": "Beverages:Energy Drinks",
+      "category_name_ar": "المشروبات:مشروبات الطاقة"
+    },
+    {
+      "category_unique_id": "CAT-0011-005",
+      "parent_category_unique_id": "CAT-0011",
+      "category_name": "Beverages:Sports Drinks",
+      "category_name_ar": "المشروبات:المشروبات الرياضية"
+    },
+    {
+      "category_unique_id": "CAT-0011-006",
+      "parent_category_unique_id": "CAT-0011",
+      "category_name": "Beverages:Non-Alcoholic Malt Drinks",
+      "category_name_ar": "المشروبات:مشروبات الشعير غير الكحولية"
+    },
+    {
+      "category_unique_id": "CAT-0011-007",
+      "parent_category_unique_id": "CAT-0011",
+      "category_name": "Beverages:Drink Concentrates & Powders",
+      "category_name_ar": "المشروبات:مركزات ومساحيق المشروبات"
+    },
+    {
+      "category_unique_id": "CAT-0012",
+      "parent_category_unique_id": null,
+      "category_name": "Coffee & Tea",
+      "category_name_ar": "القهوة والشاي"
+    },
+    {
+      "category_unique_id": "CAT-0012-001",
+      "parent_category_unique_id": "CAT-0012",
+      "category_name": "Coffee & Tea:Arabic Coffee",
+      "category_name_ar": "القهوة والشاي:القهوة العربية"
+    },
+    {
+      "category_unique_id": "CAT-0012-002",
+      "parent_category_unique_id": "CAT-0012",
+      "category_name": "Coffee & Tea:Ground & Whole Bean Coffee",
+      "category_name_ar": "القهوة والشاي:القهوة المطحونة وحبوب القهوة"
+    },
+    {
+      "category_unique_id": "CAT-0012-003",
+      "parent_category_unique_id": "CAT-0012",
+      "category_name": "Coffee & Tea:Instant Coffee",
+      "category_name_ar": "القهوة والشاي:القهوة سريعة التحضير"
+    },
+    {
+      "category_unique_id": "CAT-0012-004",
+      "parent_category_unique_id": "CAT-0012",
+      "category_name": "Coffee & Tea:Coffee Capsules",
+      "category_name_ar": "القهوة والشاي:كبسولات القهوة"
+    },
+    {
+      "category_unique_id": "CAT-0012-005",
+      "parent_category_unique_id": "CAT-0012",
+      "category_name": "Coffee & Tea:Tea",
+      "category_name_ar": "القهوة والشاي:الشاي"
+    },
+    {
+      "category_unique_id": "CAT-0012-006",
+      "parent_category_unique_id": "CAT-0012",
+      "category_name": "Coffee & Tea:Herbal Infusions",
+      "category_name_ar": "القهوة والشاي:منقوع الأعشاب"
+    },
+    {
+      "category_unique_id": "CAT-0012-007",
+      "parent_category_unique_id": "CAT-0012",
+      "category_name": "Coffee & Tea:Coffee Creamers",
+      "category_name_ar": "القهوة والشاي:مبيضات القهوة"
+    },
+    {
+      "category_unique_id": "CAT-0013",
+      "parent_category_unique_id": null,
+      "category_name": "Household Cleaning",
+      "category_name_ar": "التنظيف المنزلي"
+    },
+    {
+      "category_unique_id": "CAT-0013-001",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Laundry Detergents",
+      "category_name_ar": "التنظيف المنزلي:منظفات الغسيل"
+    },
+    {
+      "category_unique_id": "CAT-0013-002",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Fabric Softeners",
+      "category_name_ar": "التنظيف المنزلي:منعمات الأقمشة"
+    },
+    {
+      "category_unique_id": "CAT-0013-003",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Bleach & Stain Removers",
+      "category_name_ar": "التنظيف المنزلي:المبيضات ومزيلات البقع"
+    },
+    {
+      "category_unique_id": "CAT-0013-004",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Dishwashing Products",
+      "category_name_ar": "التنظيف المنزلي:منتجات غسل الصحون"
+    },
+    {
+      "category_unique_id": "CAT-0013-005",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Surface Cleaners",
+      "category_name_ar": "التنظيف المنزلي:منظفات الأسطح"
+    },
+    {
+      "category_unique_id": "CAT-0013-006",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Disinfectants",
+      "category_name_ar": "التنظيف المنزلي:المطهرات"
+    },
+    {
+      "category_unique_id": "CAT-0013-007",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Air Fresheners",
+      "category_name_ar": "التنظيف المنزلي:معطرات الجو"
+    },
+    {
+      "category_unique_id": "CAT-0013-008",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Cleaning Tools",
+      "category_name_ar": "التنظيف المنزلي:أدوات التنظيف"
+    },
+    {
+      "category_unique_id": "CAT-0013-009",
+      "parent_category_unique_id": "CAT-0013",
+      "category_name": "Household Cleaning:Pest Control",
+      "category_name_ar": "التنظيف المنزلي:مكافحة الآفات والحشرات"
+    },
+    {
+      "category_unique_id": "CAT-0014",
+      "parent_category_unique_id": null,
+      "category_name": "Paper & Disposable Products",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد"
+    },
+    {
+      "category_unique_id": "CAT-0014-001",
+      "parent_category_unique_id": "CAT-0014",
+      "category_name": "Paper & Disposable Products:Facial Tissues",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد:مناديل الوجه"
+    },
+    {
+      "category_unique_id": "CAT-0014-002",
+      "parent_category_unique_id": "CAT-0014",
+      "category_name": "Paper & Disposable Products:Toilet Paper",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد:ورق الحمام"
+    },
+    {
+      "category_unique_id": "CAT-0014-003",
+      "parent_category_unique_id": "CAT-0014",
+      "category_name": "Paper & Disposable Products:Kitchen Towels",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد:مناشف المطبخ الورقية"
+    },
+    {
+      "category_unique_id": "CAT-0014-004",
+      "parent_category_unique_id": "CAT-0014",
+      "category_name": "Paper & Disposable Products:Napkins",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد:مناديل المائدة"
+    },
+    {
+      "category_unique_id": "CAT-0014-005",
+      "parent_category_unique_id": "CAT-0014",
+      "category_name": "Paper & Disposable Products:Garbage Bags",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد:أكياس النفايات"
+    },
+    {
+      "category_unique_id": "CAT-0014-006",
+      "parent_category_unique_id": "CAT-0014",
+      "category_name": "Paper & Disposable Products:Food Wraps & Foils",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد:أغلفة الطعام ورقائق الألمنيوم"
+    },
+    {
+      "category_unique_id": "CAT-0014-007",
+      "parent_category_unique_id": "CAT-0014",
+      "category_name": "Paper & Disposable Products:Disposable Tableware",
+      "category_name_ar": "المنتجات الورقية ومستلزمات الاستخدام الواحد:أدوات المائدة أحادية الاستخدام"
+    },
+    {
+      "category_unique_id": "CAT-0015",
+      "parent_category_unique_id": null,
+      "category_name": "Personal Care & Beauty",
+      "category_name_ar": "العناية الشخصية والجمال"
+    },
+    {
+      "category_unique_id": "CAT-0015-001",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Hair Care",
+      "category_name_ar": "العناية الشخصية والجمال:العناية بالشعر"
+    },
+    {
+      "category_unique_id": "CAT-0015-002",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Skin Care",
+      "category_name_ar": "العناية الشخصية والجمال:العناية بالبشرة"
+    },
+    {
+      "category_unique_id": "CAT-0015-003",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Oral Care",
+      "category_name_ar": "العناية الشخصية والجمال:العناية بالفم والأسنان"
+    },
+    {
+      "category_unique_id": "CAT-0015-004",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Body Wash & Soap",
+      "category_name_ar": "العناية الشخصية والجمال:غسول الجسم والصابون"
+    },
+    {
+      "category_unique_id": "CAT-0015-005",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Deodorants",
+      "category_name_ar": "العناية الشخصية والجمال:مزيلات العرق"
+    },
+    {
+      "category_unique_id": "CAT-0015-006",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Shaving & Grooming",
+      "category_name_ar": "العناية الشخصية والجمال:الحلاقة والعناية الشخصية"
+    },
+    {
+      "category_unique_id": "CAT-0015-007",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Feminine Care",
+      "category_name_ar": "العناية الشخصية والجمال:العناية النسائية"
+    },
+    {
+      "category_unique_id": "CAT-0015-008",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Cosmetics",
+      "category_name_ar": "العناية الشخصية والجمال:مستحضرات التجميل"
+    },
+    {
+      "category_unique_id": "CAT-0015-009",
+      "parent_category_unique_id": "CAT-0015",
+      "category_name": "Personal Care & Beauty:Fragrances",
+      "category_name_ar": "العناية الشخصية والجمال:العطور"
+    },
+    {
+      "category_unique_id": "CAT-0016",
+      "parent_category_unique_id": null,
+      "category_name": "Baby & Child Care",
+      "category_name_ar": "العناية بالأطفال"
+    },
+    {
+      "category_unique_id": "CAT-0016-001",
+      "parent_category_unique_id": "CAT-0016",
+      "category_name": "Baby & Child Care:Diapers",
+      "category_name_ar": "العناية بالأطفال:الحفاضات"
+    },
+    {
+      "category_unique_id": "CAT-0016-002",
+      "parent_category_unique_id": "CAT-0016",
+      "category_name": "Baby & Child Care:Baby Wipes",
+      "category_name_ar": "العناية بالأطفال:مناديل الأطفال المبللة"
+    },
+    {
+      "category_unique_id": "CAT-0016-003",
+      "parent_category_unique_id": "CAT-0016",
+      "category_name": "Baby & Child Care:Infant Formula",
+      "category_name_ar": "العناية بالأطفال:حليب الرضع"
+    },
+    {
+      "category_unique_id": "CAT-0016-004",
+      "parent_category_unique_id": "CAT-0016",
+      "category_name": "Baby & Child Care:Baby Food",
+      "category_name_ar": "العناية بالأطفال:أغذية الأطفال"
+    },
+    {
+      "category_unique_id": "CAT-0016-005",
+      "parent_category_unique_id": "CAT-0016",
+      "category_name": "Baby & Child Care:Baby Care Products",
+      "category_name_ar": "العناية بالأطفال:منتجات العناية بالأطفال"
+    },
+    {
+      "category_unique_id": "CAT-0016-006",
+      "parent_category_unique_id": "CAT-0016",
+      "category_name": "Baby & Child Care:Feeding Accessories",
+      "category_name_ar": "العناية بالأطفال:مستلزمات الرضاعة والتغذية"
+    },
+    {
+      "category_unique_id": "CAT-0017",
+      "parent_category_unique_id": null,
+      "category_name": "Pet Care",
+      "category_name_ar": "العناية بالحيوانات الأليفة"
+    },
+    {
+      "category_unique_id": "CAT-0017-001",
+      "parent_category_unique_id": "CAT-0017",
+      "category_name": "Pet Care:Cat Food",
+      "category_name_ar": "العناية بالحيوانات الأليفة:أغذية القطط"
+    },
+    {
+      "category_unique_id": "CAT-0017-002",
+      "parent_category_unique_id": "CAT-0017",
+      "category_name": "Pet Care:Dog Food",
+      "category_name_ar": "العناية بالحيوانات الأليفة:أغذية الكلاب"
+    },
+    {
+      "category_unique_id": "CAT-0017-003",
+      "parent_category_unique_id": "CAT-0017",
+      "category_name": "Pet Care:Other Pet Food",
+      "category_name_ar": "العناية بالحيوانات الأليفة:أغذية الحيوانات الأليفة الأخرى"
+    },
+    {
+      "category_unique_id": "CAT-0017-004",
+      "parent_category_unique_id": "CAT-0017",
+      "category_name": "Pet Care:Pet Litter",
+      "category_name_ar": "العناية بالحيوانات الأليفة:رمل وفرشة الحيوانات الأليفة"
+    },
+    {
+      "category_unique_id": "CAT-0017-005",
+      "parent_category_unique_id": "CAT-0017",
+      "category_name": "Pet Care:Pet Accessories",
+      "category_name_ar": "العناية بالحيوانات الأليفة:مستلزمات الحيوانات الأليفة"
+    },
+    {
+      "category_unique_id": "CAT-0018",
+      "parent_category_unique_id": null,
+      "category_name": "Health & Wellness",
+      "category_name_ar": "الصحة والعافية"
+    },
+    {
+      "category_unique_id": "CAT-0018-001",
+      "parent_category_unique_id": "CAT-0018",
+      "category_name": "Health & Wellness:Vitamins & Supplements",
+      "category_name_ar": "الصحة والعافية:الفيتامينات والمكملات الغذائية"
+    },
+    {
+      "category_unique_id": "CAT-0018-002",
+      "parent_category_unique_id": "CAT-0018",
+      "category_name": "Health & Wellness:First Aid",
+      "category_name_ar": "الصحة والعافية:الإسعافات الأولية"
+    },
+    {
+      "category_unique_id": "CAT-0018-003",
+      "parent_category_unique_id": "CAT-0018",
+      "category_name": "Health & Wellness:Health Accessories",
+      "category_name_ar": "الصحة والعافية:المستلزمات الصحية"
+    },
+    {
+      "category_unique_id": "CAT-0018-004",
+      "parent_category_unique_id": "CAT-0018",
+      "category_name": "Health & Wellness:Adult Incontinence",
+      "category_name_ar": "الصحة والعافية:منتجات سلس البول للبالغين"
+    },
+    {
+      "category_unique_id": "CAT-0019",
+      "parent_category_unique_id": null,
+      "category_name": "Home & Kitchen",
+      "category_name_ar": "المنزل والمطبخ"
+    },
+    {
+      "category_unique_id": "CAT-0019-001",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Cookware",
+      "category_name_ar": "المنزل والمطبخ:أواني الطبخ"
+    },
+    {
+      "category_unique_id": "CAT-0019-002",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Tableware",
+      "category_name_ar": "المنزل والمطبخ:أدوات المائدة"
+    },
+    {
+      "category_unique_id": "CAT-0019-003",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Kitchen Utensils",
+      "category_name_ar": "المنزل والمطبخ:أدوات المطبخ"
+    },
+    {
+      "category_unique_id": "CAT-0019-004",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Food Storage",
+      "category_name_ar": "المنزل والمطبخ:حفظ الطعام"
+    },
+    {
+      "category_unique_id": "CAT-0019-005",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Home Storage",
+      "category_name_ar": "المنزل والمطبخ:التخزين المنزلي"
+    },
+    {
+      "category_unique_id": "CAT-0019-006",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Bedding & Textiles",
+      "category_name_ar": "المنزل والمطبخ:المفروشات والمنسوجات"
+    },
+    {
+      "category_unique_id": "CAT-0019-007",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Bathroom Accessories",
+      "category_name_ar": "المنزل والمطبخ:مستلزمات الحمام"
+    },
+    {
+      "category_unique_id": "CAT-0019-008",
+      "parent_category_unique_id": "CAT-0019",
+      "category_name": "Home & Kitchen:Furniture & Decor",
+      "category_name_ar": "المنزل والمطبخ:الأثاث والديكور"
+    },
+    {
+      "category_unique_id": "CAT-0020",
+      "parent_category_unique_id": null,
+      "category_name": "Electronics & Appliances",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية"
+    },
+    {
+      "category_unique_id": "CAT-0020-001",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Televisions",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:أجهزة التلفزيون"
+    },
+    {
+      "category_unique_id": "CAT-0020-002",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Mobile Phones & Tablets",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:الهواتف والأجهزة اللوحية"
+    },
+    {
+      "category_unique_id": "CAT-0020-003",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Computers & Accessories",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:الحواسيب وملحقاتها"
+    },
+    {
+      "category_unique_id": "CAT-0020-004",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Audio & Video",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:أجهزة الصوت والصورة"
+    },
+    {
+      "category_unique_id": "CAT-0020-005",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Refrigerators & Freezers",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:الثلاجات والمجمدات"
+    },
+    {
+      "category_unique_id": "CAT-0020-006",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Washing Machines",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:الغسالات"
+    },
+    {
+      "category_unique_id": "CAT-0020-007",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Air Conditioners & Fans",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:المكيفات والمراوح"
+    },
+    {
+      "category_unique_id": "CAT-0020-008",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Small Kitchen Appliances",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:أجهزة المطبخ الصغيرة"
+    },
+    {
+      "category_unique_id": "CAT-0020-009",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Vacuum Cleaners",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:المكانس الكهربائية"
+    },
+    {
+      "category_unique_id": "CAT-0020-010",
+      "parent_category_unique_id": "CAT-0020",
+      "category_name": "Electronics & Appliances:Electrical Accessories",
+      "category_name_ar": "الإلكترونيات والأجهزة الكهربائية:الملحقات الكهربائية"
+    },
+    {
+      "category_unique_id": "CAT-0021",
+      "parent_category_unique_id": null,
+      "category_name": "General Merchandise",
+      "category_name_ar": "السلع العامة"
+    },
+    {
+      "category_unique_id": "CAT-0021-001",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Clothing & Footwear",
+      "category_name_ar": "السلع العامة:الملابس والأحذية"
+    },
+    {
+      "category_unique_id": "CAT-0021-002",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Stationery & School Supplies",
+      "category_name_ar": "السلع العامة:القرطاسية والمستلزمات المدرسية"
+    },
+    {
+      "category_unique_id": "CAT-0021-003",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Toys & Games",
+      "category_name_ar": "السلع العامة:الألعاب"
+    },
+    {
+      "category_unique_id": "CAT-0021-004",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Sports & Fitness",
+      "category_name_ar": "السلع العامة:الرياضة واللياقة"
+    },
+    {
+      "category_unique_id": "CAT-0021-005",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Automotive Accessories",
+      "category_name_ar": "السلع العامة:ملحقات السيارات"
+    },
+    {
+      "category_unique_id": "CAT-0021-006",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Tools & Hardware",
+      "category_name_ar": "السلع العامة:الأدوات ومستلزمات الصيانة"
+    },
+    {
+      "category_unique_id": "CAT-0021-007",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Garden & Outdoor",
+      "category_name_ar": "السلع العامة:الحدائق والمستلزمات الخارجية"
+    },
+    {
+      "category_unique_id": "CAT-0021-008",
+      "parent_category_unique_id": "CAT-0021",
+      "category_name": "General Merchandise:Travel Accessories",
+      "category_name_ar": "السلع العامة:مستلزمات السفر"
+    }
+  ]
+}

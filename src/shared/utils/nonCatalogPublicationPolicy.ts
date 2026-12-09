@@ -87,7 +87,7 @@ const MEAT_SEAFOOD_REGEX =
   /(?<![\p{L}\p{N}_])(beef|lamb|mutton|veal|minced|steak|chicken|poultry|drumstick|breast|fish|seafood|shrimp|prawn(?:s)?|salmon|tilapia|hamour|kingfish|fillet|لحم|عجل|خروف|غنم|حاشي|مفروم|ستيك|دجاج|أفخاذ|صدور|سمك|أسماك|بحري|روبيان|جمبري|سلمون|بلطي|هامور|كنعد|فيليه)(?![\p{L}\p{N}_])/iu
 
 const PACKAGED_CPG_OVERRIDE_REGEX =
-  /(?<![\p{L}\p{N}_])(vegetable\s+oil|sunflower\s+oil|corn\s+oil|olive\s+oil|cooking\s+oil|rice|basmati|cheese|mozzarella|cheddar|labneh|noodles?|pasta|macaroni|spaghetti|frozen\s+(?:chicken|nuggets?|strips|burger|beef|fish|shrimp|fries|vegetables?)|soda|cola|pepsi|mirinda|7up|up|fanta|sprite|juice|nectar|water|drink|tea|coffee|milk|biscuit|chocolate|chips|mayonnaise|ketchup|sauce|tuna|broth|stock|seasoning|detergent|shampoo|tissue|زيت(?:\s+نباتي|\s+دوار|\s+ذرة|\s+زيتون)?|أرز|ارز|بسمتي|عنبر|مزة|جبن(?:ة)?|موزاريلا|شيدر|نودلز|إندومي|مكرونة|مجمد(?:ة)?|مسحب|برجر|ناجتس|بيبسي|ميرندا|عصير|مياه|شاي|قهوة|حليب|تونة|مايونيز|صلصة|منظف|شامبو)(?![\p{L}\p{N}_])/iu
+  /(?<![\p{L}\p{N}_])(vegetable\s+oil|sunflower\s+oil|corn\s+oil|olive\s+oil|cooking\s+oil|rice|basmati|cheese|mozzarella|cheddar|labneh|noodles?|pasta|macaroni|spaghetti|frozen\s+(?:chicken|nuggets?|strips|burger|beef|fish|shrimp|fries|vegetables?)|soda|cola|pepsi|mirinda|7up|up|fanta|sprite|juice|nectar|water|drink|tea|coffee|milk|biscuit|chocolate|chips|mayonnaise|ketchup|sauce|tuna|broth|stock|seasoning|detergent|dishwashing(?:\s+liquid)?|shampoo|tissue|زيت(?:\s+نباتي|\s+دوار|\s+ذرة|\s+زيتون)?|أرز|ارز|بسمتي|عنبر|مزة|جبن(?:ة)?|موزاريلا|شيدر|نودلز|إندومي|مكرونة|مجمد(?:ة)?|مسحب|برجر|ناجتس|بيبسي|ميرندا|عصير|مياه|شاي|قهوة|حليب|تونة|مايونيز|صلصة|منظف|شامبو|سائل\s+غسيل(?:\s+الصحون)?)(?![\p{L}\p{N}_])/iu
 
 const BAKERY_REGEX =
   /\b(bakery|in-house|fresh\s+bread|bread|croissant|brioche|baguette|toast|cake|pastry|pastries|baklava|samoli|fatayer|manakeesh|bun(?:s)?|donut(?:s)?|muffin)\b|(مخبز|خبز|كرواسون|بريوش|توست|كيك|كعك|تورتة|معجنات|فطائر|فطيرة|بقلاوة|صامولي|مناقيش|دونات)/i
@@ -804,7 +804,7 @@ export function assessOfferPublicationOutcome(params: {
     const referenceDateIso =
       params.publicationReferenceDateIso && isValidCalendarDateIso(params.publicationReferenceDateIso)
         ? String(params.publicationReferenceDateIso).trim()
-        : new Date().toISOString().slice(0, 10)
+        : new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' })
     if (endDate < referenceDateIso) {
       quarantineReasons.push('EXPIRED_OFFER_DATES')
       correctionReasons.push(
@@ -813,11 +813,16 @@ export function assessOfferPublicationOutcome(params: {
     }
   }
 
-  const scope = offer.locationScope ? String(offer.locationScope).trim() : ''
+  const scopeRaw = offer.locationScope ? String(offer.locationScope).trim().toLowerCase() : ''
+  const scope = scopeRaw === 'regional' ? 'region' : scopeRaw
+  const applicableCities = Array.isArray((offer as any).applicableCityIds) ? (offer as any).applicableCityIds.filter(Boolean) : []
+  const applicableBranches = Array.isArray((offer as any).applicableBranchLabels) ? (offer as any).applicableBranchLabels.filter(Boolean) : []
   const validGeo =
-    (scope === 'national' && !offer.cityId && !offer.regionId) ||
+    (scope === 'national' && !offer.cityId && !offer.regionId && applicableCities.length === 0 && applicableBranches.length === 0) ||
     (scope === 'region' && Boolean(offer.regionId) && !offer.cityId) ||
-    (scope === 'city' && Boolean(offer.cityId))
+    (scope === 'city' && Boolean(offer.cityId)) ||
+    (scope === 'multi_city' && applicableCities.length >= 2) ||
+    (scope === 'selected_branches' && (applicableBranches.length > 0 || Boolean((offer as any).locationRestrictionText)))
   if (!scope || !validGeo) {
     quarantineReasons.push('INVALID_LOCATION_SCOPE')
     correctionReasons.push(`Location scope '${scope || 'missing'}' does not match cityId/regionId metadata.`)
@@ -935,7 +940,11 @@ export function assessOfferPublicationOutcome(params: {
       canonical?.quantity_semantics?.semantics_type ??
       null,
     assortment_status: offer.assortment_status ?? canonical?.assortment?.status ?? null,
-    is_per_weight_pricing: (offer as any).is_per_weight_pricing ?? null
+    is_per_weight_pricing: (offer as any).is_per_weight_pricing ?? null,
+    factory_bonus_extra_value: (offer as any).factory_bonus_extra_value ?? null,
+    factory_bonus_extra_unit: (offer as any).factory_bonus_extra_unit ?? null,
+    free_units_text: offer.free_units_text ?? null,
+    canonical
   })
   if (!internalQtyConsistency.isValid) {
     quarantineReasons.push(internalQtyConsistency.code || 'CONTRADICTORY_QUANTITY_FIELDS')
@@ -1108,6 +1117,62 @@ export function assessOfferPublicationOutcome(params: {
     proposal?.decision === 'existing' &&
     Boolean(proposal.matchedProductId) &&
     proposal.operatorDecision !== 'rejected'
+
+  const wprResolution = (proposal as any)?.wprResolution as
+    | {
+        status?: string
+        exactComparisonAllowed?: boolean
+        requiresExceptionalReview?: boolean
+        reviewReasons?: string[]
+      }
+    | undefined
+
+  if (wprResolution) {
+    if (wprResolution.status === 'non_item' || wprResolution.status === 'unidentified') {
+      const code = wprResolution.status === 'non_item' ? 'NON_ITEM_PROMOTION' : 'UNIDENTIFIED_OFFER'
+      return {
+        batchOfferKey: offer.batchOfferKey,
+        outcome: 'quarantined',
+        isEligibleForNonCatalogPublication: false,
+        isSafeForNonCatalogPublication: false,
+        category: null,
+        itemDomain,
+        catalogMatchStatus: 'unresolved',
+        exactIdentityStatus: 'unresolved',
+        assortmentStatus,
+        comparisonDisabled: true,
+        unresolvedReason: wprResolution.reviewReasons?.join(' | ') || code,
+        quarantineReasons: [...quarantineReasons, code],
+        correctionReasons,
+        perUnitPricing
+      }
+    }
+    if (
+      quarantineReasons.length === 0 &&
+      !wprResolution.requiresExceptionalReview &&
+      proposal?.operatorDecision !== 'rejected' &&
+      approval?.decision !== 'rejected' &&
+      (proposal?.decision === 'existing' || proposal?.decision === 'temporary')
+    ) {
+      const exactOk = Boolean(wprResolution.exactComparisonAllowed)
+      return {
+        batchOfferKey: offer.batchOfferKey,
+        outcome: 'catalog_linked',
+        isEligibleForNonCatalogPublication: false,
+        isSafeForNonCatalogPublication: false,
+        category: null,
+        itemDomain,
+        catalogMatchStatus: exactOk ? 'verified_linked' : 'candidate_pending_review',
+        exactIdentityStatus: exactOk ? 'verified_sku' : 'unresolved',
+        assortmentStatus,
+        comparisonDisabled: isHeterogeneousBundle || !exactOk,
+        unresolvedReason: null,
+        quarantineReasons: [],
+        correctionReasons: [],
+        perUnitPricing
+      }
+    }
+  }
 
   if (quarantineReasons.length === 0 && (hasApprovedExistingLink || hasApprovedTempLink)) {
     return {

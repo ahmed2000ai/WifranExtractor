@@ -135,7 +135,9 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
           </h3>
           <p className="text-[11px] text-slate-400 mt-0.5">
             {totalApiCalls === 0
-              ? 'No paid Gemini API requests recorded ($0.0000).'
+              ? priorSessionsCostUsd > 0 && totalMeasuredCostUsd === 0
+                ? 'Reused existing extractions — 0 new paid Gemini API requests recorded ($0.0000 current-session spend).'
+                : 'No paid Gemini API requests recorded ($0.0000).'
               : cacheHitCallsCount === totalApiCalls
                 ? `All ${cacheHitCallsCount} lookup(s) served from local cache ($0.0000 API spend).`
                 : `Measured across ${totalApiCalls} Gemini request(s) (${pagesCompleted}/${pagesAttempted} pages completed, ${offersExtracted} offers).`}
@@ -144,13 +146,19 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
 
         <div className="text-right bg-slate-900/90 border border-cyan-700/60 rounded-lg px-4 py-2">
           <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-            TOTAL GEMINI API COST{hasUnconfirmedCosts ? ' (MEASURED SUBTOTAL)' : ''}
+            {totalApiCalls === 0 && totalMeasuredCostUsd === 0 && priorSessionsCostUsd > 0
+              ? 'CURRENT SESSION GEMINI API SPEND'
+              : `TOTAL GEMINI API COST${hasUnconfirmedCosts ? ' (MEASURED SUBTOTAL)' : ''}`}
           </div>
           <div className="text-lg font-extrabold font-mono text-cyan-300">
-            TOTAL GEMINI API COST: {formatUsd4(totalMeasuredCostUsd)}
+            {totalApiCalls === 0 && totalMeasuredCostUsd === 0 && priorSessionsCostUsd > 0
+              ? `CURRENT SESSION COST: ${formatUsd4(latestSessionCostUsd)}`
+              : `TOTAL GEMINI API COST: ${formatUsd4(totalMeasuredCostUsd)}`}
           </div>
           <div className="text-[11px] font-mono text-cyan-200 mt-0.5">
-            Measured Gemini API Cost: {formatUsd4(totalMeasuredCostUsd)}
+            {totalApiCalls === 0 && totalMeasuredCostUsd === 0 && priorSessionsCostUsd > 0
+              ? `Historical Reused Extraction Cost: ${formatUsd4(priorSessionsCostUsd)}`
+              : `Measured Gemini API Cost: ${formatUsd4(totalMeasuredCostUsd)}`}
           </div>
           {unknownCostRequestsCount > 0 && (
             <div className="text-[11px] font-semibold text-amber-400 mt-0.5">
@@ -282,8 +290,8 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
         <div className="flex flex-wrap items-center gap-3">
           {priorSessionsCostUsd > 0 && (
             <span>
-              Prior: <strong className="text-slate-200">{formatUsd4(priorSessionsCostUsd)}</strong> · Latest:{' '}
-              <strong className="text-cyan-300">{formatUsd4(latestSessionCostUsd)}</strong>
+              Prior: <strong className="text-slate-200">{formatUsd4(priorSessionsCostUsd)}</strong> (Historical) · Latest:{' '}
+              <strong className="text-cyan-300">{formatUsd4(latestSessionCostUsd)}</strong> (Current Session)
             </span>
           )}
           <span>

@@ -4,8 +4,8 @@ export type BatchWorkflowStepNumber = 1 | 2 | 3 | 4;
 
 const WORKFLOW_STEPS: Array<{ num: BatchWorkflowStepNumber; label: string; shortDesc: string }> = [
   { num: 1, label: 'Batch Setup', shortDesc: 'PDFs, pages, cost breakdown & cap' },
-  { num: 2, label: 'Extraction & Processing', shortDesc: 'Extract, crop, metadata & auto match' },
-  { num: 3, label: 'Matching & Review', shortDesc: 'Matching, metadata & triage' },
+  { num: 2, label: 'Extraction & Processing', shortDesc: 'Extract, crop, metadata & WPR v2.0 prep' },
+  { num: 3, label: 'Matching & Review', shortDesc: 'WPR export/import, metadata & triage' },
   { num: 4, label: 'Pre-Publication & Publish', shortDesc: 'DB reconciliation & guarded publish' }
 ];
 

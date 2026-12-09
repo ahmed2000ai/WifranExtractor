@@ -148,28 +148,31 @@ export async function analyzeOfferCatalogCandidates(options?: {
     throw new Error(`Failed to query published offers for catalog analysis: ${fetchErr.message}`)
   }
 
-  // Fetch verified products for auto-linking
-  const { data: verifiedProducts, error: prodErr } = await supabase
+  // Fetch active products for auto-linking
+  const { data: verifiedProductsRaw, error: prodErr } = await supabase
     .from('products')
     .select(`
       id,
       canonical_product_key,
-      item_name_complete,
       name_en,
       name_ar,
-      brand_name,
       variant_or_flavor,
       each_size_value,
       each_size_unit,
       inner_pack_count,
       sale_unit_type,
-      verification_status
+      is_active,
+      moderation_status
     `)
-    .eq('verification_status', 'verified')
+    .eq('is_active', true)
 
   if (prodErr) {
     throw new Error(`Failed to query products for auto-linking: ${prodErr.message}`)
   }
+
+  const verifiedProducts = (verifiedProductsRaw || []).filter(
+    (p: any) => String(p.moderation_status || 'clear') !== 'rejected'
+  )
 
   const verifiedProductMap = new Map<string, any>()
   if (verifiedProducts) {
@@ -380,184 +383,8 @@ export async function analyzeOfferCatalogCandidates(options?: {
 export async function approveCatalogProductCandidates(
   input: ApproveCatalogCandidatesInput
 ): Promise<ApproveCatalogCandidatesResult> {
-  if (!input.operatorConfirmedIdentity) {
-    throw new Error('Operator identity confirmation is required before approving catalog product candidates.')
-  }
-
-  const hasCandidateKeys = Boolean(input.candidateKeys && input.candidateKeys.length > 0)
-  const hasOfferIds = Boolean(input.offerIds && input.offerIds.length > 0)
-
-  if (!hasCandidateKeys && !hasOfferIds) {
-    return {
-      approvedCount: 0,
-      linkedOffersCount: 0,
-      createdProductIds: []
-    }
-  }
-
-  const supabase = getSupabaseAdminClient()
-  const verifiedBy = input.verifiedBy || 'operator'
-  const verificationBasis = input.verificationBasis || 'operator_verified_pack_identity'
-  const verifiedAt = new Date().toISOString()
-
-  // Load brands
-  const { data: brandsData } = await supabase.from('brands').select('id, name_en')
-  const brandMap = new Map<string, string>()
-  if (brandsData) {
-    for (const b of brandsData) brandMap.set(b.id, b.name_en)
-  }
-
-  // Fetch offers matching candidate keys or offer IDs
-  let offerQuery = supabase
-    .from('offers')
-    .select(`
-      id,
-      title_en,
-      title_ar,
-      sale_unit_type,
-      each_size_value,
-      each_size_unit,
-      inner_pack_count,
-      brand_id,
-      brand_candidate_text,
-      catalog_candidate_key,
-      contract_v2
-    `)
-
-  if (hasOfferIds) {
-    offerQuery = offerQuery.in('id', input.offerIds!)
-  } else {
-    offerQuery = offerQuery.in('catalog_candidate_key', input.candidateKeys!)
-  }
-
-  const { data: candidateOffers, error: fetchErr } = await offerQuery
-
-  if (fetchErr) {
-    throw new Error(`Failed to fetch candidate offers: ${fetchErr.message}`)
-  }
-
-  const offersByKey = new Map<string, any[]>()
-  for (const o of candidateOffers || []) {
-    let k = o.catalog_candidate_key
-    if (!k) {
-      const rawBrand =
-        (o.brand_id ? brandMap.get(o.brand_id) : null) ||
-        o.contract_v2?.product_facts?.brand_assertion?.value ||
-        o.brand_candidate_text ||
-        null
-      const brandName = getCanonicalBrandId(rawBrand) || rawBrand
-      const variantOrFlavor = o.contract_v2?.product_facts?.variant_or_flavor || null
-      const eachSizeVal = o.each_size_value != null ? Number(o.each_size_value) : null
-      const eachSizeUnit = o.each_size_unit || null
-      const innerPack = o.inner_pack_count != null ? Number(o.inner_pack_count) : null
-      const saleUnit = o.sale_unit_type || null
-
-      k = buildCanonicalProductKey({
-        brandName,
-        normalizedTitleEn: o.title_en,
-        variantOrFlavor,
-        eachSizeValue: eachSizeVal,
-        eachSizeUnit: eachSizeUnit,
-        innerPackCount: innerPack,
-        saleUnitType: saleUnit
-      })
-    }
-    if (!offersByKey.has(k)) offersByKey.set(k, [])
-    offersByKey.get(k)!.push(o)
-  }
-
-  const createdProductIds: Array<number | string> = []
-  let totalLinkedOffers = 0
-
-  const candidateKeyList = hasCandidateKeys ? input.candidateKeys! : Array.from(offersByKey.keys())
-  const sortedCandidateKeys = [...new Set(candidateKeyList)].sort()
-  for (const candidateKey of sortedCandidateKeys) {
-    const matchingOffers = offersByKey.get(candidateKey)
-    if (!matchingOffers || matchingOffers.length === 0) continue
-
-    const repOffer = matchingOffers[0]
-    const brandName =
-      (repOffer.brand_id ? brandMap.get(repOffer.brand_id) : null) ||
-      repOffer.contract_v2?.product_facts?.brand_assertion?.value ||
-      repOffer.brand_candidate_text ||
-      null
-    const variantOrFlavor = repOffer.contract_v2?.product_facts?.variant_or_flavor || null
-    const eachSizeVal = repOffer.each_size_value != null ? Number(repOffer.each_size_value) : null
-    const eachSizeUnit = repOffer.each_size_unit || null
-    const innerPack = repOffer.inner_pack_count != null ? Number(repOffer.inner_pack_count) : null
-    const saleUnit = repOffer.sale_unit_type || null
-
-    const itemNameComplete = buildItemNameComplete({
-      brandName,
-      titleEn: repOffer.title_en,
-      titleAr: repOffer.title_ar,
-      variantOrFlavor,
-      eachSizeValue: eachSizeVal,
-      eachSizeUnit: eachSizeUnit,
-      innerPackCount: innerPack
-    })
-
-    const slug = candidateKey.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
-    const gtin = input.gtinMap?.[candidateKey] || repOffer.contract_v2?.product_facts?.gtin || null
-
-    // Upsert into public.products
-    const productPayload = {
-      canonical_product_key: candidateKey,
-      item_name_complete: itemNameComplete,
-      brand_name: brandName,
-      brand_id: repOffer.brand_id || null,
-      variant_or_flavor: variantOrFlavor,
-      each_size_value: eachSizeVal,
-      each_size_unit: eachSizeUnit,
-      inner_pack_count: innerPack,
-      sale_unit_type: saleUnit,
-      name_en: repOffer.title_en,
-      name_ar: repOffer.title_ar || null,
-      slug,
-      gtin,
-      verification_status: 'verified',
-      verification_basis: verificationBasis,
-      verified_by: verifiedBy,
-      verified_at: verifiedAt
-    }
-
-    const { data: upsertedProduct, error: upsertErr } = await supabase
-      .from('products')
-      .upsert(productPayload, { onConflict: 'canonical_product_key' })
-      .select('id')
-      .single()
-
-    if (upsertErr) {
-      throw new Error(`Failed to upsert verified product for key ${candidateKey}: ${upsertErr.message}`)
-    }
-
-    const productId = upsertedProduct.id
-    createdProductIds.push(productId)
-
-    // Link matching candidate offers without touching exact_identity_status or contract_v2
-    const matchingOfferIds = matchingOffers.map((o) => o.id)
-    const { error: linkErr } = await supabase
-      .from('offers')
-      .update({
-        product_id: productId,
-        catalog_candidate_key: candidateKey,
-        catalog_match_status: 'verified_linked',
-        catalog_verification_basis: verificationBasis,
-        catalog_verified_by: verifiedBy,
-        catalog_verified_at: verifiedAt
-      })
-      .in('id', matchingOfferIds)
-
-    if (linkErr) {
-      throw new Error(`Failed to link offers to verified product ${productId}: ${linkErr.message}`)
-    }
-
-    totalLinkedOffers += matchingOfferIds.length
-  }
-
-  return {
-    approvedCount: createdProductIds.length,
-    linkedOffersCount: totalLinkedOffers,
-    createdProductIds
-  }
+  void input
+  throw new Error(
+    'RETIRED_LEGACY_DB_WRITER: productCatalogResolutionService.approveCatalogProductCandidates is retired in WPR-007F. Use CatalogPublicationService (WPR v2.0).'
+  )
 }

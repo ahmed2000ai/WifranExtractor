@@ -4,6 +4,11 @@ import * as net from 'net'
 import { getSupabaseAdminClient } from './supabaseAdminClient'
 import { assertNotOfflineUat } from '../config/offlineUatGuard'
 import {
+  isAllowedDisplayImageRightsBasis,
+  isAllowedProductImageRightsBasis,
+  normalizeImageRightsBasis
+} from '../../shared/utils/consumerImagePolicy'
+import {
   ValidatedCsvRow,
   CsvValidationSummary,
   UploadProductImagesInput,
@@ -356,11 +361,11 @@ export async function exportProductsForImageSearch(
   const supabase = getSupabaseAdminClient()
   const includeUnresolved = options?.includeUnresolvedOffers !== false
 
-  // 1. Query Verified Catalog Products (P rows)
+  // 1. Query Active Catalog Products missing an approved primary image (supports WPR candidate & cleared products)
   let prodQuery = supabase
     .from('products')
-    .select('id, name_en, name_ar, item_name_complete, each_size_value, each_size_unit, approved_primary_image_id')
-    .eq('verification_status', 'verified')
+    .select('id, name_en, name_ar, each_size_value, each_size_unit, approved_primary_image_id')
+    .eq('is_active', true)
     .is('approved_primary_image_id', null)
     .order('id', { ascending: true })
 
@@ -378,7 +383,7 @@ export async function exportProductsForImageSearch(
   for (const p of rawProducts) {
     let enDesc = (p.name_en || '').trim()
     if (!enDesc) {
-      enDesc = (p.item_name_complete || `Product ${p.id}`).trim()
+      enDesc = `Product ${p.id}`.trim()
     } else if (p.each_size_value && p.each_size_unit) {
       const sizeNum = String(p.each_size_value)
       if (!enDesc.includes(sizeNum)) {
@@ -420,7 +425,6 @@ export async function exportProductsForImageSearch(
     let offerQuery = supabase
       .from('offers')
       .select('id, source_offer_id, title_en, title_ar, sale_unit_type, each_size_value, each_size_unit, inner_pack_count, status, offer_sources!inner(supermarket_id)')
-      .is('product_id', null)
 
     if (options?.offerIds && options.offerIds.length > 0) {
       offerQuery = offerQuery.in('id', options.offerIds)
@@ -432,9 +436,20 @@ export async function exportProductsForImageSearch(
       offerQuery = offerQuery.ilike('source_offer_id', `${options.sourcePrefix}%`)
     }
 
-    const { data: rawOffers, error: offerErr } = await offerQuery
+    const { data: queriedOffers, error: offerErr } = await offerQuery
     if (offerErr) {
       throw new Error(`Failed to query unresolved offers for image export: ${offerErr.message}`)
+    }
+
+    let rawOffers = queriedOffers || []
+    if (rawOffers.length > 0) {
+      const qIds = rawOffers.map((o) => o.id)
+      const { data: linkedAssocs } = await supabase
+        .from('offer_product_associations')
+        .select('offer_id')
+        .in('offer_id', qIds)
+      const linkedOfferIdSet = new Set((linkedAssocs || []).map((a) => String(a.offer_id)))
+      rawOffers = rawOffers.filter((o) => !linkedOfferIdSet.has(String(o.id)))
     }
 
     if (rawOffers && rawOffers.length > 0) {
@@ -723,7 +738,7 @@ export async function validateProductImageCsvImport(
   const { data: dbProducts, error: prodErr } = rawProductIds.length > 0
     ? await supabase
         .from('products')
-        .select('id, item_name_complete, approved_primary_image_id, verification_status')
+        .select('id, name_en, name_ar, approved_primary_image_id, is_active, moderation_status')
         .in('id', rawProductIds)
     : { data: [], error: null }
 
@@ -731,16 +746,31 @@ export async function validateProductImageCsvImport(
     throw new Error(`Failed to query products for CSV validation: ${prodErr.message}`)
   }
 
-  // Query offers
+  // Query offers via v_consumer_offers / offers + offer_product_associations cleanly without legacy offers.product_id
   const { data: dbOffers, error: offerErr } = rawOfferIds.length > 0
     ? await supabase
         .from('offers')
-        .select('id, title_en, title_ar, sale_unit_type, contract_v2, product_id, status')
+        .select('id, title_en, title_ar, sale_unit_type, status')
         .in('id', rawOfferIds)
     : { data: [], error: null }
 
   if (offerErr) {
     throw new Error(`Failed to query offers for CSV validation: ${offerErr.message}`)
+  }
+
+  const primaryAssocByOfferId = new Map<string, string>()
+  if (rawOfferIds.length > 0) {
+    const { data: assocRows } = await supabase
+      .from('offer_product_associations')
+      .select('offer_id, product_id, is_primary')
+      .in('offer_id', rawOfferIds)
+    if (assocRows) {
+      for (const a of assocRows) {
+        if (a.offer_id && a.product_id != null && (a.is_primary === true || !primaryAssocByOfferId.has(String(a.offer_id)))) {
+          primaryAssocByOfferId.set(String(a.offer_id), String(a.product_id))
+        }
+      }
+    }
   }
 
   const productMap = new Map<string, any>()
@@ -878,16 +908,17 @@ export async function validateProductImageCsvImport(
         continue
       }
 
-      if (dbProduct.verification_status !== 'verified') {
+      const prodModStatus = String(dbProduct.moderation_status ?? dbProduct.verification_status ?? 'clear').toLowerCase()
+      if (dbProduct.is_active === false || prodModStatus === 'rejected') {
         item.status = 'unknown_product'
-        item.issueMessage = `Product '${resolvedId}' is not a verified catalog product.`
+        item.issueMessage = `Product '${resolvedId}' is inactive or rejected and cannot receive consumer images.`
         errCount++
         errors.push(`Row ${rowNum}: ${item.issueMessage}`)
         validatedRows.push(item)
         continue
       }
 
-      item.productName = dbProduct.item_name_complete
+      item.productName = dbProduct.name_en || dbProduct.name_ar || dbProduct.item_name_complete || `Product ${resolvedId}`
       if (dbProduct.approved_primary_image_id) {
         hasImage = true
         alreadyHasImageCount++
@@ -903,9 +934,10 @@ export async function validateProductImageCsvImport(
         continue
       }
 
-      if (dbOffer.product_id) {
+      const linkedPrimaryProductId = primaryAssocByOfferId.get(String(resolvedId)) ?? dbOffer.product_id ?? null
+      if (linkedPrimaryProductId) {
         item.status = 'unknown_product'
-        item.issueMessage = `Offer '${resolvedId}' is linked to a verified catalog product; use P${dbOffer.product_id} instead.`
+        item.issueMessage = `Offer '${resolvedId}' is linked to a catalog product; use P${linkedPrimaryProductId} instead.`
         errCount++
         errors.push(`Row ${rowNum}: ${item.issueMessage}`)
         validatedRows.push(item)
@@ -993,6 +1025,13 @@ export async function uploadApprovedProductImagesToDb(
     )
   }
 
+  const rightsBasis = normalizeImageRightsBasis(input.rightsBasis)
+  if (!rightsBasis || (!isAllowedProductImageRightsBasis(rightsBasis) && !isAllowedDisplayImageRightsBasis(rightsBasis))) {
+    throw new Error(
+      `CONSUMER_IMAGE_POLICY_VIOLATION: Explicit approved rightsBasis is required for consumer image enrichment (received "${rightsBasis || 'missing'}").`
+    )
+  }
+
   const validation = await validateProductImageCsvImport(input.csvContent, { mapFilePath: input.mapFilePath })
   if (!validation.ok) {
     throw new Error(
@@ -1002,7 +1041,22 @@ export async function uploadApprovedProductImagesToDb(
 
   const supabase = getSupabaseAdminClient()
   const reviewedBy = input.reviewedBy || 'operator'
-  const rightsBasis = input.rightsBasis || 'operator_manual_verified'
+  const hasProductTargets = validation.rows.some((r) => r.status !== 'legacy_ignored' && r.targetKind === 'product')
+  const hasDisplayTargets = validation.rows.some(
+    (r) => r.status !== 'legacy_ignored' && r.targetKind !== 'product'
+  )
+  if (
+    (hasProductTargets && !isAllowedProductImageRightsBasis(rightsBasis)) ||
+    (hasDisplayTargets && !isAllowedDisplayImageRightsBasis(rightsBasis)) ||
+    (!hasProductTargets &&
+      !hasDisplayTargets &&
+      !isAllowedProductImageRightsBasis(rightsBasis) &&
+      !isAllowedDisplayImageRightsBasis(rightsBasis))
+  ) {
+    throw new Error(
+      `CONSUMER_IMAGE_POLICY_VIOLATION: Unsupported rightsBasis "${rightsBasis}" for consumer image enrichment.`
+    )
+  }
   const refMap = await loadOfferRefMap(input.mapFilePath)
   let mapModified = false
 

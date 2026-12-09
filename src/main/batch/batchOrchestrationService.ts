@@ -2380,10 +2380,20 @@ export class BatchOrchestrationService {
       (!meta.verified && Boolean(meta.geographicNotice)) ||
       (!meta.verified && detectedCities.length > 1);
 
-    let nextScope = meta.locationScope ?? null;
+    let nextScope: LeafletMetadataScope['locationScope'] =
+      (meta.locationScope as string | null | undefined) === 'regional'
+        ? 'region'
+        : (meta.locationScope ?? null);
     let nextScopeSource: GeographicScopeSource | null = meta.scopeSource ?? null;
     let nextLocationSlug = meta.locationSlug ?? null;
     let nextLocationLabel = meta.locationLabel ?? null;
+
+    if (nextScope === 'national' && nextScopeSource === 'default_national' && hasGeoConflict) {
+      nextScope = null;
+      nextScopeSource = null;
+      nextLocationSlug = null;
+      nextLocationLabel = null;
+    }
 
     if (nextScope) {
       if (options?.isOperatorSave && meta.verified) {
@@ -3062,8 +3072,16 @@ export class BatchOrchestrationService {
           ? recExtra.geographicNotice
           : (leaflet.metadata.geographicNotice ?? null);
 
+      const hasMultiCityConflict =
+        (Array.isArray(mergedDetectedCities) && mergedDetectedCities.length > 1) ||
+        Boolean(mergedGeographicNotice);
       const overrideDefaultGeo =
-        leaflet.metadata.scopeSource === 'default_national' && Boolean(rec.locationScope);
+        leaflet.metadata.scopeSource === 'default_national' &&
+        (Boolean(rec.locationScope) || hasMultiCityConflict);
+      const effectiveDiscoveredScope =
+        overrideDefaultGeo && hasMultiCityConflict && !rec.locationScope
+          ? null
+          : discoveredScope;
       const updatedMeta: LeafletMetadataScope = {
         ...leaflet.metadata,
         supermarketId: leaflet.metadata.supermarketId || resolvedSupermarketId,
@@ -3073,7 +3091,7 @@ export class BatchOrchestrationService {
           ? { retailerPendingCatalogCreation: resolvedPendingCreation }
           : {}),
         leafletTitle: rawTitleCandidate,
-        locationScope: discoveredScope,
+        locationScope: effectiveDiscoveredScope,
         locationSlug: overrideDefaultGeo
           ? (rec.locationSlug || null)
           : (leaflet.metadata.locationSlug || rec.locationSlug || null),
@@ -3084,7 +3102,7 @@ export class BatchOrchestrationService {
           ? (rec.regionId || null)
           : (leaflet.metadata.regionId || rec.regionId || null),
         scopeSource: overrideDefaultGeo
-          ? 'explicit_leaflet_evidence'
+          ? (rec.locationScope ? 'explicit_leaflet_evidence' : null)
           : (leaflet.metadata.scopeSource || (rec.locationScope ? 'explicit_leaflet_evidence' : null)),
         ...(mergedDetectedCities && mergedDetectedCities.length > 0
           ? { detectedCities: mergedDetectedCities }
@@ -5796,6 +5814,21 @@ export class BatchOrchestrationService {
                 locationLabel: resolvedLocationLabel,
                 cityId: resolvedCityId,
                 regionId: resolvedRegionId,
+                applicableCityIds: leaflet.metadata.applicableCityIds ?? null,
+                applicableBranchLabels: leaflet.metadata.applicableBranchLabels ?? null,
+                locationRestrictionText: leaflet.metadata.locationRestrictionText ?? null,
+                loyaltyRequirement:
+                  (canonical as any).promotion?.loyalty_requirement ??
+                  leaflet.metadata.defaultLoyaltyRequirement ??
+                  null,
+                loyaltyProgramName:
+                  (canonical as any).promotion?.loyalty_program_name ??
+                  leaflet.metadata.defaultLoyaltyProgramName ??
+                  null,
+                verifiedNonMemberPrice:
+                  typeof (canonical as any).pricing?.verified_non_member_price === 'number'
+                    ? (canonical as any).pricing.verified_non_member_price
+                    : null,
                 offerStartDate: resolvedStartDate,
                 offerEndDate: resolvedEndDate,
 
@@ -6060,8 +6093,25 @@ export class BatchOrchestrationService {
         batchId: manifest.batchId,
         manifest
       });
+      const hasReusedExtractions = activeLeaflets.some(
+        (l) => Boolean(l.originalBatchId) || (Array.isArray(l.reusedPages) && l.reusedPages.length > 0)
+      );
       if (ledger.entries.length > 0) {
         costSummary = computed;
+      } else if (hasReusedExtractions) {
+        // Reused-extraction session with 0 new Gemini API calls: preserve historical prior-session cost separately from $0.0000 current-session spend
+        costSummary = {
+          ...computed,
+          totalMeasuredCostUsd: 0,
+          priorSessionsCostUsd: legacyTotalCostUsd,
+          latestSessionCostUsd: 0,
+          avgCostPerExtractedOfferUsd: null,
+          avgCostPerCompletedPageUsd: null,
+          measurementNote:
+            legacyTotalCostUsd > 0
+              ? `Reused existing extractions ($0.0000 current-session Gemini API spend; $${legacyTotalCostUsd.toFixed(4)} historical prior-session extraction cost preserved separately).`
+              : computed.measurementNote
+        };
       } else {
         // Preserve legacy cost visibility cleanly for runs/fixtures without a per-request ledger file
         costSummary = {
@@ -6086,7 +6136,7 @@ export class BatchOrchestrationService {
       totalPages: totalTargetPages,
       pagesProcessed,
       totalOffers,
-      totalCostUsd: costSummary && costSummary.totalApiCalls > 0 ? costSummary.totalMeasuredCostUsd : legacyTotalCostUsd
+      totalCostUsd: costSummary ? costSummary.totalMeasuredCostUsd : legacyTotalCostUsd
     };
     manifest.costSummary = costSummary;
 
@@ -6161,12 +6211,18 @@ export class BatchOrchestrationService {
     sourceOfferIdByKey?: Record<string, string>;
     publishedOfferIdByKey?: Record<string, string>;
     productIdByKey?: Record<string, string | null>;
+    resetGeneration?: number | null;
+    catalogEpochId?: string | null;
   }): Promise<BatchManifest | null> {
     const manifest = await this.loadBatchManifest(input.batchId);
     if (!manifest) return null;
 
     const nowIso = new Date().toISOString();
     const publishedSet = new Set(input.publishedBatchOfferKeys);
+    const alreadyPublishedList = Array.isArray(input.alreadyPublishedBatchOfferKeys)
+      ? input.alreadyPublishedBatchOfferKeys
+      : [];
+    const alreadyPublishedSet = new Set(alreadyPublishedList);
     manifest.publishedOffers = { ...(manifest.publishedOffers || {}) };
 
     const metadataVersionByLeaflet = new Map<string, number>();
@@ -6174,21 +6230,37 @@ export class BatchOrchestrationService {
       metadataVersionByLeaflet.set(leaflet.leafletId, leaflet.metadata.metadataVersion ?? 1);
     }
 
-    for (const key of input.publishedBatchOfferKeys) {
+    const markOfferPublished = (key: string, alreadyExisted: boolean) => {
       const parts = key.split(':');
       const leafletId = parts[1];
       const fallbackSourceId = parts.slice(3).join(':');
-      manifest.publishedOffers[key] = {
+      const existingEntry = manifest.publishedOffers?.[key];
+      const keepExistingOp = alreadyExisted && Boolean(existingEntry?.publishOperationId);
+      const isAlreadyPublishedOutsideBatch =
+        alreadyExisted && (!existingEntry?.publishOperationId || Boolean(existingEntry?.alreadyPublishedBeforeOperation));
+      manifest.publishedOffers![key] = {
         state: 'published',
         databaseContext: input.databaseContext,
-        publishOperationId: input.publishOperationId,
-        publishedAt: nowIso,
-        sourceOfferId: input.sourceOfferIdByKey?.[key] || fallbackSourceId,
-        offerId: input.publishedOfferIdByKey?.[key] ?? null,
-        productId: input.productIdByKey?.[key] ?? null,
+        publishOperationId: keepExistingOp ? existingEntry!.publishOperationId! : input.publishOperationId,
+        publishedAt: keepExistingOp && existingEntry?.publishedAt ? existingEntry.publishedAt : nowIso,
+        sourceOfferId: input.sourceOfferIdByKey?.[key] || existingEntry?.sourceOfferId || fallbackSourceId,
+        offerId: input.publishedOfferIdByKey?.[key] ?? existingEntry?.offerId ?? null,
+        productId: input.productIdByKey?.[key] ?? existingEntry?.productId ?? null,
         committedMetadataVersion: metadataVersionByLeaflet.get(leafletId) ?? 1,
-        needsUpdateReview: false
+        needsUpdateReview: false,
+        ...(input.resetGeneration != null ? { resetGeneration: input.resetGeneration } : {}),
+        ...(input.catalogEpochId ? { catalogEpochId: input.catalogEpochId } : {}),
+        ...(isAlreadyPublishedOutsideBatch ? { alreadyPublishedBeforeOperation: true } : {})
       };
+    };
+
+    for (const key of alreadyPublishedList) {
+      if (!publishedSet.has(key)) {
+        markOfferPublished(key, true);
+      }
+    }
+    for (const key of input.publishedBatchOfferKeys) {
+      markOfferPublished(key, false);
     }
 
     // Propagate per-item publicationState onto each leaflet's staged-draft.json (never bulk-marking deferred items)
@@ -6204,7 +6276,7 @@ export class BatchOrchestrationService {
             const pageNum = it.pageNumber || 1;
             const sourceOfferId = it.sourceOfferId || it.id;
             const key = `${input.batchId}:${leaflet.leafletId}:${pageNum}:${sourceOfferId}`;
-            if (publishedSet.has(key)) {
+            if (publishedSet.has(key) || alreadyPublishedSet.has(key)) {
               it.publicationState = manifest.publishedOffers[key];
               mutated = true;
             } else if (!manifest.publishedOffers[key] && it.publicationState?.state !== 'published') {
@@ -6266,7 +6338,7 @@ export class BatchOrchestrationService {
 
     if (manifest.publishedOffers) {
       for (const [key, state] of Object.entries(manifest.publishedOffers)) {
-        if (state?.publishOperationId === input.publishOperationId) {
+        if (state?.publishOperationId === input.publishOperationId && !state.alreadyPublishedBeforeOperation) {
           delete manifest.publishedOffers[key];
           revertedKeys.add(key);
         }
@@ -6289,7 +6361,10 @@ export class BatchOrchestrationService {
         let mutated = false;
         if (Array.isArray(draft.items)) {
           for (const it of draft.items) {
-            if (it.publicationState?.publishOperationId === input.publishOperationId) {
+            if (
+              it.publicationState?.publishOperationId === input.publishOperationId &&
+              !it.publicationState?.alreadyPublishedBeforeOperation
+            ) {
               delete it.publicationState;
               mutated = true;
             }

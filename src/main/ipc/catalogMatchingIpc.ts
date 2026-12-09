@@ -15,6 +15,7 @@ import path from 'path'
 import { ipcMain, BrowserWindow } from 'electron'
 import { sharedBatchOrchestrationService } from '../batch/batchOrchestrationService'
 import { CatalogMatchingOrchestrator } from '../batch/catalogMatchingOrchestrator'
+import { sharedWprBatchExportService } from '../resolution/wprBatchExportService'
 import { CatalogPublicationService } from '../db/catalogPublicationService'
 import { getSupabaseAdminClient } from '../db/supabaseAdminClient'
 import { createGuardedPgClient, getGuardedSupabaseClient, resolveDatabaseConfig, type DatabaseContext } from '../db/databaseEnvironmentResolver'
@@ -377,7 +378,7 @@ export function registerCatalogMatchingIpcHandlers(): void {
         const referenceDateIso =
           targetContext === 'DEVELOPMENT_TEST' && input.allowExpiredForDevTest
             ? null
-            : new Date().toISOString().slice(0, 10)
+            : new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' })
 
         let storageBucketChecker: ((bucket: string) => Promise<boolean>) | undefined = input.storageAdapter?.bucketExists
         if (!storageBucketChecker && !input.pgClient) {
@@ -390,6 +391,27 @@ export function registerCatalogMatchingIpcHandlers(): void {
         }
 
         const ipcBatchDir = path.join(sharedBatchOrchestrationService.getBatchesBaseDir(), input.batchId)
+        const wprSession = fs.existsSync(ipcBatchDir)
+          ? sharedWprBatchExportService.loadSession(ipcBatchDir)
+          : null
+        if (wprSession && !input.preflightOnly) {
+          if (
+            !wprSession.completenessGate.canContinueToPublication ||
+            wprSession.completenessGate.idSetCoverageVerified === false
+          ) {
+            throw new Error(
+              `WPR_COMPLETENESS_GATE_BLOCKED: Cannot publish while resolution batches or offers remain outstanding (${wprSession.completenessGate.blockingReasons.join(', ')}).`
+            )
+          }
+        }
+        if (
+          (wprSession?.isolatedOfflineTestOnly || (manifest as any)?.wprIsolatedOfflineTestOnly) &&
+          (targetContext === 'PRODUCTION_UI' || !input.allowIsolatedTestDb)
+        ) {
+          throw new Error(
+            `WPR_OFFLINE_TEST_PUBLISH_BLOCKED: Isolated offline test resolution session cannot enter ${targetContext} publication.`
+          )
+        }
         const ipcAttemptJournalPath = fs.existsSync(ipcBatchDir)
           ? path.join(ipcBatchDir, 'publication-attempt-journal.json')
           : null
@@ -518,7 +540,8 @@ export function registerCatalogMatchingIpcHandlers(): void {
         if (
           result.success &&
           result.publishOperationId &&
-          (result.publishedBatchOfferKeys?.length || 0) > 0
+          ((result.publishedBatchOfferKeys?.length || 0) > 0 ||
+            (result.alreadyPublishedBatchOfferKeys?.length || 0) > 0)
         ) {
           await sharedBatchOrchestrationService.recordSelectivePublicationOutcome({
             batchId: input.batchId,
@@ -531,7 +554,9 @@ export function registerCatalogMatchingIpcHandlers(): void {
             updatedOffersCount: result.updatedOffersCount || 0,
             sourceOfferIdByKey: result.sourceOfferIdByKey,
             publishedOfferIdByKey: result.publishedOfferIdByKey,
-            productIdByKey: result.productIdByKey
+            productIdByKey: result.productIdByKey,
+            resetGeneration: result.resetGeneration ?? null,
+            catalogEpochId: result.catalogEpochId ?? null
           })
         }
 

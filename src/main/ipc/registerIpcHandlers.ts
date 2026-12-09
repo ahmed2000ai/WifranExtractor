@@ -24,6 +24,7 @@ import { registerProductEnrichmentIpcHandlers } from './productEnrichmentIpc'
 import { registerLeafletMetadataIpc } from './leafletMetadataIpc'
 import { registerBatchExtractionIpcHandlers } from './batchExtractionIpc'
 import { registerCatalogMatchingIpcHandlers } from './catalogMatchingIpc'
+import { registerProductResolutionIpcHandlers } from './productResolutionIpc'
 
 export function registerIpcHandlers(): void {
   ipcMain.handle('app:getVersion', () => {
@@ -77,4 +78,5 @@ export function registerIpcHandlers(): void {
   registerLeafletMetadataIpc()
   registerBatchExtractionIpcHandlers()
   registerCatalogMatchingIpcHandlers()
+  registerProductResolutionIpcHandlers()
 }

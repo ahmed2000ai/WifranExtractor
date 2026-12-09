@@ -951,6 +951,11 @@ async function checkUndoConflictsAndDependencies(params: {
   const revertingProductImageIds = new Set(
     params.mutations.filter((m) => m.tableName === 'product_images' && m.mutationType === 'insert').map((m) => m.recordPk)
   )
+  const revertingOfferAssocIds = new Set(
+    params.mutations
+      .filter((m) => m.tableName === 'offer_product_associations' && m.mutationType === 'insert')
+      .map((m) => m.recordPk)
+  )
   const revertingBrandAliasIds = new Set(
     params.mutations
       .filter((m) => m.tableName === 'brand_aliases' && m.mutationType === 'insert' && !m.reusedExisting)
@@ -968,6 +973,7 @@ async function checkUndoConflictsAndDependencies(params: {
     'product_aliases',
     'product_images',
     'offer_display_images',
+    'offer_product_associations',
     'offer_sources',
     'brands',
     'brand_aliases'
@@ -1006,7 +1012,7 @@ async function checkUndoConflictsAndDependencies(params: {
 
   // Verify post-state integrity and external references for every mutated row (REV-07, REV-08, era-aware)
   for (const m of params.mutations) {
-    if (!['offers', 'products', 'product_aliases', 'product_images', 'offer_display_images', 'offer_sources', 'brands', 'brand_aliases'].includes(m.tableName)) {
+    if (!['offers', 'products', 'product_aliases', 'product_images', 'offer_display_images', 'offer_product_associations', 'offer_sources', 'brands', 'brand_aliases'].includes(m.tableName)) {
       continue
     }
     if (m.reusedExisting) continue
@@ -1129,32 +1135,35 @@ async function checkUndoConflictsAndDependencies(params: {
 
     if (m.tableName === 'products' && m.mutationType === 'insert' && deletingProductIds.has(m.recordPk)) {
       const prodNum = Number(m.recordPk)
-      const extOffers = await params.client.query<{ id: string }>(
-        `SELECT id::text FROM public.offers WHERE product_id = $1`,
-        [prodNum]
-      )
-      // An existing offer temporarily linked to `prodNum` by THIS same operation (later sequence_no)
-      // will be restored to its pre_state product_id before this product DELETE executes in reverse sequence order.
-      const unownedOffer = extOffers.rows.find((r) => {
-        if (revertingOfferIds.has(r.id)) return false
-        const sameOpOfferUpdatesAfterInsert = params.mutations
-          .filter(
-            (om) =>
-              om.tableName === 'offers' &&
-              om.mutationType === 'update' &&
-              om.recordPk === r.id &&
-              om.sequenceNo > m.sequenceNo
-          )
-          .sort((a, b) => a.sequenceNo - b.sequenceNo)
-        if (sameOpOfferUpdatesAfterInsert.length === 0) return true
-        const earliestAfterInsert = sameOpOfferUpdatesAfterInsert[0]
-        const revertedProdId = earliestAfterInsert.preState?.product_id
-        return revertedProdId != null && Number(revertedProdId) === prodNum
-      })
-      if (unownedOffer) {
-        blockedReasons.push(
-          `PRODUCT_REFERENCED_EXTERNALLY: Created product ${m.recordPk} is referenced by offer ${unownedOffer.id} outside this operation.`
+      const offerHasProdIdCol = !tableColsMap.get('offers') || tableColsMap.get('offers')!.has('product_id')
+      if (offerHasProdIdCol) {
+        const extOffers = await params.client.query<{ id: string }>(
+          `SELECT id::text FROM public.offers WHERE product_id = $1`,
+          [prodNum]
         )
+        // An existing offer temporarily linked to `prodNum` by THIS same operation (later sequence_no)
+        // will be restored to its pre_state product_id before this product DELETE executes in reverse sequence order.
+        const unownedOffer = extOffers.rows.find((r) => {
+          if (revertingOfferIds.has(r.id)) return false
+          const sameOpOfferUpdatesAfterInsert = params.mutations
+            .filter(
+              (om) =>
+                om.tableName === 'offers' &&
+                om.mutationType === 'update' &&
+                om.recordPk === r.id &&
+                om.sequenceNo > m.sequenceNo
+            )
+            .sort((a, b) => a.sequenceNo - b.sequenceNo)
+          if (sameOpOfferUpdatesAfterInsert.length === 0) return true
+          const earliestAfterInsert = sameOpOfferUpdatesAfterInsert[0]
+          const revertedProdId = earliestAfterInsert.preState?.product_id
+          return revertedProdId != null && Number(revertedProdId) === prodNum
+        })
+        if (unownedOffer) {
+          blockedReasons.push(
+            `PRODUCT_REFERENCED_EXTERNALLY: Created product ${m.recordPk} is referenced by offer ${unownedOffer.id} outside this operation.`
+          )
+        }
       }
 
       const extAliases = await params.client.query<{ id: string }>(
@@ -1180,6 +1189,19 @@ async function checkUndoConflictsAndDependencies(params: {
           `PRODUCT_IMAGE_DEPENDENCY: Created product ${m.recordPk} has external product_images record ${unownedImage.id}.`
         )
       }
+
+      if ((tableColsMap.get('offer_product_associations')?.size || 0) > 0) {
+        const extAssocs = await params.client.query<{ id: string }>(
+          `SELECT id::text AS id FROM public.offer_product_associations WHERE product_id = $1`,
+          [prodNum]
+        )
+        const unownedAssoc = extAssocs.rows.find((r) => !revertingOfferAssocIds.has(r.id))
+        if (unownedAssoc) {
+          blockedReasons.push(
+            `PRODUCT_ASSOCIATION_DEPENDENCY: Created product ${m.recordPk} has external offer_product_associations record ${unownedAssoc.id}.`
+          )
+        }
+      }
     }
 
     if (m.tableName === 'brands' && m.mutationType === 'insert' && deletingBrandIds.has(m.recordPk)) {
@@ -1188,10 +1210,18 @@ async function checkUndoConflictsAndDependencies(params: {
         [m.recordPk]
       )
       const unrelatedBrandProduct = extBrandProducts.rows.find((r) => !deletingProductIds.has(r.id))
-      const extBrandOffers = await params.client.query<{ id: string }>(
-        `SELECT id::text AS id FROM public.offers WHERE brand_id = $1`,
-        [m.recordPk]
-      )
+      const offerColsSet = tableColsMap.get('offers')
+      const brandOfferCol = offerColsSet?.has('exception_brand_id')
+        ? 'exception_brand_id'
+        : !offerColsSet || offerColsSet.has('brand_id')
+          ? 'brand_id'
+          : null
+      const extBrandOffers = brandOfferCol
+        ? await params.client.query<{ id: string }>(
+            `SELECT id::text AS id FROM public.offers WHERE ${brandOfferCol} = $1`,
+            [m.recordPk]
+          )
+        : { rows: [] as Array<{ id: string }> }
       const unrelatedBrandOffer = extBrandOffers.rows.find((r) => !revertingOfferIds.has(r.id))
       let unrelatedBrandAliasId: string | null = null
       if ((tableColsMap.get('brand_aliases')?.size || 0) > 0) {
@@ -1254,6 +1284,8 @@ async function applyMutationReversal(
       await client.query(`DELETE FROM public.product_images WHERE id = $1`, [m.recordPk])
     } else if (m.tableName === 'offer_display_images') {
       await client.query(`DELETE FROM public.offer_display_images WHERE id = $1`, [m.recordPk])
+    } else if (m.tableName === 'offer_product_associations') {
+      await client.query(`DELETE FROM public.offer_product_associations WHERE id = $1`, [m.recordPk])
     } else if (m.tableName === 'offer_status_history') {
       await client.query(`DELETE FROM public.offer_status_history WHERE id = $1`, [m.recordPk])
     } else if (m.tableName === 'offer_revision_snapshots') {
@@ -1327,12 +1359,23 @@ async function applyMutationReversal(
         `SELECT count(*)::text AS c FROM public.products WHERE brand_id = $1`,
         [m.recordPk]
       )
-      const refOfferRes = await client.query<{ c: string }>(
-        `SELECT count(*)::text AS c FROM public.offers WHERE brand_id = $1`,
-        [m.recordPk]
-      )
+      const offerColsSet = tableColsMap?.get('offers')
+      const brandOfferCol = offerColsSet?.has('exception_brand_id')
+        ? 'exception_brand_id'
+        : !offerColsSet || offerColsSet.has('brand_id')
+        ? 'brand_id'
+        : null
+      let refOfferCount = 0
+      if (brandOfferCol) {
+        const refOfferRes = await client.query<{ c: string }>(
+          `SELECT count(*)::text AS c FROM public.offers WHERE ${brandOfferCol} = $1`,
+          [m.recordPk]
+        )
+        refOfferCount = parseInt(refOfferRes.rows[0]?.c || '0', 10)
+      }
       let refAliasCount = 0
-      const hasBrandAliasesTbl = !tableColsMap || (tableColsMap.get('brand_aliases')?.size || 0) > 0
+      const brandAliasCols = tableColsMap?.get('brand_aliases')
+      const hasBrandAliasesTbl = !brandAliasCols || brandAliasCols.size > 0
       if (hasBrandAliasesTbl) {
         const regCheck = await client.query<{ reg: string | null }>(
           `SELECT to_regclass('public.brand_aliases')::text AS reg`
@@ -1347,7 +1390,7 @@ async function applyMutationReversal(
       }
       if (
         parseInt(refProdRes.rows[0]?.c || '0', 10) === 0 &&
-        parseInt(refOfferRes.rows[0]?.c || '0', 10) === 0 &&
+        refOfferCount === 0 &&
         refAliasCount === 0
       ) {
         await client.query(`DELETE FROM public.brands WHERE id = $1`, [m.recordPk])
@@ -1469,6 +1512,21 @@ async function applyMutationReversal(
       `UPDATE public.${m.tableName} SET ${setClauses.join(', ')} WHERE id = $1`,
       paramsArr
     )
+    return
+  }
+
+  if (m.mutationType === 'delete' && m.preState && m.tableName === 'offer_product_associations') {
+    const pre = m.preState
+    const liveCols = tableColsMap?.get('offer_product_associations') || new Set<string>(Object.keys(pre))
+    const cols = Object.keys(pre).filter((c) => liveCols.has(c))
+    if (cols.length > 0) {
+      const vals = cols.map((c) => pre[c])
+      const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ')
+      await client.query(
+        `INSERT INTO public.offer_product_associations (${cols.join(', ')}) VALUES (${placeholders}) ON CONFLICT (id) DO NOTHING`,
+        vals
+      )
+    }
   }
 }
 
@@ -1696,7 +1754,9 @@ export async function undoLastPublish(params: {
       'products',
       'product_images',
       'offer_display_images',
-      'offer_sources'
+      'offer_product_associations',
+      'offer_sources',
+      'brand_aliases'
     ])
     await params.client.query(`SET LOCAL wifran.historical_undo_restore = 'true'`)
     const reverseMutations = [...details.mutations].sort((a, b) => b.sequenceNo - a.sequenceNo)

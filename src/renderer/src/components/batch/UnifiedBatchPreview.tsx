@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 import { ProductMatchingReview } from './ProductMatchingReview';
 import { CatalogMatchingWorkspace } from './CatalogMatchingWorkspace';
+import { ProductResolutionWorkspace } from './ProductResolutionWorkspace';
 import { BatchWorkflowStepper } from './BatchWorkflowStepper';
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard';
 import {
@@ -24,6 +25,7 @@ import type {
   UnifiedBatchSummary
 } from '../../../../shared/types/batchExtraction';
 import type { MatchingRunManifest } from '../../../../shared/types/catalogMatching';
+import type { WprResolutionSessionState } from '../../../../shared/types/productResolutionV2';
 
 interface RefItem {
   id: string;
@@ -60,6 +62,7 @@ export function UnifiedBatchPreview({
   const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<UnifiedBatchSummary | null>(null);
   const [matchingManifest, setMatchingManifest] = useState<MatchingRunManifest | null>(null);
+  const [wprSession, setWprSession] = useState<WprResolutionSessionState | null>(null);
   const [offers, setOffers] = useState<UnifiedBatchOffer[]>([]);
   const [selectedOffer, setSelectedOffer] = useState<UnifiedBatchOffer | null>(null);
   const [viewMode, setViewMode] = useState<'offers' | 'matching'>(initialStep === 4 ? 'matching' : 'offers');
@@ -745,7 +748,7 @@ export function UnifiedBatchPreview({
     setLoading(true);
     setError(null);
     try {
-      const [sum, items, mManifest] = await Promise.all([
+      const [sum, items, mManifest, wSession] = await Promise.all([
         window.wifranExtractor.batch.getSummary(batchId),
         window.wifranExtractor.batch.getUnifiedOffers({
           batchId,
@@ -753,11 +756,15 @@ export function UnifiedBatchPreview({
         }),
         window.wifranExtractor.matching?.getStatus
           ? window.wifranExtractor.matching.getStatus(batchId)
+          : Promise.resolve(null),
+        window.wifranExtractor.productResolution?.getSession
+          ? window.wifranExtractor.productResolution.getSession(batchId)
           : Promise.resolve(null)
       ]);
       setSummary(sum);
       setOffers(items);
       setMatchingManifest(mManifest);
+      setWprSession(wSession);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -929,7 +936,14 @@ export function UnifiedBatchPreview({
     );
   }
 
+  const wprGateBlocked = Boolean(
+    window.wifranExtractor?.productResolution &&
+      (!wprSession || !wprSession.completenessGate.canContinueToPublication) &&
+      !matchingManifest
+  ) || Boolean(wprSession && !wprSession.completenessGate.canContinueToPublication);
+
   const handleAuthorizeStep3Publish = () => {
+    if (wprGateBlocked) return;
     const readyOfferKeys = offers
       .filter((o) => {
         const tri = triageSummary.byOfferKey[o.batchOfferKey];
@@ -969,7 +983,7 @@ export function UnifiedBatchPreview({
         currentStep={3}
         onStepClick={(step) => {
           if (step <= 2) onBack();
-          if (step >= 4) handleSwitchToMatching();
+          if (step >= 4 && !wprGateBlocked) handleSwitchToMatching();
         }}
       />
 
@@ -999,8 +1013,12 @@ export function UnifiedBatchPreview({
                 <button
                   type="button"
                   onClick={handleAuthorizeStep3Publish}
-                  disabled={triageSummary.readyToPublishCount === 0}
-                  title="Authorizes preflight and publication for the displayed Ready offers on this target. Newly detected invalid offers are automatically excluded and retained."
+                  disabled={triageSummary.readyToPublishCount === 0 || wprGateBlocked}
+                  title={
+                    wprGateBlocked
+                      ? 'Complete all Product Resolver v2.0 batch imports & reconciliation before publishing.'
+                      : 'Authorizes preflight and publication for the displayed Ready offers on this target. Newly detected invalid offers are automatically excluded and retained.'
+                  }
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold rounded-lg shadow transition-all flex items-center gap-1.5"
                 >
                   🚀 Publish {triageSummary.readyToPublishCount} Ready Offers to {targetLabel}
@@ -1487,12 +1505,28 @@ export function UnifiedBatchPreview({
         />
       )}
 
-      {/* Step 3B — Automatic Product Matching & Catalog Reconciliation Workspace */}
+      {/* Step 3B — Product Resolver v2.0 Multi-Batch Export & JSON Import */}
+      {window.wifranExtractor?.productResolution && (
+        <ProductResolutionWorkspace
+          batchId={batchId}
+          offers={offers}
+          targetDatabaseContext={targetDatabaseContext}
+          externalSession={wprSession}
+          hasLegacyManifest={Boolean(matchingManifest && !(matchingManifest as any)?.wprSessionId)}
+          onSessionUpdated={setWprSession}
+          onManifestUpdated={setMatchingManifest}
+          onBatchUpdated={loadData}
+          onContinueToPublication={handleAuthorizeStep3Publish}
+        />
+      )}
+
+      {/* Step 3C — Catalog Reconciliation Proposals & Operator Overrides */}
       <CatalogMatchingWorkspace
         batchId={batchId}
         offers={offers}
         targetDatabaseContext={targetDatabaseContext}
         externalManifest={matchingManifest}
+        hideLegacyMatchingControls={Boolean(wprSession)}
         onManifestUpdated={setMatchingManifest}
         onBatchUpdated={loadData}
         onInspectOffer={openOfferInspector}

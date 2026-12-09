@@ -182,7 +182,7 @@ export function evaluateHistoricalLeafletDateStatus(input: {
     input.publicationReferenceDateIso &&
     isValidCalendarDateIso(input.publicationReferenceDateIso)
       ? String(input.publicationReferenceDateIso).trim()
-      : new Date().toISOString().slice(0, 10);
+      : new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Riyadh' });
 
   const start = input.offerStartDate ? String(input.offerStartDate).trim() : '';
   const end = input.offerEndDate ? String(input.offerEndDate).trim() : '';
