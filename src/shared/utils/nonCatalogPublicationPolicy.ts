@@ -6,7 +6,10 @@ import {
   TemporaryProductGroup
 } from '../types/catalogMatching'
 import { UnifiedBatchOffer } from '../types/batchExtraction'
-import { detectItemDomainFromTitle, normalizeArabicNumerals } from './priceAndUnitNormalizer'
+import {
+  detectItemDomainFromTitle,
+  expandSharedTrailingUnitLists
+} from './priceAndUnitNormalizer'
 import { validateOfferQuantityConsistency } from './quantityConsistency'
 import {
   computeAuthoritativeUnitPricing,
@@ -68,6 +71,7 @@ const CONFLICT_FLAG_PATTERNS = [
   /PRICE_CONFLICT/i,
   /PRICE_ROLE_AMBIGUOUS/i,
   /COMPOUND_SHARED_CAPTION_CONFLICT/i,
+  /UNSPLIT_MULTI_PRICE_COMPOUND_OFFER/i,
   /MISSING_CRITICAL_IDENTITY_ATTRIBUTES/i,
   /V3_PARENT_OFFER_QUARANTINED/i,
   /UNIT_CONFLICT/i,
@@ -420,7 +424,7 @@ function toBaseValue(value: number, unitRaw: string): { dimension: 'mass' | 'vol
 
 function extractDistinctMeasurements(text?: string | null): ExtractedMeasure[] {
   if (!text) return []
-  const normalized = normalizeArabicNumerals(text)
+  const normalized = expandSharedTrailingUnitLists(text)
   const found: ExtractedMeasure[] = []
   WEIGHT_VOLUME_REGEX.lastIndex = 0
   let match: RegExpExecArray | null
@@ -443,6 +447,124 @@ function extractDistinctMeasurements(text?: string | null): ExtractedMeasure[] {
   }
 
   return found
+}
+
+export function detectUnsplitMultiPriceCompoundOffer(params: {
+  offer: Partial<UnifiedBatchOffer> & Record<string, any>
+  proposal?: MatchingProposal | null
+}): string | null {
+  const { offer, proposal } = params
+  const canonical = offer.canonical as Record<string, any> | undefined
+  const subItems = canonical?.reconciled_v3?.sub_items
+  if (!Array.isArray(subItems) || subItems.length < 2) return null
+
+  const rawPromo =
+    offer.promoPrice !== null && offer.promoPrice !== undefined
+      ? offer.promoPrice
+      : (offer as any).priceAfter !== null && (offer as any).priceAfter !== undefined
+        ? (offer as any).priceAfter
+        : null
+  const promoPrice = rawPromo !== null ? Number(rawPromo) : NaN
+  if (!Number.isFinite(promoPrice) || promoPrice <= 0) return null
+
+  const pricedSubs = subItems.filter(
+    (s: any) =>
+      typeof s?.independent_promo_price === 'number' &&
+      Number.isFinite(s.independent_promo_price) &&
+      s.independent_promo_price > 0
+  )
+  const distinctSubPrices = Array.from(
+    new Set(pricedSubs.map((s: any) => Number(s.independent_promo_price).toFixed(2)))
+  )
+  if (distinctSubPrices.length < 2) return null
+
+  const wprResolution = (proposal as any)?.wprResolution as
+    | {
+        scope?: string
+        memberLinks?: Array<{
+          sub?: string | null
+          subItemRef?: string | null
+          subItemTitleEn?: string | null
+          subItemPrice?: number | null
+        }>
+      }
+    | undefined
+
+  const subByRef = new Map<string, any>()
+  for (const s of subItems) {
+    const ref = String(s?.sub_item_ref ?? s?.ref ?? '').trim()
+    if (ref) subByRef.set(ref, s)
+  }
+
+  if (wprResolution && Array.isArray(wprResolution.memberLinks) && wprResolution.memberLinks.length > 0) {
+    const mismatchedLinks: string[] = []
+    const linkedDistinctPrices = new Set<string>()
+    for (const link of wprResolution.memberLinks) {
+      const ref = String(link?.sub ?? link?.subItemRef ?? '').trim()
+      const matchedSub = ref ? subByRef.get(ref) : null
+      const candidatePrice =
+        typeof matchedSub?.independent_promo_price === 'number' && Number.isFinite(matchedSub.independent_promo_price) && matchedSub.independent_promo_price > 0
+          ? matchedSub.independent_promo_price
+          : typeof link?.subItemPrice === 'number' && Number.isFinite(link.subItemPrice) && link.subItemPrice > 0
+            ? link.subItemPrice
+            : null
+      if (candidatePrice !== null) {
+        linkedDistinctPrices.add(candidatePrice.toFixed(2))
+        if (Math.abs(candidatePrice - promoPrice) > 0.01) {
+          mismatchedLinks.push(`${link.subItemTitleEn || matchedSub?.name_en || ref || 'member'} (SAR ${candidatePrice})`)
+        }
+      }
+    }
+    if (mismatchedLinks.length > 0 || linkedDistinctPrices.size >= 2) {
+      return `Compound offer links independently priced member(s) [${mismatchedLinks.join(', ') || Array.from(linkedDistinctPrices).join(', ')} SAR] conflicting with parent promo price SAR ${promoPrice}.`
+    }
+    if (
+      wprResolution.memberLinks.length === 1 &&
+      linkedDistinctPrices.size === 1 &&
+      Math.abs(Number(Array.from(linkedDistinctPrices)[0]) - promoPrice) <= 0.01
+    ) {
+      return null
+    }
+  }
+
+  // Fallback when no proposal/memberLinks are available (or assortment links lack resolved member refs)
+  const isDecomposedChild =
+    offer.decomposedChildIndex != null ||
+    Boolean((offer as any).parentSourceOfferId && offer.sourceOfferId && offer.sourceOfferId !== (offer as any).parentSourceOfferId)
+  if (!isDecomposedChild) {
+    const assortmentRaw = String(
+      offer.assortment_status ?? canonical?.reconciled_v3?.assortment?.status ?? canonical?.assortment?.status ?? ''
+    ).toLowerCase()
+    const v3RetMode = String((offer as any).v3RetentionMode ?? canonical?.parent_offer_retention_mode ?? '').toLowerCase()
+    const hasAssortSignals =
+      assortmentRaw === 'explicit_assortment' ||
+      assortmentRaw === 'unsplit_assortment' ||
+      assortmentRaw === 'multiple_variants' ||
+      assortmentRaw === 'visual_multiple_variants' ||
+      assortmentRaw === 'assorted' ||
+      v3RetMode === 'unsplit_non_catalog_candidate' ||
+      v3RetMode === 'unsplit_assortment'
+    if (hasAssortSignals) {
+      return `Unsplit compound offer has ${distinctSubPrices.length} distinct independent prices (${distinctSubPrices.join(', ')} SAR) under one parent price SAR ${promoPrice}.`
+    }
+
+    // Also catch mismatched single-SKU mappings (e.g. parent 22.99 mapped to sub_item 2.75kg priced at 60.99)
+    const offerTitleEnLower = String(offer.titleEn || '').trim().toLowerCase()
+    const offerEachVal = typeof offer.each_size_value === 'number' ? offer.each_size_value : null
+    const matchingSubBySpec = subItems.find((s: any) => {
+      const sNameEn = String(s?.name_en || '').trim().toLowerCase()
+      const sPrice = typeof s?.independent_promo_price === 'number' ? s.independent_promo_price : null
+      if (!sNameEn || sPrice == null || !Number.isFinite(sPrice) || sPrice <= 0) return false
+      const nameMatch = offerTitleEnLower && sNameEn === offerTitleEnLower
+      const sizeMatch = offerEachVal == null || s?.size_value == null || Math.abs(Number(s.size_value) - offerEachVal) < 0.05
+      return nameMatch && sizeMatch
+    })
+    if (matchingSubBySpec && Math.abs(Number(matchingSubBySpec.independent_promo_price) - promoPrice) > 0.01) {
+      return `Linked item "${matchingSubBySpec.name_en}" has independent price SAR ${matchingSubBySpec.independent_promo_price} contrasting with offer price SAR ${promoPrice}.`
+    }
+  }
+
+  return null
 }
 
 export function assessOfferQuantitySemanticsConflict(
@@ -828,12 +950,45 @@ export function assessOfferPublicationOutcome(params: {
     correctionReasons.push(`Location scope '${scope || 'missing'}' does not match cityId/regionId metadata.`)
   }
 
-  if (Array.isArray(offer.blockingErrors) && offer.blockingErrors.length > 0) {
+  const nonBlockingAssortBlockMsgRx = /assortment variants|single-SKU|INCOMPLETE_VISIBLE_ASSORTMENT/i
+  const effectiveBlockingErrors = (Array.isArray(offer.blockingErrors) ? offer.blockingErrors : []).filter(
+    (msg) => !nonBlockingAssortBlockMsgRx.test(String(msg))
+  )
+  if (effectiveBlockingErrors.length > 0) {
     quarantineReasons.push('EXPLICIT_BLOCKING_ERRORS')
-    correctionReasons.push(`Blocking extraction errors: ${offer.blockingErrors.join('; ')}`)
+    correctionReasons.push(`Blocking extraction errors: ${effectiveBlockingErrors.join('; ')}`)
   }
 
-  if (v3RetentionMode === 'quarantined_do_not_publish' && !quarantineReasons.includes('V3_PARENT_OFFER_QUARANTINED')) {
+  const compoundPriceConflictMsg = detectUnsplitMultiPriceCompoundOffer({ offer, proposal })
+  if (compoundPriceConflictMsg) {
+    quarantineReasons.push('UNSPLIT_MULTI_PRICE_COMPOUND_OFFER')
+    correctionReasons.push(compoundPriceConflictMsg)
+  }
+
+  const isWorResolvedOffer =
+    offer.recoveryOverlayAction === 'keep' ||
+    offer.recoveryOverlayAction === 'correct' ||
+    offer.recoveryOverlayAction === 'split' ||
+    offer.recoveryOverlayAction === 'operator_approved'
+
+  const rawSignalsSansAssortOnly = [
+    ...(isWorResolvedOffer ? [] : knownConflictFlags),
+    ...((Array.isArray(offer.conflictCodes) ? offer.conflictCodes : []) as string[]),
+    ...(isWorResolvedOffer
+      ? []
+      : ((Array.isArray(canonical?.quality?.reason_codes) ? canonical.quality.reason_codes : []) as string[]))
+  ].filter(
+    (c) =>
+      c !== 'INCOMPLETE_VISIBLE_ASSORTMENT' &&
+      c !== 'MULTIPLE_PRODUCT_VARIANTS_DETECTED' &&
+      c !== 'WEIGHT_RANGE_UNPAIRED'
+  )
+
+  if (
+    v3RetentionMode === 'quarantined_do_not_publish' &&
+    effectiveBlockingErrors.length > 0 &&
+    !quarantineReasons.includes('V3_PARENT_OFFER_QUARANTINED')
+  ) {
     quarantineReasons.push('V3_PARENT_OFFER_QUARANTINED')
     correctionReasons.push('V3 parent card is marked quarantined_do_not_publish and cannot enter consumer publication.')
   }
@@ -844,13 +999,23 @@ export function assessOfferPublicationOutcome(params: {
     Number.isFinite(offer.promoPrice) &&
     offer.promoPrice > 0
   const filteredOfferWarnings = (Array.isArray(offer.warnings) ? offer.warnings : []).filter(
-    (w) => !(hasValidTitleAndPriceForWarningPrune && /MISSING_CRITICAL_IDENTITY_ATTRIBUTES/i.test(String(w)))
+    (w) => {
+      const ws = String(w)
+      if (hasValidTitleAndPriceForWarningPrune && /MISSING_CRITICAL_IDENTITY_ATTRIBUTES/i.test(ws)) return false
+      if (ws === 'INCOMPLETE_VISIBLE_ASSORTMENT') return false
+      if (
+        (ws === 'EN_AR_WEIGHT_VOLUME_CONFLICT' || ws === 'EN_AR_PACK_COUNT_CONFLICT') &&
+        !(Array.isArray(offer.conflictCodes) && offer.conflictCodes.includes(ws))
+      ) {
+        return false
+      }
+      return true
+    }
   )
   const allSignalStrings = [
-    ...knownConflictFlags,
+    ...rawSignalsSansAssortOnly,
     ...filteredOfferWarnings,
-    ...(Array.isArray(offer.blockingErrors) ? offer.blockingErrors : []),
-    ...(Array.isArray(canonical?.quality?.reason_codes) ? canonical.quality.reason_codes : [])
+    ...effectiveBlockingErrors
   ]
   for (const flag of allSignalStrings) {
     if (CONFLICT_FLAG_PATTERNS.some((rx) => rx.test(String(flag)))) {
@@ -966,9 +1131,6 @@ export function assessOfferPublicationOutcome(params: {
   const priceRoleConfidence = priceTerms.price_role_confidence ?? null
   const priceBasis = priceTerms.price_basis ?? null
   const loyaltyRequired = Boolean(priceTerms.loyalty_required)
-  const loyaltyProgramName = priceTerms.loyalty_program_name
-    ? String(priceTerms.loyalty_program_name).trim()
-    : null
   const checkoutMultibuyQty =
     offer.promo_condition_quantity != null
       ? Number(offer.promo_condition_quantity)
@@ -978,8 +1140,9 @@ export function assessOfferPublicationOutcome(params: {
   const isAmbiguousPriceRole =
     priceRoleConfidence === 'low' ||
     priceBasis === 'unknown' ||
-    knownConflictFlags.includes('PRICE_ROLE_AMBIGUOUS') ||
-    knownConflictFlags.includes('COMPOUND_TIER_INCOMPLETE')
+    (!isWorResolvedOffer &&
+      (knownConflictFlags.includes('PRICE_ROLE_AMBIGUOUS') ||
+        knownConflictFlags.includes('COMPOUND_TIER_INCOMPLETE')))
   if (isAmbiguousPriceRole && !quarantineReasons.includes('PRICE_ROLE_AMBIGUOUS')) {
     quarantineReasons.push('PRICE_ROLE_AMBIGUOUS')
     correctionReasons.push(
@@ -987,19 +1150,18 @@ export function assessOfferPublicationOutcome(params: {
     )
   }
 
-  const isConditionalPrice =
-    Boolean(priceTerms.is_conditional_price) ||
-    loyaltyRequired ||
+  // Loyalty eligibility is explicitly out of scope for MVP; treat advertised prices unconditionally
+  // with respect to loyalty membership badges/requirements while enforcing multibuy checkout terms.
+  const isCheckoutMultibuyConditional =
     priceBasis === 'buy_n' ||
     priceBasis === 'buy_x_get_y_checkout' ||
     (checkoutMultibuyQty != null && Number.isFinite(checkoutMultibuyQty) && checkoutMultibuyQty >= 2)
+  const isConditionalPrice =
+    isCheckoutMultibuyConditional ||
+    (Boolean(priceTerms.is_conditional_price) && !loyaltyRequired)
   const hasExplicitConditionRepresentation =
-    (loyaltyRequired &&
-      (Boolean(loyaltyProgramName) ||
-        Boolean(offer.promoNotes && String(offer.promoNotes).trim()) ||
-        Boolean(priceTerms.explicit_condition_verified))) ||
-    (!loyaltyRequired &&
-      checkoutMultibuyQty != null &&
+    !isCheckoutMultibuyConditional ||
+    (checkoutMultibuyQty != null &&
       Number.isFinite(checkoutMultibuyQty) &&
       checkoutMultibuyQty >= 2)
   if (isConditionalPrice && !isAmbiguousPriceRole) {
@@ -1423,7 +1585,6 @@ export function assessOfferPublicationOutcome(params: {
     quarantineReasons.length === 0
 
   const isAutoApprovedAssortment =
-    v3RetentionMode !== 'unsplit_non_catalog_candidate' &&
     !hasUnresolvedPackagingOrFlavorAmbiguity &&
     !hasProposalBrandConflict &&
     (category === 'unsplit_assortment' || isExplicitAssortment) &&
@@ -1467,7 +1628,9 @@ export function assessOfferPublicationOutcome(params: {
     perUnitPricing
   }, {
     parentOfferRetentionMode: v3RetentionMode,
-    conflictCodes: knownConflictFlags,
+    conflictCodes: isWorResolvedOffer
+      ? ((Array.isArray(offer.conflictCodes) ? offer.conflictCodes : []) as readonly string[])
+      : knownConflictFlags,
     currency: 'SAR'
   })
 }
@@ -1485,11 +1648,15 @@ export function enforceV3PublicationQuarantineInvariant(
     currency?: string | null
   }
 ): OfferPublicationAssessment {
-  const hasFactualConflict = (context?.conflictCodes || []).some((flag) =>
+  const filteredContextConflicts = (context?.conflictCodes || []).filter(
+    (flag) => String(flag) !== 'INCOMPLETE_VISIBLE_ASSORTMENT'
+  )
+  const hasFactualConflict = filteredContextConflicts.some((flag) =>
     CONFLICT_FLAG_PATTERNS.some((rx) => rx.test(String(flag)))
   )
   const mustQuarantine =
-    context?.parentOfferRetentionMode === 'quarantined_do_not_publish' ||
+    (context?.parentOfferRetentionMode === 'quarantined_do_not_publish' &&
+      (assessment.quarantineReasons.length > 0 || hasFactualConflict)) ||
     assessment.quarantineReasons.length > 0 ||
     hasFactualConflict
 
@@ -1498,10 +1665,14 @@ export function enforceV3PublicationQuarantineInvariant(
   }
 
   const reasons = [...assessment.quarantineReasons]
-  if (context?.parentOfferRetentionMode === 'quarantined_do_not_publish' && !reasons.includes('V3_PARENT_OFFER_QUARANTINED')) {
+  if (
+    context?.parentOfferRetentionMode === 'quarantined_do_not_publish' &&
+    reasons.length > 0 &&
+    !reasons.includes('V3_PARENT_OFFER_QUARANTINED')
+  ) {
     reasons.push('V3_PARENT_OFFER_QUARANTINED')
   }
-  for (const flag of context?.conflictCodes || []) {
+  for (const flag of filteredContextConflicts) {
     if (CONFLICT_FLAG_PATTERNS.some((rx) => rx.test(String(flag))) && !reasons.includes(String(flag))) {
       reasons.push(String(flag))
     }

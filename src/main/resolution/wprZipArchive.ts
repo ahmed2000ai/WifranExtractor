@@ -111,6 +111,79 @@ export function buildZipBuffer(entries: ZipEntryInput[], mtime: Date = new Date(
   return Buffer.concat([...localChunks, centralDirBuf, eocd])
 }
 
+/**
+ * Pure Node.js PKZIP reader matching buildZipBuffer.
+ * Validates entry paths against traversal and verifies CRC32 checksums.
+ */
+export function readZipBuffer(zipBuffer: Buffer): Map<string, Buffer> {
+  if (!Buffer.isBuffer(zipBuffer) || zipBuffer.length < 22) {
+    throw new Error('INVALID_ZIP: Archive too small.')
+  }
+
+  let eocdOffset = -1
+  const minOffset = Math.max(0, zipBuffer.length - 65557)
+  for (let i = zipBuffer.length - 22; i >= minOffset; i--) {
+    if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i
+      break
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('INVALID_ZIP: End of central directory not found.')
+  }
+
+  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10)
+  const centralDirOffset = zipBuffer.readUInt32LE(eocdOffset + 16)
+  const out = new Map<string, Buffer>()
+  let cursor = centralDirOffset
+
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (cursor + 46 > eocdOffset || zipBuffer.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error(`INVALID_ZIP: Corrupt central directory header at index ${idx}.`)
+    }
+    const method = zipBuffer.readUInt16LE(cursor + 10)
+    const expectedCrc = zipBuffer.readUInt32LE(cursor + 16)
+    const compSize = zipBuffer.readUInt32LE(cursor + 20)
+    const uncompSize = zipBuffer.readUInt32LE(cursor + 24)
+    const nameLen = zipBuffer.readUInt16LE(cursor + 28)
+    const extraLen = zipBuffer.readUInt16LE(cursor + 30)
+    const commentLen = zipBuffer.readUInt16LE(cursor + 32)
+    const localHeaderOffset = zipBuffer.readUInt32LE(cursor + 42)
+    const rawName = zipBuffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8')
+    cursor += 46 + nameLen + extraLen + commentLen
+
+    if (localHeaderOffset + 30 > zipBuffer.length || zipBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error(`INVALID_ZIP: Corrupt local header for "${rawName}".`)
+    }
+    const localNameLen = zipBuffer.readUInt16LE(localHeaderOffset + 26)
+    const localExtraLen = zipBuffer.readUInt16LE(localHeaderOffset + 28)
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
+    const compData = zipBuffer.subarray(dataStart, dataStart + compSize)
+
+    let inflated: Buffer
+    if (method === 0) {
+      inflated = Buffer.from(compData)
+    } else if (method === 8) {
+      inflated = zlib.inflateRawSync(compData)
+    } else {
+      throw new Error(`UNSUPPORTED_ZIP_METHOD: Unsupported compression method ${method} for "${rawName}".`)
+    }
+
+    if (inflated.length !== uncompSize) {
+      throw new Error(`INVALID_ZIP: Size mismatch for "${rawName}".`)
+    }
+    const actualCrc = (zlib as any).crc32 ? (zlib as any).crc32(inflated) >>> 0 : crc32Fallback(inflated)
+    if (actualCrc !== expectedCrc) {
+      throw new Error(`INVALID_ZIP_CRC: CRC32 mismatch for "${rawName}".`)
+    }
+
+    const cleanName = sanitizeZipEntryName(rawName)
+    out.set(cleanName, inflated)
+  }
+
+  return out
+}
+
 let crcTable: Uint32Array | null = null
 function crc32Fallback(buf: Buffer): number {
   if (!crcTable) {

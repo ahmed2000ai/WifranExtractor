@@ -3,8 +3,12 @@ import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 import { ProductMatchingReview } from './ProductMatchingReview';
 import { CatalogMatchingWorkspace } from './CatalogMatchingWorkspace';
 import { ProductResolutionWorkspace } from './ProductResolutionWorkspace';
+import { OfferRecoveryWorkspace } from './OfferRecoveryWorkspace';
+import { ExceptionReviewQueue } from './ExceptionReviewQueue';
 import { BatchWorkflowStepper } from './BatchWorkflowStepper';
+import { AuthoritativeBatchSummary } from './AuthoritativeBatchSummary';
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard';
+import type { WorRecoveryOverlayState } from '../../../../shared/types/offerRecoveryV1';
 import {
   isLeafletMetadataAccepted,
   summarizeBatchReviewTriage
@@ -91,8 +95,9 @@ export function UnifiedBatchPreview({
     setViewMode('offers');
     onStepChange?.(3);
   };
-  const [reviewSection, setReviewSection] = useState<'offers' | 'grouped'>('offers');
-  const [triageFilter, setTriageFilter] = useState<'all' | OfferEligibilityStatus>('all');
+  const [reviewSection, setReviewSection] = useState<'offers' | 'exceptions' | 'grouped'>('offers');
+  const [triageFilter, setTriageFilter] = useState<'all' | OfferEligibilityStatus | 'excluded'>('all');
+  const [worOverlay, setWorOverlay] = useState<WorRecoveryOverlayState | null>(null);
   const [bulkApproving, setBulkApproving] = useState(false);
   const [bulkApproveFeedback, setBulkApproveFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
   const [savingConsumerImage, setSavingConsumerImage] = useState(false);
@@ -871,7 +876,7 @@ export function UnifiedBatchPreview({
   };
 
   const filteredOffers = useMemo(() => {
-    let result = offers;
+    let result = offers.filter((o) => !o.supersededByRecoverySplit);
     if (selectedLeafletId !== 'all') {
       result = result.filter((o) => o.leafletId === selectedLeafletId);
     }
@@ -890,9 +895,22 @@ export function UnifiedBatchPreview({
       result = result.filter((o) => o.status === selectedStatus);
     }
     if (triageFilter !== 'all') {
-      result = result.filter(
-        (o) => triageSummary.byOfferKey[o.batchOfferKey]?.eligibilityStatus === triageFilter
-      );
+      result = result.filter((o) => {
+        const tri = triageSummary.byOfferKey[o.batchOfferKey];
+        const prop = matchingManifest?.proposals?.[o.batchOfferKey] as any;
+        const isWprNonItem = Boolean(
+          prop?.wprResolution?.status === 'non_item' || prop?.wprResolution?.autoExcludedNonItem
+        );
+        const isExcluded = Boolean(o.recoveryExcluded || o.supersededDuplicate || (!tri?.isPublished && isWprNonItem));
+        if (triageFilter === 'excluded') return isExcluded;
+        if (triageFilter === 'deferred') {
+          return tri?.eligibilityStatus === 'deferred' && !isExcluded && !o.supersededByRecoverySplit;
+        }
+        if (triageFilter === 'needs_review') {
+          return tri?.eligibilityStatus === 'needs_review' || tri?.eligibilityStatus === 'blocked';
+        }
+        return tri?.eligibilityStatus === triageFilter;
+      });
     }
     if (searchQuery.trim().length > 0) {
       const q = searchQuery.trim().toLowerCase();
@@ -906,7 +924,40 @@ export function UnifiedBatchPreview({
       );
     }
     return result;
-  }, [offers, selectedLeafletId, selectedRetailer, selectedPageFilter, selectedStatus, triageFilter, triageSummary, searchQuery]);
+  }, [offers, selectedLeafletId, selectedRetailer, selectedPageFilter, selectedStatus, triageFilter, triageSummary, matchingManifest, searchQuery]);
+
+  const exceptionItems = useMemo(() => {
+    return offers
+      .filter((o) => !o.supersededByRecoverySplit && !o.recoveryExcluded && !o.recoveryDeferred)
+      .map((offer) => ({
+        offer,
+        triage: triageSummary.byOfferKey[offer.batchOfferKey]
+      }))
+      .filter(
+        ({ offer, triage }) =>
+          Boolean(triage) &&
+          !triage.isPublished &&
+          (triage.category === 'needs_review' ||
+            (!offer.recoveryOverlayAction && triage.category === 'blocked'))
+      );
+  }, [offers, triageSummary]);
+
+  const handleApplyExceptionAction = async (params: {
+    batchOfferKey: string;
+    action: 'approve' | 'correct' | 'defer' | 'discard';
+    patch?: Record<string, any>;
+  }) => {
+    const api = window.wifranExtractor?.offerRecovery;
+    if (!api) return;
+    const res = await api.applyOperatorAction({
+      batchId,
+      batchOfferKey: params.batchOfferKey,
+      action: params.action,
+      patch: params.patch
+    });
+    if (res?.overlay) setWorOverlay(res.overlay);
+    await loadData();
+  };
 
   const getStatusBadge = (status: string) => {
     switch (status) {
@@ -1456,53 +1507,29 @@ export function UnifiedBatchPreview({
         </div>
       )}
 
-      {/* Consolidated Batch Summary Banner */}
+      {/* Authoritative Single Batch Summary */}
       {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-7 gap-3">
-          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-            <span className="text-[11px] text-slate-400">Leaflets / Retailers</span>
-            <p className="text-base font-bold text-white mt-0.5">
-              {summary.leaflets.length} / {summary.supermarketsRepresented.length}
-            </p>
-          </div>
-          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-            <span className="text-[11px] text-slate-400">Pages / Offers</span>
-            <p className="text-base font-bold text-amber-400 mt-0.5">
-              {summary.totals.pagesProcessed}/{summary.totals.totalPages}p · {offers.length}
-            </p>
-          </div>
-          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-            <span className="text-[11px] text-slate-400">Catalog / Provisional</span>
-            <p className="text-base font-bold text-emerald-400 mt-0.5">
-              {matchingManifest?.totals.proposedExistingCount ?? summary.matchingSummary?.existingMatchesCount ?? 0} / {matchingManifest?.totals.proposedTemporaryCount ?? summary.matchingSummary?.temporaryGroupsCount ?? 0}
-            </p>
-          </div>
-          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-            <span className="text-[11px] text-slate-400">Ready / Needs Review</span>
-            <p className="text-base font-bold text-indigo-300 mt-0.5">
-              {triageSummary.readyCount} / <span className="text-amber-300">{triageSummary.needsReviewCount}</span>
-            </p>
-          </div>
-          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-            <span className="text-[11px] text-slate-400">Auto-Deferred</span>
-            <p className="text-base font-bold text-slate-300 mt-0.5">{triageSummary.deferredCount}</p>
-          </div>
-          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-            <span className="text-[11px] text-slate-400">Blocked / Quarantined</span>
-            <p className="text-base font-bold text-rose-400 mt-0.5">{triageSummary.blockedCount}</p>
-          </div>
-          <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-            <span className="text-[11px] text-slate-400">Actual API Cost</span>
-            <p className="text-base font-bold text-cyan-400 mt-0.5">${summary.totals.totalCostUsd.toFixed(4)}</p>
-          </div>
-        </div>
+        <AuthoritativeBatchSummary summary={triageSummary} testId="step3-authoritative-summary" />
       )}
 
-      {summary?.costSummary && (
-        <ExtractionCostSummaryCard
-          costSummary={summary.costSummary}
-          batchStatus={summary.status}
-        />
+      {/* Collapsed Advanced Costs & Technical Metrics */}
+      {summary && (
+        <details open={false} className="bg-slate-950/60 border border-slate-800 rounded-xl p-3 text-xs">
+          <summary className="cursor-pointer select-none font-semibold text-slate-300 flex flex-wrap items-center justify-between gap-2">
+            <span>📊 Advanced: Extraction Costs, Leaflet Counts &amp; Technical Diagnostics</span>
+            <span className="font-mono text-[11px] text-cyan-300">
+              {summary.leaflets.length} Leaflets · {summary.totals.pagesProcessed}/{summary.totals.totalPages}p · API Cost ${summary.totals.totalCostUsd.toFixed(4)}
+            </span>
+          </summary>
+          <div className="mt-3 space-y-3">
+            {summary.costSummary && (
+              <ExtractionCostSummaryCard
+                costSummary={summary.costSummary}
+                batchStatus={summary.status}
+              />
+            )}
+          </div>
+        </details>
       )}
 
       {/* Step 3B — Product Resolver v2.0 Multi-Batch Export & JSON Import */}
@@ -1519,6 +1546,16 @@ export function UnifiedBatchPreview({
           onContinueToPublication={handleAuthorizeStep3Publish}
         />
       )}
+
+      {/* Step 3B.5 — Wifran Offer Recovery v1.0 (WOR) Export / Import */}
+      <OfferRecoveryWorkspace
+        batchId={batchId}
+        recoveryPendingCount={triageSummary.recoveryPendingCount}
+        excludedCount={triageSummary.excludedCount}
+        targetDatabaseContext={targetDatabaseContext}
+        onOverlayUpdated={setWorOverlay}
+        onBatchUpdated={loadData}
+      />
 
       {/* Step 3C — Catalog Reconciliation Proposals & Operator Overrides */}
       <CatalogMatchingWorkspace
@@ -1543,7 +1580,16 @@ export function UnifiedBatchPreview({
                 reviewSection === 'offers' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
-              📋 Offers &amp; Exceptions ({offers.length})
+              📋 Offers ({triageSummary.resultingOffersCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setReviewSection('exceptions')}
+              className={`px-3 py-1 rounded-md font-semibold ${
+                reviewSection === 'exceptions' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              🔧 Exceptions ({exceptionItems.length})
             </button>
             <button
               type="button"
@@ -1556,19 +1602,21 @@ export function UnifiedBatchPreview({
             </button>
           </div>
 
-          {(['all', 'ready', 'needs_review', 'blocked', 'deferred', 'published'] as const).map((cat) => {
+          {(['all', 'ready', 'needs_review', 'promotion_only', 'deferred', 'excluded', 'published'] as const).map((cat) => {
             const count =
               cat === 'all'
-                ? offers.length
+                ? triageSummary.resultingOffersCount
                 : cat === 'ready'
                   ? triageSummary.readyCount
                   : cat === 'needs_review'
-                    ? triageSummary.needsReviewCount
-                    : cat === 'blocked'
-                      ? triageSummary.blockedCount
+                    ? triageSummary.needsReviewCount + triageSummary.blockedCount
+                    : cat === 'promotion_only'
+                      ? triageSummary.promotionOnlyCount
                       : cat === 'deferred'
-                        ? triageSummary.deferredCount
-                        : triageSummary.publishedCount;
+                        ? triageSummary.postponedDeferredCount
+                        : cat === 'excluded'
+                          ? triageSummary.excludedCount
+                          : triageSummary.publishedCount;
             const label =
               cat === 'all'
                 ? 'All'
@@ -1576,11 +1624,13 @@ export function UnifiedBatchPreview({
                   ? '✓ Ready'
                   : cat === 'needs_review'
                     ? '⚠ Needs Review'
-                    : cat === 'blocked'
-                      ? '⛔ Blocked'
+                    : cat === 'promotion_only'
+                      ? '🏷 Promotion Only'
                       : cat === 'deferred'
                         ? '💤 Deferred'
-                        : '🚀 Published';
+                        : cat === 'excluded'
+                          ? '🚫 Excluded / Dup'
+                          : '🚀 Published';
             return (
               <button
                 key={cat}
@@ -1660,7 +1710,14 @@ export function UnifiedBatchPreview({
         </div>
       )}
 
-      {reviewSection === 'grouped' ? (
+      {reviewSection === 'exceptions' ? (
+        <ExceptionReviewQueue
+          exceptions={exceptionItems}
+          overlay={worOverlay}
+          getLocalImageUrl={getLocalImageUrl}
+          onApplyAction={handleApplyExceptionAction}
+        />
+      ) : reviewSection === 'grouped' ? (
         <div className="space-y-4">
           {groupedView.verifiedGroups.length === 0 &&
           groupedView.provisionalGroups.length === 0 &&
@@ -1769,7 +1826,7 @@ export function UnifiedBatchPreview({
               {groupedView.unresolvedRows.length > 0 && (
                 <div className="space-y-2">
                   <h3 className="text-xs font-bold text-amber-300 uppercase tracking-wider">
-                    Unresolved / Quarantined Exceptions ({groupedView.unresolvedRows.length})
+                    Exception Review Items ({groupedView.unresolvedRows.length})
                   </h3>
                   {groupedView.unresolvedRows.map(({ offer: uo, proposal }) => (
                     <div

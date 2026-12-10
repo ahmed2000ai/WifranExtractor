@@ -77,7 +77,8 @@ export type ReviewTriageCategory =
   | 'ready'
   | 'needs_review'
   | 'blocked'
-  | 'deferred';
+  | 'deferred'
+  | 'promotion_only';
 
 export type OfferEligibilityStatus =
   | ReviewTriageCategory
@@ -531,6 +532,29 @@ export interface UnifiedBatchOffer {
   lastValidatedAt?: string | null;
   validationOrigin?: 'extraction' | 'operator_revalidate' | null;
 
+  // WOR 1.0 Recovery Overlay & Operator Exception Disposition
+  recoveryOverlayAction?: import('./offerRecoveryV1').WorAction | 'operator_approved' | 'operator_deferred' | 'operator_discarded' | null;
+  recoveryOverlayReason?: string | null;
+  recoveryReviewQuestion?: string | null;
+  recoveryParentBatchOfferKey?: string | null;
+  recoverySourceParts?: string[] | null;
+  recoveryExcluded?: boolean;
+  recoveryDeferred?: boolean;
+  recoverySuppressUnitPrice?: boolean;
+  supersededByRecoverySplit?: boolean;
+
+  // WPR-009E-R3: Promotion-only disposition & deterministic lowest-price duplicate suppression
+  promotionOnly?: boolean;
+  promotionOnlyKind?: 'percentage_only_promotion' | 'undefined_basket_promotion' | null;
+  promotionOnlyReason?: string | null;
+  supersededDuplicate?: {
+    retainedBatchOfferKey: string;
+    retainedSourceOfferId: string;
+    retainedPrice: number;
+    supersededPrice: number;
+    reason: string;
+  } | null;
+
   // State & quality
   status: OfferPublicationStatus;
   confidence: 'high' | 'medium' | 'low';
@@ -549,6 +573,7 @@ export interface BatchFilterOptions {
   status?: OfferPublicationStatus | 'all';
   category?: string;
   searchQuery?: string;
+  skipWorOverlay?: boolean;
 }
 
 export interface UnifiedBatchSummary {

@@ -12,7 +12,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, statSync } from 'fs'
-import { basename, join } from 'path'
+import { basename, dirname, join } from 'path'
 import { createHash } from 'crypto'
 import { SupabaseClient } from '@supabase/supabase-js'
 import {
@@ -38,6 +38,7 @@ import {
 import { UnifiedBatchOffer } from '../../shared/types/batchExtraction'
 import { BrandGroupingService, BrandGroup, DeduplicatedIdentityItem } from '../db/brandGroupingService'
 import { VerifiedMatchCacheService } from '../db/verifiedMatchCacheService'
+import { mergeWorRecoveryIntoManifest } from '../resolution/worRecoveryImportService'
 import { GeminiMatchingService, classifyMatchingError } from '../ocr/geminiMatchingService'
 import { getModelPricing, calculateGeminiCost } from '../ocr/geminiPricingTable'
 import {
@@ -194,6 +195,17 @@ export class CatalogMatchingOrchestrator {
       console.warn(`[CatalogMatching] Failed to load manifest for batch ${batchId}`, err)
       return null
     }
+  }
+
+  /**
+   * Read-only merged view of the persisted catalog matching manifest overlaid with
+   * approved WPR/WOR v1.0 recovery proposals and temporary catalog definitions.
+   * Never mutates matching-proposals.json or wpr-v2 artifacts.
+   */
+  public loadEffectiveManifestForRead(batchId: string): MatchingRunManifest | null {
+    const manifest = this.loadManifest(batchId)
+    if (!manifest) return null
+    return mergeWorRecoveryIntoManifest(dirname(this.getMatchingDir(batchId)), manifest)
   }
 
   /**

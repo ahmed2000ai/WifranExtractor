@@ -2,7 +2,7 @@ import crypto from 'crypto'
 import path from 'path'
 import { getSupabaseAdminClient } from './supabaseAdminClient'
 import { MASTER_SUPERMARKETS, MASTER_REGIONS, MASTER_CITIES } from './referenceDataService'
-import { assertNotOfflineUat } from '../config/offlineUatGuard'
+import { assertNotOfflineUat, isOfflineUatMode } from '../config/offlineUatGuard'
 import {
   normalizeEntityText,
   stripSupermarketNoiseWords,
@@ -285,15 +285,31 @@ export async function resolveOrCreateSupermarket(
   const nameEn = synonymMatch?.name_en || (isArabicInput ? titleCase(canonicalSlug.replace(/-/g, ' ')) : titleCase(input))
   const nameAr = synonymMatch?.name_ar || (isArabicInput ? input : nameEn)
 
+  const isTestOrOffline =
+    process.env.NODE_ENV === 'test' ||
+    process.env.VITEST === 'true' ||
+    Boolean(process.env.VITEST_WORKER_ID) ||
+    isOfflineUatMode()
+
   // 2. Query DB supermarkets
   let dbRecords: any[] = []
-  try {
-    const { data, error } = await supabase.from('supermarkets').select('id, name_en, name_ar, slug')
-    if (!error && Array.isArray(data)) {
-      dbRecords = data
+  if (!isTestOrOffline || options?.supabaseClient) {
+    try {
+      const { data, error } = await supabase.from('supermarkets').select('id, name_en, name_ar, slug')
+      if (error) {
+        if (!options?.supabaseClient) {
+          throw new Error(`REFERENCE_LOAD_FAILED(supermarkets): ${error.message}`)
+        }
+        console.warn('[supermarketResolution] Failed to fetch supermarkets from DB:', error.message)
+      } else if (Array.isArray(data)) {
+        dbRecords = data
+      }
+    } catch (err) {
+      if (!options?.supabaseClient) {
+        throw err
+      }
+      console.warn('[supermarketResolution] Failed to fetch supermarkets from DB:', err)
     }
-  } catch (err) {
-    console.warn('[supermarketResolution] Failed to fetch supermarkets from DB:', err)
   }
 
   // 3. Search DB records for existing match
@@ -330,32 +346,28 @@ export async function resolveOrCreateSupermarket(
     }
   }
 
-  // 4. Check MASTER_SUPERMARKETS constants
-  const masterMatch = MASTER_SUPERMARKETS.find((m) => {
-    if (targetSlug && m.slug === targetSlug) return true
-    if (m.slug === normInput || m.slug === strippedInput) return true
-    const normEn = normalizeEntityText(m.name_en || '')
-    const strippedEn = stripSupermarketNoiseWords(m.name_en || '')
-    if (normEn === normInput || normEn === strippedInput || strippedEn === strippedInput) return true
-    const normAr = normalizeEntityText(m.name_ar || '')
-    const strippedAr = stripSupermarketNoiseWords(m.name_ar || '')
-    if (normAr === normInput || normAr === strippedInput || strippedAr === strippedInput) return true
-    return false
-  })
+  // 4. Isolated test / explicit offline fixture lookup ONLY (never write MASTER_* to live DB)
+  if (isTestOrOffline) {
+    const masterMatch = MASTER_SUPERMARKETS.find((m) => {
+      if (targetSlug && m.slug === targetSlug) return true
+      if (m.slug === normInput || m.slug === strippedInput) return true
+      const normEn = normalizeEntityText(m.name_en || '')
+      const strippedEn = stripSupermarketNoiseWords(m.name_en || '')
+      if (normEn === normInput || normEn === strippedInput || strippedEn === strippedInput) return true
+      const normAr = normalizeEntityText(m.name_ar || '')
+      const strippedAr = stripSupermarketNoiseWords(m.name_ar || '')
+      if (normAr === normInput || normAr === strippedInput || strippedAr === strippedInput) return true
+      return false
+    })
 
-  if (masterMatch) {
-    // Try to seed into DB if missing
-    try {
-      await supabase.from('supermarkets').upsert([masterMatch], { onConflict: 'slug' })
-    } catch {
-      // ignore
-    }
-    return {
-      id: masterMatch.id,
-      slug: masterMatch.slug || canonicalSlug,
-      name_en: masterMatch.name_en || nameEn,
-      name_ar: masterMatch.name_ar || nameAr,
-      isNew: false
+    if (masterMatch) {
+      return {
+        id: masterMatch.id,
+        slug: masterMatch.slug || canonicalSlug,
+        name_en: masterMatch.name_en || nameEn,
+        name_ar: masterMatch.name_ar || nameAr,
+        isNew: false
+      }
     }
   }
 
@@ -430,15 +442,31 @@ export async function resolveOrCreateRegion(
   const nameEn = synonymMatch?.name_en || (isArabicInput ? titleCase(canonicalSlug.replace(/-/g, ' ')) : titleCase(input))
   const nameAr = synonymMatch?.name_ar || (isArabicInput ? input : nameEn)
 
+  const isTestOrOffline =
+    process.env.NODE_ENV === 'test' ||
+    process.env.VITEST === 'true' ||
+    Boolean(process.env.VITEST_WORKER_ID) ||
+    isOfflineUatMode()
+
   // 2. Query DB regions
   let dbRecords: any[] = []
-  try {
-    const { data, error } = await supabase.from('regions').select('id, name_en, name_ar, slug')
-    if (!error && Array.isArray(data)) {
-      dbRecords = data
+  if (!isTestOrOffline || options?.supabaseClient) {
+    try {
+      const { data, error } = await supabase.from('regions').select('id, name_en, name_ar, slug')
+      if (error) {
+        if (!options?.supabaseClient) {
+          throw new Error(`REFERENCE_LOAD_FAILED(regions): ${error.message}`)
+        }
+        console.warn('[regionResolution] Failed to fetch regions from DB:', error.message)
+      } else if (Array.isArray(data)) {
+        dbRecords = data
+      }
+    } catch (err) {
+      if (!options?.supabaseClient) {
+        throw err
+      }
+      console.warn('[regionResolution] Failed to fetch regions from DB:', err)
     }
-  } catch (err) {
-    console.warn('[regionResolution] Failed to fetch regions from DB:', err)
   }
 
   // 3. Search DB records for existing match
@@ -475,56 +503,51 @@ export async function resolveOrCreateRegion(
     }
   }
 
-  // 4. Check MASTER_REGIONS and MASTER_CITIES
-  const masterRegionMatch = MASTER_REGIONS.find((m) => {
-    if (targetSlug && m.slug === targetSlug) return true
-    if (m.slug === normInput || m.slug === strippedInput) return true
-    const normEn = normalizeEntityText(m.name_en || '')
-    const strippedEn = stripRegionNoiseWords(m.name_en || '')
-    if (normEn === normInput || normEn === strippedInput || strippedEn === strippedInput) return true
-    const normAr = normalizeEntityText(m.name_ar || '')
-    const strippedAr = stripRegionNoiseWords(m.name_ar || '')
-    if (normAr === normInput || normAr === strippedInput || strippedAr === strippedInput) return true
-    return false
-  })
+  // 4. Isolated test / explicit offline fixture lookup ONLY (never write MASTER_* to live DB)
+  if (isTestOrOffline) {
+    const masterRegionMatch = MASTER_REGIONS.find((m) => {
+      if (targetSlug && m.slug === targetSlug) return true
+      if (m.slug === normInput || m.slug === strippedInput) return true
+      const normEn = normalizeEntityText(m.name_en || '')
+      const strippedEn = stripRegionNoiseWords(m.name_en || '')
+      if (normEn === normInput || normEn === strippedInput || strippedEn === strippedInput) return true
+      const normAr = normalizeEntityText(m.name_ar || '')
+      const strippedAr = stripRegionNoiseWords(m.name_ar || '')
+      if (normAr === normInput || normAr === strippedInput || strippedAr === strippedInput) return true
+      return false
+    })
 
-  if (masterRegionMatch) {
-    try {
-      await supabase.from('regions').upsert([masterRegionMatch], { onConflict: 'slug' })
-    } catch {
-      // ignore
+    if (masterRegionMatch) {
+      return {
+        id: masterRegionMatch.id,
+        slug: masterRegionMatch.slug || 'region',
+        name_en: masterRegionMatch.name_en || nameEn,
+        name_ar: masterRegionMatch.name_ar || nameAr,
+        isNew: false
+      }
     }
-    return {
-      id: masterRegionMatch.id,
-      slug: masterRegionMatch.slug || 'region',
-      name_en: masterRegionMatch.name_en || nameEn,
-      name_ar: masterRegionMatch.name_ar || nameAr,
-      isNew: false
-    }
-  }
 
-  // Check MASTER_CITIES (e.g. if city name was passed like Jeddah or Riyadh)
-  const masterCityMatch = MASTER_CITIES.find((c) => {
-    if (targetSlug && c.slug === targetSlug) return true
-    if (c.slug === normInput || c.slug === strippedInput) return true
-    const normEn = normalizeEntityText(c.name_en || '')
-    const strippedEn = stripRegionNoiseWords(c.name_en || '')
-    if (normEn === normInput || normEn === strippedInput || strippedEn === strippedInput) return true
-    const normAr = normalizeEntityText(c.name_ar || '')
-    const strippedAr = stripRegionNoiseWords(c.name_ar || '')
-    if (normAr === normInput || normAr === strippedInput || strippedAr === strippedInput) return true
-    return false
-  })
+    const masterCityMatch = MASTER_CITIES.find((c) => {
+      if (targetSlug && c.slug === targetSlug) return true
+      if (c.slug === normInput || c.slug === strippedInput) return true
+      const normEn = normalizeEntityText(c.name_en || '')
+      const strippedEn = stripRegionNoiseWords(c.name_en || '')
+      if (normEn === normInput || normEn === strippedInput || strippedEn === strippedInput) return true
+      const normAr = normalizeEntityText(c.name_ar || '')
+      const strippedAr = stripRegionNoiseWords(c.name_ar || '')
+      if (normAr === normInput || normAr === strippedInput || strippedAr === strippedInput) return true
+      return false
+    })
 
-  if (masterCityMatch) {
-    // If city has parent region_id in MASTER_REGIONS
-    const parentRegion = MASTER_REGIONS.find((r) => r.id === masterCityMatch.region_id)
-    return {
-      id: masterCityMatch.id,
-      slug: masterCityMatch.slug || 'city',
-      name_en: parentRegion?.name_en || masterCityMatch.name_en || nameEn,
-      name_ar: parentRegion?.name_ar || masterCityMatch.name_ar || nameAr,
-      isNew: false
+    if (masterCityMatch) {
+      const parentRegion = MASTER_REGIONS.find((r) => r.id === masterCityMatch.region_id)
+      return {
+        id: masterCityMatch.id,
+        slug: masterCityMatch.slug || 'city',
+        name_en: parentRegion?.name_en || masterCityMatch.name_en || nameEn,
+        name_ar: parentRegion?.name_ar || masterCityMatch.name_ar || nameAr,
+        isNew: false
+      }
     }
   }
 

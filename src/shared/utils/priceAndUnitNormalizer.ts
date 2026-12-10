@@ -123,15 +123,34 @@ export function normalizePriceValue(raw: string | number | null | undefined): nu
 export function normalizeArabicNumerals(str: string): string {
   if (!str) return '';
   const arabicDigits = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+  const extendedArabicDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
   let res = str;
   for (let i = 0; i < 10; i++) {
     res = res.replaceAll(arabicDigits[i], String(i));
+    res = res.replaceAll(extendedArabicDigits[i], String(i));
   }
   // Replace Arabic decimal separators (e.g. "٢,٢٥" or "1٫5" or "1,5" between digits) with "."
   res = res.replace(/(\d)[,،٫](\d)/g, '$1.$2');
   // Normalize multiplication symbols (×, ✕, ✖, ⨯, *) to "x"
   res = res.replace(/[\u00d7\u2715\u2716\u2a2f\u2a09\u274c*]/g, 'x');
   return res;
+}
+
+/**
+ * Expands shared trailing unit lists separated by `/`, `\`, or `+` (e.g. "30/32/36.5g" or "٢٫٩ + ١٫٦ لتر")
+ * into discrete per-number unit tokens while preserving explicit standalone "+ N Free" badges.
+ */
+export function expandSharedTrailingUnitLists(str?: string | null): string {
+  if (!str) return '';
+  return normalizeArabicNumerals(String(str)).replace(
+    /(^|[\s(,])(\d+(?:\.\d+)?(?:\s*[\/\\+]\s*\d+(?:\.\d+)?)+)\s*(kg|kilo|kilograms?|g|gm?s?|gram(?:s)?|ml|mls|milliliters?|millilitres?|l|lt|ltr|liters?|litres?|كيلوجرام|كيلوغرام|كجم|كج|كيلو|جرام|غرام|جم|غ|ملل|مليلتر|مل|لتر|ليتر)(?=$|[\s,.)+*\]-]|(?![a-zA-Z\u0600-\u06FF]))/gi,
+    (_full, prefix: string, nums: string, unit: string) =>
+      prefix +
+      nums
+        .split(/\s*[\/\\+]\s*/)
+        .map((n) => `${n.trim()} ${unit}`)
+        .join(' ')
+  );
 }
 
 /**

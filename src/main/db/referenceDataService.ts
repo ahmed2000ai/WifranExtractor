@@ -9,7 +9,6 @@ import type {
   UnitReference,
   ReferenceDataBundle
 } from '../../shared/types/referenceData'
-import { error as logError, info as logInfo } from '../logging/logger'
 import { isOfflineUatMode } from '../config/offlineUatGuard'
 
 // =========================================================================
@@ -163,7 +162,9 @@ function isTestOrMock(): boolean {
 // Idempotent Core Catalog Seeding & Sync
 // =========================================================================
 
-export async function ensureCoreCatalogSeeded(): Promise<{ seeded: boolean; counts: Record<string, number> }> {
+export async function ensureCoreCatalogSeeded(
+  supabaseOverride?: any
+): Promise<{ seeded: boolean; counts: Record<string, number> }> {
   const counts: Record<string, number> = {
     supermarkets: MASTER_SUPERMARKETS.length,
     cities: MASTER_CITIES.length,
@@ -173,317 +174,168 @@ export async function ensureCoreCatalogSeeded(): Promise<{ seeded: boolean; coun
     supermarket_regions: MASTER_SUPERMARKET_REGIONS.length
   }
 
-  if (isTestOrMock()) {
+  // Isolated test / explicit offline UAT fixture mode only.
+  // Never write hardcoded MASTER_* reference data (especially retired legacy categories)
+  // to the live Supabase database during startup, reference loading, or batch workflows.
+  if (!supabaseOverride && isTestOrMock()) {
     return { seeded: true, counts }
   }
 
-  let supabase;
-  try {
-    supabase = getSupabaseAdminClient()
-  } catch (err: any) {
-    logInfo(`[referenceDataService] Supabase client not initialized: ${err.message}. Core catalog will run in offline fallback mode.`)
-    return { seeded: false, counts }
-  }
-
-  try {
-    // 1. Seed Supermarkets
-    const { error: smErr } = await supabase
-      .from('supermarkets')
-      .upsert(MASTER_SUPERMARKETS, { onConflict: 'slug' })
-    if (smErr) {
-      logError(`[referenceDataService] Error upserting supermarkets: ${smErr.message}`)
-    } else {
-      counts.supermarkets = MASTER_SUPERMARKETS.length
+  return {
+    seeded: false,
+    counts: {
+      supermarkets: 0,
+      cities: 0,
+      regions: 0,
+      categories: 0,
+      units: 0,
+      supermarket_regions: 0
     }
-
-    // 2. Seed Regions
-    const { error: regErr } = await supabase
-      .from('regions')
-      .upsert(MASTER_REGIONS, { onConflict: 'slug' })
-    if (regErr) {
-      logError(`[referenceDataService] Error upserting regions: ${regErr.message}`)
-    } else {
-      counts.regions = MASTER_REGIONS.length
-    }
-
-    // 3. Seed Cities
-    const { error: cityErr } = await supabase
-      .from('cities')
-      .upsert(MASTER_CITIES, { onConflict: 'slug' })
-    if (cityErr) {
-      logError(`[referenceDataService] Error upserting cities: ${cityErr.message}`)
-    } else {
-      counts.cities = MASTER_CITIES.length
-    }
-
-    // 4. Seed Categories
-    const { error: catErr } = await supabase
-      .from('categories')
-      .upsert(MASTER_CATEGORIES, { onConflict: 'slug' })
-    if (catErr) {
-      logError(`[referenceDataService] Error upserting categories: ${catErr.message}`)
-    } else {
-      counts.categories = MASTER_CATEGORIES.length
-    }
-
-    // 5. Seed Units
-    const { error: unitErr } = await supabase
-      .from('units')
-      .upsert(MASTER_UNITS, { onConflict: 'code' })
-    if (unitErr) {
-      logError(`[referenceDataService] Error upserting units: ${unitErr.message}`)
-    } else {
-      counts.units = MASTER_UNITS.length
-    }
-
-    // 6. Seed Supermarket-Regions
-    const { error: srErr } = await supabase
-      .from('supermarket_regions')
-      .upsert(MASTER_SUPERMARKET_REGIONS, { onConflict: 'id' })
-    if (!srErr) {
-      counts.supermarket_regions = MASTER_SUPERMARKET_REGIONS.length
-    }
-
-    logInfo(`[referenceDataService] Core catalog self-sufficiency check complete. Supermarkets: ${counts.supermarkets}, Categories: ${counts.categories}`)
-    return { seeded: true, counts }
-  } catch (err: any) {
-    logError(`[referenceDataService] Failed to auto-seed core catalog: ${err.message}`)
-    return { seeded: false, counts }
   }
 }
 
 // =========================================================================
-// Loaders with Resilient Master Catalog Fallback Merging
+// Loaders (Authoritative Live Database in Production; Test Fixtures Only in Test/Offline Mode)
 // =========================================================================
 
-export async function loadSupermarkets(): Promise<SupermarketReference[]> {
-  if (isTestOrMock()) return MASTER_SUPERMARKETS
-  try {
-    const supabase = getSupabaseAdminClient()
-    const { data, error } = await supabase
-      .from('supermarkets')
-      .select('id, name_ar, name_en, slug, logo_url, is_active, sort_order')
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true })
+export async function loadSupermarkets(supabaseOverride?: any): Promise<SupermarketReference[]> {
+  if (!supabaseOverride && isTestOrMock()) return MASTER_SUPERMARKETS
+  const supabase = supabaseOverride || getSupabaseAdminClient()
+  const { data, error } = await supabase
+    .from('supermarkets')
+    .select('id, code, name_ar, name_en, slug, logo_url, is_active, sort_order')
+    .eq('is_active', true)
+    .order('sort_order', { ascending: true })
 
-    if (error || !data || data.length === 0) {
-      if (error) logError(`Error loading supermarkets from DB: ${error.message}. Using master catalog.`)
-      return MASTER_SUPERMARKETS
-    }
-
-    // Merge any missing master chains into the response so newly added chains are always accessible
-    const existingSlugs = new Set((data as SupermarketReference[]).map(s => s.slug?.toLowerCase()))
-    const merged = [...(data as SupermarketReference[])]
-    for (const sm of MASTER_SUPERMARKETS) {
-      if (sm.slug && !existingSlugs.has(sm.slug.toLowerCase())) {
-        merged.push(sm)
-      }
-    }
-    return merged.sort((a, b) => (a.sort_order || 99) - (b.sort_order || 99))
-  } catch (err: any) {
-    logError(`loadSupermarkets fallback triggered: ${err.message}`)
-    return MASTER_SUPERMARKETS
+  if (error) {
+    throw new Error(`REFERENCE_LOAD_FAILED(supermarkets): ${error.message}`)
   }
+  if (!data || data.length === 0) {
+    throw new Error('REFERENCE_LOAD_FAILED(supermarkets): Live database returned 0 active supermarkets.')
+  }
+  return data as SupermarketReference[]
 }
 
-export async function loadCities(): Promise<CityReference[]> {
-  if (isTestOrMock()) return MASTER_CITIES
-  try {
-    const supabase = getSupabaseAdminClient()
-    const { data, error } = await supabase
-      .from('cities')
-      .select('id, name_ar, name_en, slug, country_code, is_active, sort_order')
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true })
+export async function loadCities(supabaseOverride?: any): Promise<CityReference[]> {
+  if (!supabaseOverride && isTestOrMock()) return MASTER_CITIES
+  const supabase = supabaseOverride || getSupabaseAdminClient()
+  const { data, error } = await supabase
+    .from('cities')
+    .select('id, code, region_id, name_ar, name_en, slug, country_code, is_active, sort_order')
+    .eq('is_active', true)
+    .order('sort_order', { ascending: true })
 
-    if (error || !data || data.length === 0) {
-      if (error) logError(`Error loading cities from DB: ${error.message}. Using master catalog.`)
-      return MASTER_CITIES
-    }
-
-    const existingSlugs = new Set((data as CityReference[]).map(c => c.slug?.toLowerCase()))
-    const merged = [...(data as CityReference[])]
-    for (const c of MASTER_CITIES) {
-      if (c.slug && !existingSlugs.has(c.slug.toLowerCase())) {
-        merged.push(c)
-      }
-    }
-    return merged.sort((a, b) => (a.sort_order || 99) - (b.sort_order || 99))
-  } catch (err: any) {
-    logError(`loadCities fallback triggered: ${err.message}`)
-    return MASTER_CITIES
+  if (error) {
+    throw new Error(`REFERENCE_LOAD_FAILED(cities): ${error.message}`)
   }
+  if (!data || data.length === 0) {
+    throw new Error('REFERENCE_LOAD_FAILED(cities): Live database returned 0 active cities.')
+  }
+  return data as CityReference[]
 }
 
-export async function loadRegions(): Promise<RegionReference[]> {
-  if (isTestOrMock()) return MASTER_REGIONS
-  try {
-    const supabase = getSupabaseAdminClient()
-    const { data, error } = await supabase
-      .from('regions')
-      .select('id, name_ar, name_en, slug, is_active')
-      .eq('is_active', true)
-      .order('name_en', { ascending: true })
+export async function loadRegions(supabaseOverride?: any): Promise<RegionReference[]> {
+  if (!supabaseOverride && isTestOrMock()) return MASTER_REGIONS
+  const supabase = supabaseOverride || getSupabaseAdminClient()
+  const { data, error } = await supabase
+    .from('regions')
+    .select('id, code, name_ar, name_en, slug, is_active')
+    .eq('is_active', true)
+    .order('name_en', { ascending: true })
 
-    if (error || !data || data.length === 0) {
-      if (error) logError(`Error loading regions from DB: ${error.message}. Using master catalog.`)
-      return MASTER_REGIONS
-    }
-
-    const existingSlugs = new Set((data as RegionReference[]).map(r => r.slug?.toLowerCase()))
-    const merged = [...(data as RegionReference[])]
-    for (const r of MASTER_REGIONS) {
-      if (r.slug && !existingSlugs.has(r.slug.toLowerCase())) {
-        merged.push(r)
-      }
-    }
-    return merged
-  } catch (err: any) {
-    logError(`loadRegions fallback triggered: ${err.message}`)
-    return MASTER_REGIONS
+  if (error) {
+    throw new Error(`REFERENCE_LOAD_FAILED(regions): ${error.message}`)
   }
+  if (!data || data.length === 0) {
+    throw new Error('REFERENCE_LOAD_FAILED(regions): Live database returned 0 active regions.')
+  }
+  return data as RegionReference[]
 }
 
-export async function loadSupermarketRegions(): Promise<SupermarketRegionReference[]> {
-  if (isTestOrMock()) return MASTER_SUPERMARKET_REGIONS
-  try {
-    const supabase = getSupabaseAdminClient()
-    const { data, error } = await supabase
-      .from('supermarket_regions')
-      .select('id, supermarket_id, city_id, region_id, is_active')
-      .eq('is_active', true)
+export async function loadSupermarketRegions(supabaseOverride?: any): Promise<SupermarketRegionReference[]> {
+  if (!supabaseOverride && isTestOrMock()) return MASTER_SUPERMARKET_REGIONS
+  const supabase = supabaseOverride || getSupabaseAdminClient()
+  const { data, error } = await supabase
+    .from('supermarket_regions')
+    .select('id, supermarket_id, city_id, region_id, is_active')
+    .eq('is_active', true)
 
-    if (error || !data || data.length === 0) {
-      if (error) logError(`Error loading supermarket_regions from DB: ${error.message}. Using master catalog.`)
-      return MASTER_SUPERMARKET_REGIONS
-    }
-
-    const existingKeys = new Set((data as SupermarketRegionReference[]).map(sr => `${sr.supermarket_id}-${sr.city_id || ''}-${sr.region_id || ''}`))
-    const merged = [...(data as SupermarketRegionReference[])]
-    for (const sr of MASTER_SUPERMARKET_REGIONS) {
-      const key = `${sr.supermarket_id}-${sr.city_id || ''}-${sr.region_id || ''}`
-      if (!existingKeys.has(key)) {
-        merged.push(sr)
-      }
-    }
-    return merged
-  } catch (err: any) {
-    logError(`loadSupermarketRegions fallback triggered: ${err.message}`)
-    return MASTER_SUPERMARKET_REGIONS
+  if (error) {
+    throw new Error(`REFERENCE_LOAD_FAILED(supermarket_regions): ${error.message}`)
   }
+  return (data || []) as SupermarketRegionReference[]
 }
 
-export async function loadCategories(): Promise<CategoryReference[]> {
-  if (isTestOrMock()) return MASTER_CATEGORIES
-  try {
-    const supabase = getSupabaseAdminClient()
-    const { data, error } = await supabase
-      .from('categories')
-      .select('id, parent_id, name_ar, name_en, slug, is_active, sort_order, requires_unit_price, default_unit_type')
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true })
+export async function loadCategories(supabaseOverride?: any): Promise<CategoryReference[]> {
+  if (!supabaseOverride && isTestOrMock()) return MASTER_CATEGORIES
+  const supabase = supabaseOverride || getSupabaseAdminClient()
+  const { data, error } = await supabase
+    .from('categories')
+    .select('id, parent_id, name_ar, name_en, slug, taxonomy_id, taxonomy_version, is_active, sort_order, requires_unit_price, default_unit_type')
+    .eq('is_active', true)
+    .not('taxonomy_id', 'is', null)
+    .order('sort_order', { ascending: true })
 
-    if (error || !data || data.length === 0) {
-      if (error) logError(`Error loading categories from DB: ${error.message}. Using master catalog.`)
-      return MASTER_CATEGORIES
-    }
-
-    const existingSlugs = new Set((data as CategoryReference[]).map(c => c.slug?.toLowerCase()))
-    const merged = [...(data as CategoryReference[])]
-    for (const cat of MASTER_CATEGORIES) {
-      if (cat.slug && !existingSlugs.has(cat.slug.toLowerCase())) {
-        merged.push(cat)
-      }
-    }
-    return merged.sort((a, b) => (a.sort_order || 99) - (b.sort_order || 99))
-  } catch (err: any) {
-    logError(`loadCategories fallback triggered: ${err.message}`)
-    return MASTER_CATEGORIES
+  if (error) {
+    throw new Error(`REFERENCE_LOAD_FAILED(categories): ${error.message}`)
   }
+  if (!data || data.length === 0) {
+    throw new Error('REFERENCE_LOAD_FAILED(categories): Live database returned 0 active Taxonomy v1.0 categories.')
+  }
+  return data as CategoryReference[]
 }
 
-export async function loadBrands(): Promise<BrandReference[]> {
-  if (isTestOrMock()) return []
-  try {
-    const supabase = getSupabaseAdminClient()
-    const { data, error } = await supabase
-      .from('brands')
-      .select('id, name_ar, name_en, slug, is_active')
-      .eq('is_active', true)
-      .order('name_en', { ascending: true })
+export async function loadBrands(supabaseOverride?: any): Promise<BrandReference[]> {
+  if (!supabaseOverride && isTestOrMock()) return []
+  const supabase = supabaseOverride || getSupabaseAdminClient()
+  const { data, error } = await supabase
+    .from('brands')
+    .select('id, name_ar, name_en, slug, is_active')
+    .eq('is_active', true)
+    .order('name_en', { ascending: true })
 
-    if (error) {
-      logError(`Error loading brands: ${error.message}`)
-      return []
-    }
-    return (data || []) as BrandReference[]
-  } catch (err: any) {
-    logError(`loadBrands fallback triggered: ${err.message}`)
-    return []
+  if (error) {
+    throw new Error(`REFERENCE_LOAD_FAILED(brands): ${error.message}`)
   }
+  return (data || []) as BrandReference[]
 }
 
-export async function loadUnits(): Promise<UnitReference[]> {
-  if (isTestOrMock()) return MASTER_UNITS
-  try {
-    const supabase = getSupabaseAdminClient()
-    const { data, error } = await supabase
-      .from('units')
-      .select('id, code, name_ar, name_en, symbol_ar, symbol_en, base_unit_code, conversion_to_base, is_active, sort_order')
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true })
+export async function loadUnits(supabaseOverride?: any): Promise<UnitReference[]> {
+  if (!supabaseOverride && isTestOrMock()) return MASTER_UNITS
+  const supabase = supabaseOverride || getSupabaseAdminClient()
+  const { data, error } = await supabase
+    .from('units')
+    .select('id, code, name_ar, name_en, symbol_ar, symbol_en, base_unit_code, conversion_to_base, is_active, sort_order')
+    .eq('is_active', true)
+    .order('sort_order', { ascending: true })
 
-    if (error || !data || data.length === 0) {
-      if (error) logError(`Error loading units from DB: ${error.message}. Using master catalog.`)
-      return MASTER_UNITS
-    }
-
-    const existingCodes = new Set((data as UnitReference[]).map(u => u.code?.toLowerCase()))
-    const merged = [...(data as UnitReference[])]
-    for (const u of MASTER_UNITS) {
-      if (!existingCodes.has(u.code.toLowerCase())) {
-        merged.push(u)
-      }
-    }
-    return merged.sort((a, b) => (a.sort_order || 99) - (b.sort_order || 99))
-  } catch (err: any) {
-    logError(`loadUnits fallback triggered: ${err.message}`)
-    return MASTER_UNITS
+  if (error) {
+    throw new Error(`REFERENCE_LOAD_FAILED(units): ${error.message}`)
   }
+  if (!data || data.length === 0) {
+    throw new Error('REFERENCE_LOAD_FAILED(units): Live database returned 0 active units.')
+  }
+  return data as UnitReference[]
 }
 
-export async function loadReferenceDataBundle(): Promise<ReferenceDataBundle> {
-  try {
-    // Attempt proactive seeding in the background if possible
-    ensureCoreCatalogSeeded().catch(() => {})
+export async function loadReferenceDataBundle(supabaseOverride?: any): Promise<ReferenceDataBundle> {
+  const [supermarkets, cities, regions, supermarketRegions, categories, brands, units] = await Promise.all([
+    loadSupermarkets(supabaseOverride),
+    loadCities(supabaseOverride),
+    loadRegions(supabaseOverride),
+    loadSupermarketRegions(supabaseOverride),
+    loadCategories(supabaseOverride),
+    loadBrands(supabaseOverride),
+    loadUnits(supabaseOverride)
+  ])
 
-    const supermarkets = await loadSupermarkets()
-    const cities = await loadCities()
-    const regions = await loadRegions()
-    const supermarketRegions = await loadSupermarketRegions()
-    const categories = await loadCategories()
-    const brands = await loadBrands()
-    const units = await loadUnits()
-
-    return {
-      supermarkets,
-      cities,
-      regions,
-      supermarketRegions,
-      categories,
-      brands,
-      units
-    }
-  } catch (err: any) {
-    logError(`Failed to load reference data bundle: ${err.message}`)
-    return {
-      supermarkets: MASTER_SUPERMARKETS,
-      cities: MASTER_CITIES,
-      regions: MASTER_REGIONS,
-      supermarketRegions: MASTER_SUPERMARKET_REGIONS,
-      categories: MASTER_CATEGORIES,
-      brands: [],
-      units: MASTER_UNITS
-    }
+  return {
+    supermarkets,
+    cities,
+    regions,
+    supermarketRegions,
+    categories,
+    brands,
+    units
   }
 }

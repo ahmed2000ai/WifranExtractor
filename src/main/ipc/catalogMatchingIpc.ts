@@ -261,7 +261,7 @@ export function registerCatalogMatchingIpcHandlers(): void {
 
   ipcMain.handle('matching:getStatus', async (_event, batchId: string) => {
     try {
-      const manifest = sharedCatalogMatchingOrchestrator.loadManifest(batchId)
+      const manifest = sharedCatalogMatchingOrchestrator.loadEffectiveManifestForRead(batchId)
       if (!manifest) return null
       try {
         const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(batchId)
@@ -363,7 +363,7 @@ export function registerCatalogMatchingIpcHandlers(): void {
       }
       inFlightPublicationBatches.add(input.batchId)
       try {
-        const rawManifest = sharedCatalogMatchingOrchestrator.loadManifest(input.batchId)
+        const rawManifest = sharedCatalogMatchingOrchestrator.loadEffectiveManifestForRead(input.batchId)
         if (!rawManifest) {
           throw new Error(`Matching manifest not found for batch ${input.batchId}`)
         }

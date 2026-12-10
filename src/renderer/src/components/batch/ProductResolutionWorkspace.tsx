@@ -418,56 +418,64 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
         </div>
       )}
 
-      {/* Session Progress & Completeness Counters */}
+      {/* Session Progress & Completeness Counters (collapsed so primary Step 3 uses authoritative summary) */}
       {session && gate && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-center">
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Extracted / Eligible</div>
-            <div className="text-sm font-bold text-white mt-0.5">
-              {gate.totalExtractedOffers} / {gate.totalEligibleOffers}
+        <details open={!gate.canContinueToPublication} className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 text-xs">
+          <summary className="cursor-pointer select-none font-semibold text-slate-300 flex flex-wrap items-center justify-between gap-2">
+            <span>📊 Advanced: WPR v2.0 Session &amp; Validation Counters</span>
+            <span className="font-mono text-[11px] text-emerald-300">
+              {gate.validatedOffersCount}/{gate.totalExportedOffers} Validated · {gate.outstandingOffersCount} Outstanding
+            </span>
+          </summary>
+          <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-center">
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Extracted / Eligible</div>
+              <div className="text-sm font-bold text-white mt-0.5">
+                {gate.totalExtractedOffers} / {gate.totalEligibleOffers}
+              </div>
+            </div>
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Leaflets / Batches</div>
+              <div className="text-sm font-bold text-indigo-300 mt-0.5">
+                {uniqueLeafletsCount} / {gate.totalBatchesCount}
+              </div>
+            </div>
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Validated Offers</div>
+              <div className="text-sm font-bold text-emerald-300 mt-0.5">
+                {gate.validatedOffersCount} / {gate.totalExportedOffers}
+              </div>
+            </div>
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Outstanding</div>
+              <div
+                className={`text-sm font-bold mt-0.5 ${
+                  gate.outstandingOffersCount > 0 ? 'text-amber-300' : 'text-emerald-400'
+                }`}
+              >
+                {gate.outstandingOffersCount} offers · {gate.outstandingBatchesCount} batch
+              </div>
+            </div>
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Product-Bearing</div>
+              <div className="text-sm font-bold text-sky-300 mt-0.5">{gate.productBearingOffersCount}</div>
+            </div>
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Non-Item / Unident.</div>
+              <div className="text-sm font-bold text-slate-300 mt-0.5">
+                {gate.nonItemPromotionsCount} / {gate.unidentifiedOffersCount}
+              </div>
+            </div>
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Publication-Ready</div>
+              <div className="text-sm font-bold text-emerald-400 mt-0.5">{gate.publicationReadyOffersCount}</div>
+            </div>
+            <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">Needs Review (WPR)</div>
+              <div className="text-sm font-bold text-amber-300 mt-0.5">{gate.exceptionalReviewOffersCount}</div>
             </div>
           </div>
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Leaflets / Batches</div>
-            <div className="text-sm font-bold text-indigo-300 mt-0.5">
-              {uniqueLeafletsCount} / {gate.totalBatchesCount}
-            </div>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Validated Offers</div>
-            <div className="text-sm font-bold text-emerald-300 mt-0.5">
-              {gate.validatedOffersCount} / {gate.totalExportedOffers}
-            </div>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Outstanding</div>
-            <div
-              className={`text-sm font-bold mt-0.5 ${
-                gate.outstandingOffersCount > 0 ? 'text-amber-300' : 'text-emerald-400'
-              }`}
-            >
-              {gate.outstandingOffersCount} offers · {gate.outstandingBatchesCount} batch
-            </div>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Product-Bearing</div>
-            <div className="text-sm font-bold text-sky-300 mt-0.5">{gate.productBearingOffersCount}</div>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Non-Item / Unident.</div>
-            <div className="text-sm font-bold text-slate-300 mt-0.5">
-              {gate.nonItemPromotionsCount} / {gate.unidentifiedOffersCount}
-            </div>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Publication-Ready</div>
-            <div className="text-sm font-bold text-emerald-400 mt-0.5">{gate.publicationReadyOffersCount}</div>
-          </div>
-          <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-2">
-            <div className="text-[10px] text-slate-400">Exceptional Review</div>
-            <div className="text-sm font-bold text-amber-300 mt-0.5">{gate.exceptionalReviewOffersCount}</div>
-          </div>
-        </div>
+        </details>
       )}
 
       {/* Excluded Offers Disposition */}
@@ -708,7 +716,7 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
                   onClick={onContinueToPublication}
                   className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold rounded-lg"
                 >
-                  Continue to Exceptional Review &amp; Publish →
+                  Continue to Step 4 Publication Review →
                 </button>
               )}
             </div>

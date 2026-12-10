@@ -17,6 +17,7 @@ import {
 import type { UnifiedBatchOffer } from '../../../../shared/types/batchExtraction'
 import type { BatchExtractionCostSummary } from '../../../../shared/types/costAccounting'
 import { BatchWorkflowStepper } from './BatchWorkflowStepper'
+import { AuthoritativeBatchSummary } from './AuthoritativeBatchSummary'
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard'
 import { LiveActivityTraceDrawer } from './LiveActivityTraceDrawer'
 
@@ -1152,73 +1153,85 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
         </div>
       )}
 
-      {/* Read-Only Summary KPI Cards */}
+      {/* Authoritative Single Batch Summary */}
       {manifest && (() => {
         const isWprManifest = Boolean((manifest as any)?.wprSessionId || manifest.model === 'product_resolver_v2.0')
         const primaryNewOfferCount = proposalsList.filter((p) => p.decision === 'temporary').length
         return (
-          <>
-            <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
-              <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-                <span className="text-[11px] text-slate-400">Total Offers</span>
-                <p className="text-base font-bold text-white mt-0.5">{manifest.totals.totalExtractedOffers}</p>
-              </div>
-              <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-                <span className="text-[11px] text-slate-400">
-                  {isWprManifest ? 'WPR Validated' : 'Cache / Exact Matches'}
-                </span>
-                <p className="text-base font-bold text-emerald-400 mt-0.5">
-                  {isWprManifest
-                    ? `${manifest.totals.totalExtractedOffers} ($0)`
-                    : `${manifest.totals.cacheMatchesCount + manifest.totals.deterministicMatchesCount} ($0)`}
-                </p>
-              </div>
-              <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-                <span className="text-[11px] text-slate-400">Catalog Matches</span>
-                <p className="text-base font-bold text-cyan-400 mt-0.5">{existingMatches.length}</p>
-              </div>
-              <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-                <span className="text-[11px] text-slate-400">
-                  {isWprManifest ? 'Proposed New Products' : 'New Product Groups'}
-                </span>
-                <p className="text-base font-bold text-indigo-400 mt-0.5">{temporaryGroups.length}</p>
-              </div>
-              <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-                <span className="text-[11px] text-slate-400">Unresolved</span>
-                <p className="text-base font-bold text-amber-400 mt-0.5">{unresolvedMatches.length}</p>
-              </div>
-              <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-                <span className="text-[11px] text-slate-400">Matching Stage Cost</span>
-                <p
-                  className={`text-base font-bold mt-0.5 ${
-                    manifest.totals.actualCostUsd === 0 ? 'text-emerald-300' : 'text-cyan-300'
-                  }`}
-                >
-                  ${manifest.totals.actualCostUsd.toFixed(4)}
-                </p>
-              </div>
-            </div>
+          <div className="space-y-3">
+            <AuthoritativeBatchSummary summary={publicationTriage} testId="step4-authoritative-summary" />
 
-            {manifest.status === 'completed' && manifest.totals.geminiRequestsCount === 0 && (
-              <div className="p-3.5 bg-emerald-950/35 border border-emerald-800/70 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-200">
-                <div>
-                  <strong className="font-semibold">
-                    {isWprManifest
-                      ? 'Product Resolver v2.0 reconciliation complete — 0 Gemini AI calls required ($0.0000 cost).'
-                      : 'Deterministic matching complete — 0 Gemini AI calls required ($0.0000 cost).'}
-                  </strong>{' '}
-                  <span className="text-emerald-100/85">
-                    {isWprManifest
-                      ? `${existingMatches.length} existing catalog offer link(s), ${temporaryGroups.length} proposed new product definition(s) (${primaryNewOfferCount} primary offer(s)), and ${unresolvedMatches.length} unresolved item(s) reconciled from imported WPR v2.0 results.`
-                      : `${existingMatches.length} existing catalog link(s), ${temporaryGroups.length} provisional new product group(s), and ${unresolvedMatches.length} unresolved item(s) evaluated locally from verified catalog queries and current batch rules.`}
-                  </span>
-                </div>
-                <span className="font-mono text-[10px] px-2 py-0.5 bg-emerald-950 border border-emerald-700/80 text-emerald-300 rounded">
-                  $0 AI Cost
+            <details open={false} className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+              <summary className="cursor-pointer select-none font-semibold text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                <span>📊 Advanced: Matching Statistics, Catalog Counts &amp; Technical Details</span>
+                <span className="font-mono text-[11px] text-emerald-300">
+                  {existingMatches.length} Existing Links · {temporaryGroups.length} Provisional Definitions · ${manifest.totals.actualCostUsd.toFixed(4)} Matching Cost
                 </span>
+              </summary>
+              <div className="mt-3 space-y-3">
+                <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+                  <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+                    <span className="text-[11px] text-slate-400">Total Offers</span>
+                    <p className="text-base font-bold text-white mt-0.5">{manifest.totals.totalExtractedOffers}</p>
+                  </div>
+                  <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+                    <span className="text-[11px] text-slate-400">
+                      {isWprManifest ? 'WPR Validated' : 'Cache / Exact Matches'}
+                    </span>
+                    <p className="text-base font-bold text-emerald-400 mt-0.5">
+                      {isWprManifest
+                        ? `${manifest.totals.totalExtractedOffers} ($0)`
+                        : `${manifest.totals.cacheMatchesCount + manifest.totals.deterministicMatchesCount} ($0)`}
+                    </p>
+                  </div>
+                  <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+                    <span className="text-[11px] text-slate-400">Catalog Matches</span>
+                    <p className="text-base font-bold text-cyan-400 mt-0.5">{existingMatches.length}</p>
+                  </div>
+                  <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+                    <span className="text-[11px] text-slate-400">
+                      {isWprManifest ? 'Proposed New Products' : 'New Product Groups'}
+                    </span>
+                    <p className="text-base font-bold text-indigo-400 mt-0.5">{temporaryGroups.length}</p>
+                  </div>
+                  <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+                    <span className="text-[11px] text-slate-400">Unresolved</span>
+                    <p className="text-base font-bold text-amber-400 mt-0.5">{unresolvedMatches.length}</p>
+                  </div>
+                  <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+                    <span className="text-[11px] text-slate-400">Matching Stage Cost</span>
+                    <p
+                      className={`text-base font-bold mt-0.5 ${
+                        manifest.totals.actualCostUsd === 0 ? 'text-emerald-300' : 'text-cyan-300'
+                      }`}
+                    >
+                      ${manifest.totals.actualCostUsd.toFixed(4)}
+                    </p>
+                  </div>
+                </div>
+
+                {manifest.status === 'completed' && manifest.totals.geminiRequestsCount === 0 && (
+                  <div className="p-3 bg-emerald-950/35 border border-emerald-800/70 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-200">
+                    <div>
+                      <strong className="font-semibold">
+                        {isWprManifest
+                          ? 'Product Resolver v2.0 reconciliation complete — 0 Gemini AI calls required ($0.0000 cost).'
+                          : 'Deterministic matching complete — 0 Gemini AI calls required ($0.0000 cost).'}
+                      </strong>{' '}
+                      <span className="text-emerald-100/85">
+                        {isWprManifest
+                          ? `${existingMatches.length} existing catalog offer link(s), ${temporaryGroups.length} proposed new product definition(s) (${primaryNewOfferCount} primary offer(s)), and ${unresolvedMatches.length} unresolved item(s) reconciled from imported WPR v2.0 results.`
+                          : `${existingMatches.length} existing catalog link(s), ${temporaryGroups.length} provisional new product group(s), and ${unresolvedMatches.length} unresolved item(s) evaluated locally from verified catalog queries and current batch rules.`}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[10px] px-2 py-0.5 bg-emerald-950 border border-emerald-700/80 text-emerald-300 rounded">
+                      $0 AI Cost
+                    </span>
+                  </div>
+                )}
               </div>
-            )}
-          </>
+            </details>
+          </div>
         )
       })()}
 
@@ -1251,63 +1264,35 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveTab('existing')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all ${
-                  activeTab === 'existing'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
-                }`}
-              >
-                Existing Matches ({viewMode === 'grouped' ? groupedView.verifiedGroups.length : existingMatches.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('temporary')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all ${
-                  activeTab === 'temporary'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
-                }`}
-              >
-                New Product Groups ({viewMode === 'grouped' ? groupedView.provisionalGroups.length : temporaryGroups.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('unresolved')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all ${
-                  activeTab === 'unresolved'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
-                }`}
-              >
-                Unresolved ({unresolvedMatches.length})
-              </button>
-
-              <div className="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 ml-2">
-                <button
-                  type="button"
-                  onClick={() => setViewMode('grouped')}
-                  className={`px-2 py-1 text-[11px] font-semibold rounded ${
-                    viewMode === 'grouped' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Grouped Cross-Retailer
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('offers')}
-                  className={`px-2 py-1 text-[11px] font-semibold rounded ${
-                    viewMode === 'offers' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Offer-Level
-                </button>
-              </div>
               {manifest.matchingDatabaseContext && (
                 <span className="font-mono text-[10px] px-2 py-1 bg-slate-950 border border-slate-700 text-slate-300 rounded">
                   Matched DB: {manifest.matchingDatabaseContext}
+                </span>
+              )}
+              {preflightResult && (
+                <span className="text-xs text-slate-300">
+                  Authorized Ready Scope:{' '}
+                  <strong className="font-mono text-emerald-300">
+                    {preflightResult.readyOffersToPublishCount ?? selectedReadyOfferKeys.length}
+                  </strong>
+                  {publicationTriage.promotionOnlyCount > 0 || publicationTriage.excludedCount > 0 ? (
+                    <span className="text-slate-400">
+                      {' '}· Excluded from Comparison:{' '}
+                      {[
+                        publicationTriage.promotionOnlyCount > 0
+                          ? `${publicationTriage.promotionOnlyCount} Promotion Only`
+                          : null,
+                        publicationTriage.excludedNonItemCount > 0
+                          ? `${publicationTriage.excludedNonItemCount} Non-Items`
+                          : null,
+                        publicationTriage.supersededDuplicateCount > 0
+                          ? `${publicationTriage.supersededDuplicateCount} Duplicate`
+                          : null
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  ) : null}
                 </span>
               )}
             </div>
@@ -1350,15 +1335,18 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                 </button>
               )}
               {(() => {
-                const effectiveReadyCount =
+                const selectedCount =
                   offers.length > 0 ? selectedReadyOfferKeys.length : publicationTriage.readyCount
                 const extraDeselectedCount =
                   offers.length > 0 ? Math.max(0, eligibleReadyOffers.length - selectedReadyOfferKeys.length) : 0
-                const totalHeldBackCount =
-                  publicationTriage.needsReviewCount +
-                  publicationTriage.blockedCount +
-                  publicationTriage.deferredCount
-                const effectiveDeferredCount = totalHeldBackCount + extraDeselectedCount
+                const effectiveReadyCount =
+                  preflightResult &&
+                  typeof preflightResult.readyOffersToPublishCount === 'number' &&
+                  extraDeselectedCount === 0
+                    ? preflightResult.readyOffersToPublishCount
+                    : selectedCount
+                const deliberatelyDeferredCount =
+                  publicationTriage.postponedDeferredCount + extraDeselectedCount
                 const hasApprovedOverridesOrUpdates =
                   Object.values(approvedUpdateSourceIds).some(Boolean) ||
                   Object.values(overrideConflictSourceIds).some(Boolean)
@@ -1400,8 +1388,8 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                       : isPublishing
                         ? '⏳ Publishing...'
                         : isWprSessionManifest
-                          ? `🚀 Publish to ${publishTarget === 'PRODUCTION_UI' ? 'Production' : 'Dev Test'} (${effectiveReadyCount} Ready Offers${effectiveDeferredCount > 0 ? ` — ${effectiveDeferredCount} Deferred` : ''})`
-                          : `🚀 Publish ${effectiveReadyCount} Ready Offers${effectiveDeferredCount > 0 ? ` — ${effectiveDeferredCount} Deferred` : ''} (${publishTarget === 'PRODUCTION_UI' ? 'Prod' : 'Dev Test'})`}
+                          ? `🚀 Publish to ${publishTarget === 'PRODUCTION_UI' ? 'Production' : 'Dev Test'} (${effectiveReadyCount} Ready Offers${deliberatelyDeferredCount > 0 ? ` — ${deliberatelyDeferredCount} Deferred` : ''})`
+                          : `🚀 Publish ${effectiveReadyCount} Ready Offers${deliberatelyDeferredCount > 0 ? ` — ${deliberatelyDeferredCount} Deferred` : ''} (${publishTarget === 'PRODUCTION_UI' ? 'Prod' : 'Dev Test'})`}
                   </button>
                 )
               })()}
@@ -1464,30 +1452,6 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
               </div>
             </div>
           )}
-
-          {/* Publication Preflight Readiness Breakdown */}
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px] bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-            <div>
-              <span className="text-slate-400">Ready to Publish:</span>{' '}
-              <strong className="text-emerald-300 font-mono">{publicationTriage.readyToPublishCount}</strong>
-            </div>
-            <div>
-              <span className="text-slate-400">Needs Review (Held):</span>{' '}
-              <strong className="text-amber-300 font-mono">{publicationTriage.needsReviewCount}</strong>
-            </div>
-            <div>
-              <span className="text-slate-400">Blocked / Excluded:</span>{' '}
-              <strong className="text-rose-300 font-mono">{publicationTriage.blockedCount}</strong>
-            </div>
-            <div>
-              <span className="text-slate-400">Auto-Deferred:</span>{' '}
-              <strong className="text-slate-300 font-mono">{publicationTriage.deferredCount}</strong>
-            </div>
-            <div>
-              <span className="text-slate-400">Previously Published:</span>{' '}
-              <strong className="text-cyan-300 font-mono">{publicationTriage.publishedCount}</strong>
-            </div>
-          </div>
 
           {hasUnverifiedLeafletMetadata && (
             <div className="p-2.5 bg-amber-950/60 border border-amber-700/80 rounded-lg text-xs text-amber-200">
@@ -1604,19 +1568,21 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-400">Held Back (Needs Review / Unpriced):</span>{' '}
-                  <strong className="font-mono text-amber-300">
-                    {Math.max(
-                      0,
-                      (pendingPublishConfirmation.preflight?.deferredOffersCount ?? 0) -
-                        (pendingPublishConfirmation.preflight?.quarantinedOffersCount ?? 0)
-                    )}
+                  <span className="text-slate-400">Non-Comparable (Promotion Only / Excluded):</span>{' '}
+                  <strong className="font-mono text-sky-300">
+                    {publicationTriage.promotionOnlyCount + publicationTriage.excludedCount}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-400">Blocked / Quarantined:</span>{' '}
+                  <span className="text-slate-400">Deliberately Deferred:</span>{' '}
+                  <strong className="font-mono text-amber-300">
+                    {publicationTriage.postponedDeferredCount}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-400">Item Validation Exceptions:</span>{' '}
                   <strong className="font-mono text-rose-300">
-                    {pendingPublishConfirmation.preflight?.quarantinedOffersCount ?? 0}
+                    {publicationTriage.blockedCount + publicationTriage.needsReviewCount}
                   </strong>
                 </div>
                 <div>
@@ -1931,64 +1897,72 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                 </div>
 
                 {isWprSessionManifest ? (
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] bg-slate-900/80 border border-slate-800 rounded-lg p-2.5">
-                    <div>
-                      <span className="text-slate-400">New Offers:</span>{' '}
-                      <strong className="font-mono text-emerald-300">{newOffersCount}</strong>
+                  <details open={false} className="bg-slate-900/60 border border-slate-800 rounded-lg p-2.5">
+                    <summary className="cursor-pointer select-none text-[11px] font-semibold text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                      <span>📋 Advanced Catalog &amp; Publication Breakdown</span>
+                      <span className="font-mono text-slate-400">
+                        New Offers: {newOffersCount} · Blocking Operations: {pfBlockingReasons.length}
+                      </span>
+                    </summary>
+                    <div className="mt-2 grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] bg-slate-900/80 border border-slate-800 rounded-lg p-2.5">
+                      <div>
+                        <span className="text-slate-400">New Offers:</span>{' '}
+                        <strong className="font-mono text-emerald-300">{newOffersCount}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Existing Offer Updates:</span>{' '}
+                        <strong className="font-mono text-amber-300">{updateOffersCount}</strong>
+                        {updateOffersCount > 0 && (
+                          <span className="text-[10px] text-slate-400 ml-1">
+                            ({autoAuthorizedUpdatesCount} auto)
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Catalog Enrichment Only:</span>{' '}
+                        <strong className="font-mono text-cyan-300">{enrichmentOnlyCount}</strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Genuine Exceptions:</span>{' '}
+                        <strong
+                          className={`font-mono ${pendingManualExceptionsCount > 0 ? 'text-amber-300' : 'text-emerald-300'}`}
+                        >
+                          {manualExceptions.length}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">New Supported Products:</span>{' '}
+                        <strong className="font-mono text-indigo-300">
+                          {hasWprQualitySplit ? wprSupportedNewCount : (preflightResult.newProductsToCreateCount ?? 0)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">New Provisional Products:</span>{' '}
+                        <strong className="font-mono text-sky-300">
+                          {hasWprQualitySplit ? wprProvisionalNewCount : 0}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Product Associations:</span>{' '}
+                        <strong className="font-mono text-cyan-300">
+                          {totalAssociationLinks > 0
+                            ? totalAssociationLinks
+                            : (preflightResult.existingProductMatchesCount ?? 0)}
+                        </strong>
+                        {distinctExistingProdIds.size > 0 && (
+                          <span className="text-[10px] text-slate-400 ml-1">
+                            ({distinctExistingProdIds.size} existing products)
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Blocking Issues:</span>{' '}
+                        <strong className={`font-mono ${pfBlockingReasons.length > 0 ? 'text-rose-300' : 'text-emerald-300'}`}>
+                          {pfBlockingReasons.length}
+                        </strong>
+                      </div>
                     </div>
-                    <div>
-                      <span className="text-slate-400">Existing Offer Updates:</span>{' '}
-                      <strong className="font-mono text-amber-300">{updateOffersCount}</strong>
-                      {updateOffersCount > 0 && (
-                        <span className="text-[10px] text-slate-400 ml-1">
-                          ({autoAuthorizedUpdatesCount} auto)
-                        </span>
-                      )}
-                    </div>
-                    <div>
-                      <span className="text-slate-400">Catalog Enrichment Only:</span>{' '}
-                      <strong className="font-mono text-cyan-300">{enrichmentOnlyCount}</strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">Genuine Exceptions:</span>{' '}
-                      <strong
-                        className={`font-mono ${pendingManualExceptionsCount > 0 ? 'text-amber-300' : 'text-emerald-300'}`}
-                      >
-                        {manualExceptions.length}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">New Supported Products:</span>{' '}
-                      <strong className="font-mono text-indigo-300">
-                        {hasWprQualitySplit ? wprSupportedNewCount : (preflightResult.newProductsToCreateCount ?? 0)}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">New Provisional Products:</span>{' '}
-                      <strong className="font-mono text-sky-300">
-                        {hasWprQualitySplit ? wprProvisionalNewCount : 0}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">Product Associations:</span>{' '}
-                      <strong className="font-mono text-cyan-300">
-                        {totalAssociationLinks > 0
-                          ? totalAssociationLinks
-                          : (preflightResult.existingProductMatchesCount ?? 0)}
-                      </strong>
-                      {distinctExistingProdIds.size > 0 && (
-                        <span className="text-[10px] text-slate-400 ml-1">
-                          ({distinctExistingProdIds.size} existing products)
-                        </span>
-                      )}
-                    </div>
-                    <div>
-                      <span className="text-slate-400">Blocking Issues:</span>{' '}
-                      <strong className={`font-mono ${pfBlockingReasons.length > 0 ? 'text-rose-300' : 'text-emerald-300'}`}>
-                        {pfBlockingReasons.length}
-                      </strong>
-                    </div>
-                  </div>
+                  </details>
                 ) : (
                   <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-[11px] bg-slate-900/80 border border-slate-800 rounded-lg p-2.5">
                     <div>
@@ -2262,6 +2236,71 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
             )
           })()}
 
+          {/* COLLAPSED ADVANCED: CATALOG & MATCHING INSPECTOR */}
+          <details open={false} className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-3">
+            <summary className="cursor-pointer select-none text-xs font-semibold text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <span>🔬 Advanced: Catalog Matching &amp; Group Inspector</span>
+              <span className="font-mono text-[11px] text-slate-400">
+                {existingMatches.length} Existing · {temporaryGroups.length} Provisional · {unresolvedMatches.length} Unresolved
+              </span>
+            </summary>
+            <div className="mt-3 space-y-3">
+              <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('existing')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all ${
+                    activeTab === 'existing'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  Existing Matches ({viewMode === 'grouped' ? groupedView.verifiedGroups.length : existingMatches.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('temporary')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all ${
+                    activeTab === 'temporary'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  New Product Groups ({viewMode === 'grouped' ? groupedView.provisionalGroups.length : temporaryGroups.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('unresolved')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all ${
+                    activeTab === 'unresolved'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  Unresolved ({unresolvedMatches.length})
+                </button>
+                <div className="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 ml-2">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grouped')}
+                    className={`px-2 py-1 text-[11px] font-semibold rounded ${
+                      viewMode === 'grouped' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Grouped Cross-Retailer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('offers')}
+                    className={`px-2 py-1 text-[11px] font-semibold rounded ${
+                      viewMode === 'offers' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Offer-Level
+                  </button>
+                </div>
+              </div>
+
           {/* TAB 1: READ-ONLY EXISTING MATCHES */}
           {activeTab === 'existing' && (
             <div className="space-y-3">
@@ -2463,6 +2502,8 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
               )}
             </div>
           )}
+            </div>
+          </details>
         </div>
       )}
 

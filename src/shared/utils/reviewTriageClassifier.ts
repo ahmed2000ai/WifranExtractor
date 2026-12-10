@@ -13,11 +13,14 @@ import type {
   TemporaryProductGroup
 } from '../types/catalogMatching'
 import { assessOfferPublicationOutcome } from './nonCatalogPublicationPolicy'
+import { resolveIntraBatchSameProductPriceOverlaps } from './intraBatchOverlapPolicy'
 
 export type OfferDiagnosticKind =
   | 'ready'
   | 'published'
   | 'non_grocery_excluded'
+  | 'promotion_only_excluded'
+  | 'superseded_duplicate'
   | 'unpriced_banner_deferred'
   | 'extraction_conflict'
   | 'missing_identity'
@@ -68,7 +71,11 @@ function buildOperatorFacingConflictMessages(params: {
     )
   }
 
-  if (allCodes.has('INCOMPLETE_VISIBLE_ASSORTMENT') || allCodes.has('UNLABELED_SWATCH_OR_BOTTLE_VARIANTS')) {
+  if (allCodes.has('UNSPLIT_MULTI_PRICE_COMPOUND_OFFER')) {
+    messages.push('Compound card contains multiple independent item prices and cannot publish under one parent price.')
+  }
+
+  if (allCodes.has('UNLABELED_SWATCH_OR_BOTTLE_VARIANTS')) {
     messages.push(
       isPasta
         ? 'Multiple pasta variants detected. Product identity requires review.'
@@ -99,6 +106,14 @@ function buildOperatorFacingConflictMessages(params: {
 
 export interface BatchReviewTriageSummary {
   total: number
+  totalExtractedRecordsCount: number
+  resultingOffersCount: number
+  recoveryPendingCount: number
+  excludedCount: number
+  excludedNonItemCount: number
+  promotionOnlyCount: number
+  supersededDuplicateCount: number
+  postponedDeferredCount: number
   readyCount: number
   readyToPublishCount: number
   needsReviewCount: number
@@ -442,12 +457,55 @@ export function classifyOfferReviewTriage(params: {
   if (isPublished) {
     category = 'ready'
     diagnosticKind = 'published'
+  } else if (offer.supersededByRecoverySplit) {
+    category = 'deferred'
+    diagnosticKind = 'unpriced_banner_deferred'
+    blockingReasons.length = 0
+    reviewReasons.length = 0
+    informationalNotices.push('Superseded parent record replaced by split WOR child offers.')
+  } else if (offer.supersededDuplicate) {
+    category = 'deferred'
+    diagnosticKind = 'superseded_duplicate'
+    blockingReasons.length = 0
+    reviewReasons.length = 0
+    informationalNotices.push(offer.supersededDuplicate.reason)
+  } else if (offer.recoveryExcluded) {
+    category = 'deferred'
+    diagnosticKind = 'non_grocery_excluded'
+    blockingReasons.length = 0
+    reviewReasons.length = 0
+    informationalNotices.push(offer.recoveryOverlayReason || 'Excluded non-item or discarded by operator.')
+  } else if (offer.recoveryDeferred) {
+    category = 'deferred'
+    diagnosticKind = 'unpriced_banner_deferred'
+    blockingReasons.length = 0
+    reviewReasons.length = 0
+    informationalNotices.push(offer.recoveryOverlayReason || 'Deferred by operator.')
   } else if (isWprNonItemExcluded) {
     category = 'deferred'
     diagnosticKind = 'unpriced_banner_deferred'
     blockingReasons.length = 0
     reviewReasons.length = 0
     informationalNotices.push('Automatically excluded non-item promotion (WPR v2.0; zero manual review required).')
+  } else if (offer.promotionOnly) {
+    category = 'promotion_only'
+    diagnosticKind = 'promotion_only_excluded'
+    blockingReasons.length = 0
+    reviewReasons.length = 0
+    informationalNotices.push(
+      offer.promotionOnlyReason ||
+        'Promotion-only advertisement (percentage discount or undefined basket without comparable SKU pricing; retained for provenance).'
+    )
+  } else if (offer.recoveryOverlayAction === 'review') {
+    category = 'needs_review'
+    diagnosticKind = 'manual_review_required'
+    blockingReasons.length = 0
+    reviewReasons.length = 0
+    reviewReasons.push(
+      offer.recoveryReviewQuestion ||
+        offer.recoveryOverlayReason ||
+        'WOR v1.0 flagged this offer for concise operator exception review.'
+    )
   } else if (isUnpricedBanner) {
     category = 'deferred'
     diagnosticKind = 'unpriced_banner_deferred'
@@ -494,6 +552,8 @@ export function classifyOfferReviewTriage(params: {
     ready: 'Ready to Publish',
     published: 'Already Published',
     non_grocery_excluded: 'Automatically Deferred (Non-Grocery)',
+    promotion_only_excluded: 'Promotion Only (No Comparable Price)',
+    superseded_duplicate: 'Superseded Duplicate Advertisement',
     unpriced_banner_deferred: 'Automatically Deferred (Unpriced Banner)',
     extraction_conflict: 'Extraction Conflict',
     missing_identity: 'Missing Product Identity',
@@ -524,30 +584,103 @@ export function summarizeBatchReviewTriage(params: {
   targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
 }): BatchReviewTriageSummary {
   const byOfferKey: Record<string, OfferReviewTriageResult> = {}
+  let totalExtractedRecordsCount = 0
+  let resultingOffersCount = 0
+  let recoveryPendingCount = 0
+  let excludedCount = 0
+  let excludedNonItemCount = 0
+  let promotionOnlyCount = 0
+  let supersededDuplicateCount = 0
+  let postponedDeferredCount = 0
   let readyCount = 0
   let deferredCount = 0
   let needsReviewCount = 0
   let blockedCount = 0
   let publishedCount = 0
 
-  for (const offer of params.offers) {
+  const overlapResolution = resolveIntraBatchSameProductPriceOverlaps({
+    offers: params.offers,
+    manifest: params.manifest
+  })
+
+  for (const rawOffer of params.offers) {
+    const computedSuperseded =
+      rawOffer.supersededDuplicate ||
+      overlapResolution.supersededByBatchOfferKey[rawOffer.batchOfferKey] ||
+      null
+    const offer: UnifiedBatchOffer = computedSuperseded && !rawOffer.supersededDuplicate
+      ? { ...rawOffer, supersededDuplicate: computedSuperseded }
+      : rawOffer
+
+    if (!offer.recoveryParentBatchOfferKey) {
+      totalExtractedRecordsCount++
+    }
+    const prop = params.manifest?.proposals?.[offer.batchOfferKey] ?? null
     const res = classifyOfferReviewTriage({
       offer,
-      proposal: params.manifest?.proposals?.[offer.batchOfferKey] ?? null,
+      proposal: prop,
       temporaryProducts: params.manifest?.temporaryProducts,
       approval: params.manifest?.nonCatalogApprovals?.[offer.batchOfferKey] ?? null,
       targetDatabaseContext: params.targetDatabaseContext || params.manifest?.matchingDatabaseContext
     })
     byOfferKey[offer.batchOfferKey] = res
-    if (res.isPublished) publishedCount++
-    else if (res.category === 'ready') readyCount++
-    else if (res.category === 'deferred') deferredCount++
-    else if (res.category === 'needs_review') needsReviewCount++
-    else blockedCount++
+
+    // Superseded split parents are kept only in extracted lineage, never double-counted in active offers
+    if (offer.supersededByRecoverySplit) {
+      continue
+    }
+
+    resultingOffersCount++
+    const isWprNonItem = Boolean(
+      (prop as any)?.wprResolution?.status === 'non_item' ||
+        (prop as any)?.wprResolution?.autoExcludedNonItem
+    )
+    const isExcluded = Boolean(offer.recoveryExcluded || (!res.isPublished && isWprNonItem))
+
+    if (res.isPublished) {
+      publishedCount++
+    } else if (offer.supersededDuplicate || res.diagnosticKind === 'superseded_duplicate') {
+      supersededDuplicateCount++
+      excludedCount++
+      deferredCount++
+    } else if (res.category === 'promotion_only') {
+      promotionOnlyCount++
+      deferredCount++
+    } else if (isExcluded) {
+      excludedNonItemCount++
+      excludedCount++
+      deferredCount++
+    } else if (res.category === 'ready') {
+      readyCount++
+    } else if (res.category === 'deferred') {
+      postponedDeferredCount++
+      deferredCount++
+      if (!offer.recoveryDeferred && !offer.recoveryOverlayAction) {
+        recoveryPendingCount++
+      }
+    } else if (res.category === 'needs_review') {
+      needsReviewCount++
+      if (!offer.recoveryOverlayAction) {
+        recoveryPendingCount++
+      }
+    } else {
+      blockedCount++
+      if (!offer.recoveryOverlayAction) {
+        recoveryPendingCount++
+      }
+    }
   }
 
   return {
-    total: params.offers.length,
+    total: resultingOffersCount,
+    totalExtractedRecordsCount,
+    resultingOffersCount,
+    recoveryPendingCount,
+    excludedCount,
+    excludedNonItemCount,
+    promotionOnlyCount,
+    supersededDuplicateCount,
+    postponedDeferredCount,
     readyCount,
     readyToPublishCount: readyCount,
     needsReviewCount,

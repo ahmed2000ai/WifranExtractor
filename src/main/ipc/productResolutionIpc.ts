@@ -20,6 +20,9 @@ import {
   resetStaleOfferPublicationStates
 } from '../resolution/wprSessionEpochGuard'
 import { VerifiedMatchCacheService } from '../db/verifiedMatchCacheService'
+import { CatalogMatchingOrchestrator } from '../batch/catalogMatchingOrchestrator'
+import { sharedWorBatchExportService } from '../resolution/worBatchExportService'
+import { sharedWorRecoveryImportService } from '../resolution/worRecoveryImportService'
 
 function resolveTargetDbContext(explicit?: DatabaseContext): DatabaseContext {
   if (process.env.WIFRAN_DEV_UAT_HARNESS === '1') return 'DEVELOPMENT_TEST'
@@ -382,6 +385,303 @@ export function registerProductResolutionIpcHandlers(): void {
         })
       } catch (err: any) {
         logError(`wpr:reconcile error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  // =========================================================================
+  // WOR v1.0 (Wifran Offer Recovery) IPC Handlers
+  // =========================================================================
+
+  ipcMain.handle('wor:getSession', async (_event, batchId: string) => {
+    try {
+      const batchDir = sharedBatchOrchestrationService.getBatchDir(batchId)
+      return sharedWorBatchExportService.loadSession(batchDir)
+    } catch (err: any) {
+      logError(`wor:getSession error: ${err.message}`)
+      throw err
+    }
+  })
+
+  ipcMain.handle('wor:getOverlay', async (_event, batchId: string) => {
+    try {
+      const batchDir = sharedBatchOrchestrationService.getBatchDir(batchId)
+      return sharedWorBatchExportService.loadOverlay(batchDir)
+    } catch (err: any) {
+      logError(`wor:getOverlay error: ${err.message}`)
+      throw err
+    }
+  })
+
+  ipcMain.handle(
+    'wor:exportPackage',
+    async (
+      _event,
+      input: {
+        batchId: string
+        databaseContext?: DatabaseContext
+        allowOfflineEmptyCatalog?: boolean
+        saveWithDialog?: boolean
+      }
+    ) => {
+      try {
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const batchManifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
+        const matchingManifest = new CatalogMatchingOrchestrator(
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          sharedBatchOrchestrationService.getBatchesBaseDir()
+        ).loadEffectiveManifestForRead(input.batchId)
+        const wprSession = sharedWprBatchExportService.loadSession(batchDir)
+        const allowOfflineFallback = Boolean(
+          input.allowOfflineEmptyCatalog &&
+            process.env.WIFRAN_OFFLINE_UAT === '1' &&
+            ctx === 'DEVELOPMENT_TEST'
+        )
+
+        const exportRes = await withOptionalDbClient(ctx, { allowOfflineFallback }, async (client) => {
+          let catalogSnapshot: WprCatalogSnapshotData
+          if (client) {
+            catalogSnapshot = await loadActiveCatalogSnapshotFromDb(client)
+          } else if (allowOfflineFallback) {
+            catalogSnapshot = {
+              brands: [],
+              products: []
+            }
+          } else {
+            throw new Error(`DATABASE_CONNECTION_UNAVAILABLE: Unable to load authoritative catalog snapshot for WOR export (${ctx}).`)
+          }
+
+          return await sharedWorBatchExportService.exportRecoveryPackage({
+            batchId: input.batchId,
+            batchDir,
+            offers,
+            batchManifest,
+            matchingManifest,
+            wprSession,
+            databaseContext: ctx,
+            catalogSnapshot,
+            pgClient: client,
+            allowOfflineEmptyCatalog: Boolean(input.allowOfflineEmptyCatalog && !client)
+          })
+        })
+
+        let savedPath: string | null = null
+        let canceledSave = false
+        if (input.saveWithDialog && exportRes.exported && exportRes.exportRecord?.zipPath && fs.existsSync(exportRes.exportRecord.zipPath)) {
+          const pick = await dialog.showSaveDialog({
+            title: `Save WOR Input ZIP (${exportRes.exportRecord.recoveryId})`,
+            defaultPath: exportRes.exportRecord.zipFileName,
+            filters: [{ name: 'ZIP Archives', extensions: ['zip'] }]
+          })
+          if (pick.canceled || !pick.filePath) {
+            canceledSave = true
+          } else {
+            fs.copyFileSync(exportRes.exportRecord.zipPath, pick.filePath)
+            savedPath = pick.filePath
+          }
+        }
+
+        return {
+          ...exportRes,
+          savedPath,
+          canceledSave
+        }
+      } catch (err: any) {
+        logError(`wor:exportPackage error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wor:downloadZip',
+    async (_event, input: { batchId: string; recoveryId?: string }) => {
+      try {
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const session = sharedWorBatchExportService.loadSession(batchDir)
+        if (!session) throw new Error(`No WOR recovery session found for batch ${input.batchId}`)
+        const target =
+          (input.recoveryId
+            ? session.exports.find((e) => e.recoveryId === input.recoveryId)
+            : session.exports.find((e) => e.recoveryId === session.activeRecoveryId && e.status !== 'superseded') ||
+              [...session.exports].reverse().find((e) => e.status !== 'superseded')) ?? null
+        if (!target || !fs.existsSync(target.zipPath)) {
+          throw new Error(`WOR input ZIP not found for recovery job ${input.recoveryId || session.activeRecoveryId || 'latest'}.`)
+        }
+        const pick = await dialog.showSaveDialog({
+          title: `Save WOR Input ZIP (${target.recoveryId})`,
+          defaultPath: target.zipFileName,
+          filters: [{ name: 'ZIP Archives', extensions: ['zip'] }]
+        })
+        if (pick.canceled || !pick.filePath) {
+          return { canceled: true, savedPath: null }
+        }
+        fs.copyFileSync(target.zipPath, pick.filePath)
+        return {
+          canceled: false,
+          savedPath: pick.filePath,
+          sha256: target.inputArchiveSha256
+        }
+      } catch (err: any) {
+        logError(`wor:downloadZip error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wor:previewImport',
+    async (
+      _event,
+      input: {
+        batchId: string
+        rawJsonText?: string
+        fileName?: string
+        databaseContext?: DatabaseContext
+        allowOfflineEmptyCatalog?: boolean
+      }
+    ) => {
+      try {
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        let rawJsonText = input.rawJsonText ?? ''
+        let fileName = input.fileName ?? null
+        if (!rawJsonText) {
+          const pick = await dialog.showOpenDialog({
+            title: 'Select WOR v1.0 Output JSON File',
+            properties: ['openFile'],
+            filters: [{ name: 'WOR JSON', extensions: ['json'] }]
+          })
+          if (pick.canceled || pick.filePaths.length === 0) {
+            return { canceled: true, fileName: null, rawJsonText: null, preview: null }
+          }
+          const chosen = pick.filePaths[0]
+          fileName = path.basename(chosen)
+          rawJsonText = fs.readFileSync(chosen, 'utf8')
+        }
+
+        const batchManifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId, {
+          skipWorOverlay: true
+        })
+        const allowOfflineFallback = Boolean(
+          input.allowOfflineEmptyCatalog &&
+            process.env.WIFRAN_OFFLINE_UAT === '1' &&
+            ctx === 'DEVELOPMENT_TEST'
+        )
+        const preview = await withOptionalDbClient(ctx, { allowOfflineFallback }, async (client) => {
+          const catalogSnapshot = client
+            ? await loadActiveCatalogSnapshotFromDb(client)
+            : allowOfflineFallback
+              ? ({ brands: [], products: [] } as WprCatalogSnapshotData)
+              : undefined
+          return await sharedWorRecoveryImportService.previewRecoveryJson({
+            batchDir,
+            rawJsonText,
+            offers,
+            batchManifest,
+            catalogSnapshot,
+            pgClient: client,
+            allowIsolatedTestDb: Boolean(input.allowOfflineEmptyCatalog && !client)
+          })
+        })
+        return {
+          canceled: false,
+          fileName,
+          rawJsonText,
+          preview
+        }
+      } catch (err: any) {
+        logError(`wor:previewImport error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wor:importResult',
+    async (
+      _event,
+      input: {
+        batchId: string
+        rawJsonText: string
+        fileName?: string | null
+        databaseContext?: DatabaseContext
+        allowOfflineEmptyCatalog?: boolean
+      }
+    ) => {
+      try {
+        const ctx = resolveTargetDbContext(input.databaseContext)
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const batchManifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId, {
+          skipWorOverlay: true
+        })
+        const allowOfflineFallback = Boolean(
+          input.allowOfflineEmptyCatalog &&
+            process.env.WIFRAN_OFFLINE_UAT === '1' &&
+            ctx === 'DEVELOPMENT_TEST'
+        )
+        return await withOptionalDbClient(ctx, { allowOfflineFallback }, async (client) => {
+          const catalogSnapshot = client
+            ? await loadActiveCatalogSnapshotFromDb(client)
+            : allowOfflineFallback
+              ? ({
+                  brands: [],
+                  products: []
+                } as WprCatalogSnapshotData)
+              : undefined
+          return await sharedWorRecoveryImportService.importRecoveryJson({
+            batchDir,
+            rawJsonText: input.rawJsonText,
+            fileName: input.fileName ?? null,
+            offers,
+            batchManifest,
+            catalogSnapshot,
+            pgClient: client,
+            allowIsolatedTestDb: Boolean(input.allowOfflineEmptyCatalog && !client)
+          })
+        })
+      } catch (err: any) {
+        logError(`wor:importResult error: ${err.message}`)
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'wor:applyOperatorAction',
+    async (
+      _event,
+      input: {
+        batchId: string
+        batchOfferKey: string
+        action: 'approve' | 'correct' | 'defer' | 'discard'
+        patch?: Record<string, any>
+      }
+    ) => {
+      try {
+        const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
+        const target = offers.find((o) => o.batchOfferKey === input.batchOfferKey)
+        if (!target) {
+          throw new Error(`Offer "${input.batchOfferKey}" not found in batch ${input.batchId}.`)
+        }
+        const overlay = sharedWorRecoveryImportService.applyOperatorExceptionAction({
+          batchDir,
+          offer: target,
+          action: input.action,
+          patch: input.patch
+        })
+        return { overlay }
+      } catch (err: any) {
+        logError(`wor:applyOperatorAction error: ${err.message}`)
         throw err
       }
     }

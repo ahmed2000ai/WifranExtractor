@@ -26,6 +26,7 @@ import {
   computeTitleLevenshteinSimilarity
 } from '../../shared/utils/sourceIdentityAndDuplicateUtils'
 import { formatCalendarDateOnly } from '../../shared/utils/sharedOfferNormalization'
+import { hasDistinctProvisionalOrGenericDesignIdentity } from '../../shared/utils/intraBatchOverlapPolicy'
 import type { SqlQueryable } from './schemaCompatibilityService'
 
 export type PrePublicationOfferClassification =
@@ -85,6 +86,7 @@ export interface CandidateOfferSnapshot {
   regionId: string | null
   locationScope: string
   productId: number | null
+  temporaryProductId?: string | null
   titleAr: string
   titleEn: string
   offerStartDate: string | null
@@ -313,6 +315,7 @@ export function candidateSnapshotToExistingRowLike(
     region_id: cand.regionId,
     location_scope: cand.locationScope,
     product_id: cand.productId,
+    temporary_product_id: cand.temporaryProductId ?? null,
     title_en: cand.titleEn,
     title_ar: cand.titleAr,
     offer_start_date: cand.offerStartDate,
@@ -386,6 +389,23 @@ export function hasSecondaryLogicalConflict(
   // Exact verified/provisional catalog product link match
   if (candidate.productId != null && row.product_id != null) {
     return Number(row.product_id) === Number(candidate.productId)
+  }
+
+  // Distinct established provisional product identities or generic unlinked captions
+  // must never collapse visibly distinct product designs into duplicates.
+  if (
+    hasDistinctProvisionalOrGenericDesignIdentity({
+      candProductId: candidate.productId,
+      rowProductId: row.product_id ?? null,
+      candTempProductId: candidate.temporaryProductId ?? null,
+      rowTempProductId: row.temporary_product_id ?? null,
+      candTitle: candidate.titleEn || candidate.titleAr,
+      rowTitle: row.title_en || row.title_ar,
+      candVariant: candidate.variantOrFlavor,
+      rowVariant: row.variant_or_flavor || row.prod_variant
+    })
+  ) {
+    return false
   }
 
   // Without matching catalog product_id, enforce strict identity equality:
@@ -1199,6 +1219,7 @@ export function buildCandidateSnapshotFromUnifiedOffer(
     isLoyaltyRequired?: boolean
     promoMechanic?: string | null
     quantityLimitValue?: number | null
+    temporaryProductId?: string | null
   }
 ): CandidateOfferSnapshot {
   const sourceOfferId = computeStableSourceOfferId(offer)
@@ -1225,6 +1246,7 @@ export function buildCandidateSnapshotFromUnifiedOffer(
     regionId: offer.regionId || null,
     locationScope: offer.locationScope || 'national',
     productId: resolvedProductId,
+    temporaryProductId: extra?.temporaryProductId ?? null,
     titleAr: offer.titleAr || '',
     titleEn: offer.titleEn || '',
     offerStartDate: offer.offerStartDate || null,

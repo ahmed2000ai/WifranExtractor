@@ -392,6 +392,40 @@ const api = {
       batchId: string;
       databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
     }): Promise<any> => ipcRenderer.invoke('wpr:reconcile', input)
+  },
+  offerRecovery: {
+    getSession: (batchId: string): Promise<any> =>
+      ipcRenderer.invoke('wor:getSession', batchId),
+    getOverlay: (batchId: string): Promise<any> =>
+      ipcRenderer.invoke('wor:getOverlay', batchId),
+    exportPackage: (input: {
+      batchId: string;
+      databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+      allowOfflineEmptyCatalog?: boolean;
+      saveWithDialog?: boolean;
+    }): Promise<any> => ipcRenderer.invoke('wor:exportPackage', input),
+    downloadZip: (input: { batchId: string; recoveryId?: string }): Promise<any> =>
+      ipcRenderer.invoke('wor:downloadZip', input),
+    previewImport: (input: {
+      batchId: string;
+      rawJsonText?: string;
+      fileName?: string;
+      databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+      allowOfflineEmptyCatalog?: boolean;
+    }): Promise<any> => ipcRenderer.invoke('wor:previewImport', input),
+    importResult: (input: {
+      batchId: string;
+      rawJsonText: string;
+      fileName?: string | null;
+      databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+      allowOfflineEmptyCatalog?: boolean;
+    }): Promise<any> => ipcRenderer.invoke('wor:importResult', input),
+    applyOperatorAction: (input: {
+      batchId: string;
+      batchOfferKey: string;
+      action: 'approve' | 'correct' | 'defer' | 'discard';
+      patch?: Record<string, any>;
+    }): Promise<any> => ipcRenderer.invoke('wor:applyOperatorAction', input)
   }
 }
 

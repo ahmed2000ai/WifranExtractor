@@ -734,9 +734,16 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
         </div>
       )}
 
-      {/* Matching KPIs */}
+      {/* Matching KPIs & Catalog Inspector (collapsed under Advanced so primary Step 3 uses one authoritative summary) */}
       {manifest && (
-        <>
+        <details open={false} className="rounded-xl border border-slate-800 bg-slate-900/50 p-3 text-xs">
+          <summary className="cursor-pointer select-none font-semibold text-slate-300 flex flex-wrap items-center justify-between gap-2">
+            <span>📊 Advanced: Matching Details &amp; Catalog Proposals Inspector</span>
+            <span className="font-mono text-[11px] text-emerald-300">
+              {manifest.totals.totalExtractedOffers} Evaluated · ${manifest.totals.actualCostUsd.toFixed(4)} Matching Cost
+            </span>
+          </summary>
+          <div className="mt-3 space-y-4">
           <div className="grid grid-cols-2 md:grid-cols-6 gap-2.5">
             <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-lg text-center">
               <span className="text-[10px] text-slate-400">Matched Offers</span>
@@ -1111,7 +1118,8 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
               )}
             </div>
           )}
-        </>
+          </div>
+        </details>
       )}
 
       {inspectCropOffer && (

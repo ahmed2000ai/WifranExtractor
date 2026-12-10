@@ -77,6 +77,7 @@ import {
   type SystemRuntimeEpochState
 } from '../resolution/wprSessionEpochGuard'
 import { classifyOfferReviewTriage } from '../../shared/utils/reviewTriageClassifier'
+import { resolveIntraBatchSameProductPriceOverlaps } from '../../shared/utils/intraBatchOverlapPolicy'
 import { computeDocumentIdFromFingerprint } from '../../shared/utils/sourceIdentityAndDuplicateUtils'
 import { buildOfferImageStoragePath } from '../storage/storagePathBuilder'
 import {
@@ -235,7 +236,8 @@ function buildNormalizedCandidateSnapshot(
   offer: UnifiedBatchOffer,
   assessment: OfferPublicationAssessment,
   targetProductId: string | number | null,
-  catalogMatchStatusOverride?: string | null
+  catalogMatchStatusOverride?: string | null,
+  temporaryProductIdOverride?: string | null
 ) {
   const isCatalogLinked = targetProductId !== null && targetProductId !== undefined
   const catalogMatchStatus =
@@ -276,7 +278,8 @@ function buildNormalizedCandidateSnapshot(
       eachSizeUnit: offer.each_size_unit ?? null,
       isLoyaltyRequired,
       promoMechanic,
-      quantityLimitValue: qtyLimitVal
+      quantityLimitValue: qtyLimitVal,
+      temporaryProductId: temporaryProductIdOverride ?? null
     }
   )
 }
@@ -1687,9 +1690,34 @@ export class CatalogPublicationService {
     }
 
     const seenSourceOfferIds = new Map<string, string>()
+    const intraBatchOverlapResolution = resolveIntraBatchSameProductPriceOverlaps({
+      offers,
+      manifest
+    })
 
     // Analyze proposals & offer-level selective publication eligibility
     for (const offer of offers) {
+      // Split parents are superseded by durable WOR child offers; never publish both parent and child
+      if (offer.supersededByRecoverySplit) {
+        continue
+      }
+      const supersededOverlap =
+        offer.supersededDuplicate ||
+        intraBatchOverlapResolution.supersededByBatchOfferKey[offer.batchOfferKey] ||
+        null
+      if (offer.recoveryExcluded || offer.recoveryDeferred || offer.promotionOnly || supersededOverlap) {
+        deferredOfferKeys.push(offer.batchOfferKey)
+        deferredOfferReasons[offer.batchOfferKey] = [
+          supersededOverlap
+            ? supersededOverlap.reason
+            : offer.promotionOnly
+              ? (offer.promotionOnlyReason || 'Promotion-only advertisement (no comparable SKU price; excluded from consumer offer publication).')
+              : offer.recoveryOverlayReason ||
+                (offer.recoveryExcluded ? 'Excluded non-item or discarded by operator.' : 'Deferred by operator.')
+        ]
+        continue
+      }
+
       const proposal = manifest.proposals[offer.batchOfferKey]
       const approval = manifest.nonCatalogApprovals?.[offer.batchOfferKey]
       const tempId = proposal?.decision === 'temporary' ? proposal.temporaryId : null
@@ -1994,7 +2022,7 @@ export class CatalogPublicationService {
       if (!params.pgClient && !isOwnerAuthorized && !params.readOnlyInspection) {
         schemaDependenciesMet = false
         blockingReasons.push(
-          'PRODUCTION_PUBLICATION_BLOCKED: Production database (swratbmclahjyekouned) requires verified migration parity (Migrations 009 & 010) and explicit owner authorization (WIFRAN_PRODUCTION_PUBLICATION_AUTHORIZED=1 or explicit production publish confirmation).'
+          'PRODUCTION_PUBLICATION_BLOCKED: Production database (swratbmclahjyekouned) requires verified schema readiness and explicit owner authorization (WIFRAN_PRODUCTION_PUBLICATION_AUTHORIZED=1 or explicit production publish confirmation).'
         )
         schemaWarnings.push(
           'Explicit owner authorization for production publication is not present.'
@@ -2104,7 +2132,8 @@ export class CatalogPublicationService {
                 offer,
                 ass,
                 isCatalogLinked ? prodId : null,
-                safeCatalogMatchStatus
+                safeCatalogMatchStatus,
+                prop?.temporaryId ?? null
               )
             )
           }
@@ -4830,7 +4859,34 @@ export class CatalogPublicationService {
         }
       >()
 
+      const txIntraBatchOverlaps = resolveIntraBatchSameProductPriceOverlaps({
+        offers,
+        manifest
+      })
+      const txSupersededDuplicatesToJournal: Array<{
+        batchOfferKey: string
+        sourceOfferId: string
+        superseded: NonNullable<UnifiedBatchOffer['supersededDuplicate']>
+      }> = []
+
       for (const offer of offers) {
+        if (offer.supersededByRecoverySplit) {
+          prefilteredOfferContext.set(offer.batchOfferKey, {
+            proposal: manifest.proposals[offer.batchOfferKey],
+            assessment: assessOfferPublicationOutcome({
+              offer,
+              proposal: manifest.proposals[offer.batchOfferKey],
+              temporaryProducts: manifest.temporaryProducts,
+              approval: manifest.nonCatalogApprovals?.[offer.batchOfferKey]
+            }),
+            targetProductId: null,
+            wprAssociations: [],
+            isMultiMemberWprOffer: false,
+            isAlreadyPublished: false,
+            isSkippedOrQuarantined: true
+          })
+          continue
+        }
         const proposal = manifest.proposals[offer.batchOfferKey]
         const approval = manifest.nonCatalogApprovals?.[offer.batchOfferKey]
         const assessment =
@@ -4980,10 +5036,24 @@ export class CatalogPublicationService {
 
         if (
           !eligibleOfferKeySet.has(offer.batchOfferKey) ||
+          offer.promotionOnly ||
+          offer.supersededDuplicate ||
+          txIntraBatchOverlaps.supersededByBatchOfferKey[offer.batchOfferKey] ||
           assessment.outcome === 'quarantined' ||
           !validateOfferQuantityConsistency(offer).isValid
         ) {
-          if (eligibleOfferKeySet.has(offer.batchOfferKey)) {
+          const txSupDup =
+            offer.supersededDuplicate ||
+            txIntraBatchOverlaps.supersededByBatchOfferKey[offer.batchOfferKey] ||
+            null
+          if (txSupDup && !eligibleOfferKeySet.has(offer.batchOfferKey)) {
+            txSupersededDuplicatesToJournal.push({
+              batchOfferKey: offer.batchOfferKey,
+              sourceOfferId: computeStableSourceOfferId(offer),
+              superseded: txSupDup
+            })
+          }
+          if (eligibleOfferKeySet.has(offer.batchOfferKey) && !txSupDup && !offer.promotionOnly) {
             throw new Error(
               `ELIGIBILITY_INVARIANT_VIOLATION: Eligible selected offer ${offer.batchOfferKey} became unpublishable during transactional commit (${assessment.outcome}: ${assessment.quarantineReasons.join(', ') || 'quantity inconsistency'}).`
             )
@@ -5435,7 +5505,13 @@ export class CatalogPublicationService {
             ? 'candidate_pending_review'
             : effectiveAssessment.catalogMatchStatus
         txReconCandidates.push(
-          buildNormalizedCandidateSnapshot(offer, effectiveAssessment, targetProductId, txSafeCatalogMatchStatus)
+          buildNormalizedCandidateSnapshot(
+            offer,
+            effectiveAssessment,
+            targetProductId,
+            txSafeCatalogMatchStatus,
+            proposal?.temporaryId ?? null
+          )
         )
       }
 
@@ -5462,6 +5538,29 @@ export class CatalogPublicationService {
 
       reusedProductsCount += reusedExistingCatalogProductIds.size
       const tOfferTxStart = Date.now()
+
+      if (hasJournalTables && publishOperationId && txSupersededDuplicatesToJournal.length > 0) {
+        for (const item of txSupersededDuplicatesToJournal) {
+          await client.query(
+            `INSERT INTO public.publication_duplicate_skips (
+              publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
+            ) VALUES ($1, $2, $3, NULL, 'skipped_policy', $4, $5::jsonb)`,
+            [
+              publishOperationId,
+              item.batchOfferKey,
+              item.sourceOfferId,
+              item.superseded.reason,
+              JSON.stringify({
+                policy: 'lowest_advertised_price',
+                retainedBatchOfferKey: item.superseded.retainedBatchOfferKey,
+                retainedSourceOfferId: item.superseded.retainedSourceOfferId,
+                retainedPrice: item.superseded.retainedPrice,
+                supersededPrice: item.superseded.supersededPrice
+              })
+            ]
+          )
+        }
+      }
 
       // 2. Publish Eligible Approved Offers ONLY (with DUP-02 reconciliation + batched DB writes + row-level journal capture)
       const eligibleOffersForLoop = offers.filter((o) => {

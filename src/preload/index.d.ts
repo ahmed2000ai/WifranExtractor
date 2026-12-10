@@ -497,6 +497,62 @@ declare global {
           reconciliation: import('../shared/types/productResolutionV2').WprReconciliationSummary
         }>
       }
+      offerRecovery: {
+        getSession: (batchId: string) => Promise<import('../shared/types/offerRecoveryV1').WorRecoverySessionState | null>
+        getOverlay: (batchId: string) => Promise<import('../shared/types/offerRecoveryV1').WorRecoveryOverlayState | null>
+        exportPackage: (input: {
+          batchId: string
+          databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+          allowOfflineEmptyCatalog?: boolean
+          saveWithDialog?: boolean
+        }) => Promise<
+          import('../shared/types/offerRecoveryV1').WorExportResult & {
+            savedPath?: string | null
+            canceledSave?: boolean
+          }
+        >
+        downloadZip: (input: { batchId: string; recoveryId?: string }) => Promise<{
+          canceled: boolean
+          savedPath: string | null
+          sha256?: string
+        }>
+        previewImport: (input: {
+          batchId: string
+          rawJsonText?: string
+          fileName?: string
+          databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+          allowOfflineEmptyCatalog?: boolean
+        }) => Promise<{
+          canceled: boolean
+          fileName: string | null
+          rawJsonText: string | null
+          preview: import('../shared/types/offerRecoveryV1').WorImportPreviewResult | null
+        }>
+        importResult: (input: {
+          batchId: string
+          rawJsonText: string
+          fileName?: string | null
+          databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+          allowOfflineEmptyCatalog?: boolean
+        }) => Promise<{
+          outcome: 'accepted' | 'idempotent_replay' | 'rejected'
+          recoveryId: string | null
+          importOperationId: string
+          errors: string[]
+          warnings: string[]
+          counts: import('../shared/types/offerRecoveryV1').WorImportRecord['counts']
+          session: import('../shared/types/offerRecoveryV1').WorRecoverySessionState | null
+          overlay: import('../shared/types/offerRecoveryV1').WorRecoveryOverlayState | null
+        }>
+        applyOperatorAction: (input: {
+          batchId: string
+          batchOfferKey: string
+          action: 'approve' | 'correct' | 'defer' | 'discard'
+          patch?: Record<string, any>
+        }) => Promise<{
+          overlay: import('../shared/types/offerRecoveryV1').WorRecoveryOverlayState
+        }>
+      }
     }
   }
 }

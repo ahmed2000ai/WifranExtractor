@@ -271,10 +271,14 @@ export async function assessSchemaCompatibility(params: {
     const repairsRegCheck = await client.query<{ reg: string | null }>(
       `SELECT to_regclass('public.migration_applied_repairs')::text AS reg`
     )
+    let rpcErrorMsg: string | null = null
     const fnReadinessRes = details['fn:check_wifran_schema_readiness']
-      ? await client.query<{ out: Record<string, any> | null }>(
-          `SELECT public.check_wifran_schema_readiness() AS out`
-        ).catch(() => ({ rows: [] as Array<{ out: Record<string, any> | null }> }))
+      ? await client
+          .query<{ out: Record<string, any> | null }>(`SELECT public.check_wifran_schema_readiness() AS out`)
+          .catch((err: any) => {
+            rpcErrorMsg = err?.message || String(err)
+            return { rows: [] as Array<{ out: Record<string, any> | null }> }
+          })
       : { rows: [] as Array<{ out: Record<string, any> | null }> }
     const fnOut = fnReadinessRes.rows[0]?.out || null
     const hasLegacyAliasProposals = Boolean(aliasCheck.rows[0]?.reg)
@@ -290,6 +294,40 @@ export async function assessSchemaCompatibility(params: {
     if (!hasMigration009) {
       missingDependencies.push('Missing migration 009 audit / alias tables (product_alias_proposals or audit_logs)')
     }
+    if (details['fn:check_wifran_schema_readiness']) {
+      if (rpcErrorMsg) {
+        details['rpc:check_wifran_schema_readiness_exec'] = false
+        missingDependencies.push(`Schema readiness RPC check_wifran_schema_readiness() failed: ${rpcErrorMsg}`)
+      } else if (!fnOut || typeof fnOut !== 'object') {
+        details['rpc:check_wifran_schema_readiness_exec'] = false
+        missingDependencies.push('Schema readiness RPC check_wifran_schema_readiness() returned no result')
+      } else {
+        details['rpc:check_wifran_schema_readiness_exec'] = true
+        if (isNormalized028 && fnOut.schema_era !== 'wpr_007f_normalized_028') {
+          missingDependencies.push(
+            `Schema readiness RPC reported unexpected schema_era=${String(fnOut.schema_era)} (expected wpr_007f_normalized_028)`
+          )
+        }
+      }
+    }
+      if (!fnOut && isNormalized028Era) {
+        for (const flag of [
+          'has_system_runtime_state',
+          'has_publication_journal_tables',
+          'has_clean_taxonomy_v1',
+          'has_parent_offer_sources',
+          'has_offers_source_unique_idx',
+          'has_single_source_of_truth_catalog',
+          'has_nullable_loyalty_inheritance',
+          'has_derived_authoritative_pricing',
+          'has_positive_image_rights_policy',
+          'has_consumer_views_and_rpc',
+          'anon_revoked_from_internal_tables',
+          'legacy_tables_and_columns_retired'
+        ]) {
+          details[`rpc:${flag}`] = false
+        }
+      }
     if (fnOut) {
       for (const [k, v] of Object.entries(fnOut)) {
         if (typeof v === 'boolean') {
@@ -341,6 +379,24 @@ export async function assessSchemaCompatibility(params: {
     details['era:wpr_007f_normalized_028'] = isNormalized028Era
 
     // Fail closed on required RPC flags for the detected schema era (never leak false flags under compatible: true)
+      if (!fnOut && isNormalized028Era) {
+        for (const flag of [
+          'has_system_runtime_state',
+          'has_publication_journal_tables',
+          'has_clean_taxonomy_v1',
+          'has_parent_offer_sources',
+          'has_offers_source_unique_idx',
+          'has_single_source_of_truth_catalog',
+          'has_nullable_loyalty_inheritance',
+          'has_derived_authoritative_pricing',
+          'has_positive_image_rights_policy',
+          'has_consumer_views_and_rpc',
+          'anon_revoked_from_internal_tables',
+          'legacy_tables_and_columns_retired'
+        ]) {
+          details[`rpc:${flag}`] = false
+        }
+      }
     if (fnOut) {
       const baselineRequiredRpcFlags = isNormalized028Era
         ? [
@@ -521,8 +577,13 @@ export async function assessSchemaCompatibility(params: {
       baseQuantityCols.every((c) => details[`col:offers.${c}`] === true)
 
     if (missingDependencies.length > 0) {
+      const remediationHint = missingDependencies.some((d) => d.includes('has_clean_taxonomy_v1'))
+        ? 'Ensure public.categories contains only the 175 active Taxonomy v1.0 categories and zero legacy null-taxonomy rows.'
+        : isNormalized028Era
+          ? 'Verify Migration 028 schema readiness checks and authoritative database state before publishing.'
+          : 'Deploy the required versioned database migrations and re-run schema readiness checks before publishing.'
       blockingReasons.push(
-        `SCHEMA_MIGRATION_REQUIRED: Target ${params.context} database (${projectRef}) is missing required migration objects: ${missingDependencies.join('; ')}. Run controlled deployment Migrations 009 & 010 before publishing.`
+        `SCHEMA_MIGRATION_REQUIRED: Target ${params.context} database (${projectRef}) failed readiness checks: ${missingDependencies.join('; ')}. ${remediationHint}`
       )
     }
 

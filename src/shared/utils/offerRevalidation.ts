@@ -1,8 +1,9 @@
 import type { LeafletMetadataScope } from '../types/batchExtraction'
-import { detectItemDomainFromTitle } from './priceAndUnitNormalizer'
+import { detectItemDomainFromTitle, expandSharedTrailingUnitLists } from './priceAndUnitNormalizer'
 import { validateOfferQuantityConsistency } from './quantityConsistency'
 import {
   assessOfferQuantitySemanticsConflict,
+  detectUnsplitMultiPriceCompoundOffer,
   isFragmentedOrInvalidTitle,
   isValidCalendarDateIso
 } from './nonCatalogPublicationPolicy'
@@ -28,11 +29,11 @@ export interface OfferRevalidationResult {
 }
 
 const NON_BYPASSABLE_UNCONFIRMED_CONFLICTS = new Set([
-  'INCOMPLETE_VISIBLE_ASSORTMENT',
   'TEXT_VS_IMAGE_CONFLICT',
   'PRICE_ROLE_AMBIGUOUS',
   'COMPOUND_TIER_INCOMPLETE',
-  'MISSING_OR_INVALID_PROMO_PRICE'
+  'MISSING_OR_INVALID_PROMO_PRICE',
+  'UNSPLIT_MULTI_PRICE_COMPOUND_OFFER'
 ])
 
 export function normalizeArabicDigits(text: string): string {
@@ -86,7 +87,7 @@ function toBaseUnitMeasurement(
 
 export function extractUnitMeasurementsFromText(text?: string | null): NormalizedUnitMeasurement[] {
   if (!text) return []
-  const norm = normalizeArabicDigits(String(text))
+  const norm = expandSharedTrailingUnitLists(text)
   const results: NormalizedUnitMeasurement[] = []
   const rx =
     /(?:(\d+)\s*[x×*]\s*)?(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gms?|grams?|ml|mls|l|ltr|lt|liters?|litres?|كيلوجرام|كيلوغرام|كجم|كج|كيلو|جرام|غرام|جم|غ|ملل|مليلتر|مل|لتر|ليتر|ل)(?:\s*[x×*]\s*(\d+)(?![a-zA-Z\u0600-\u06FF]))?(?![a-zA-Z\u0600-\u06FF])/gi
@@ -104,12 +105,15 @@ export function detectEnArUnitVolumeConflict(params: {
   titleAr?: string | null
   eachSizeValue?: number | null
   eachSizeUnit?: string | null
+  totalContentValue?: number | null
+  totalContentUnit?: string | null
+  innerPackCount?: number | null
   saleUnitType?: string | null
   isExplicitAssorted?: boolean
 }): string | null {
   const isExplicitAssorted = Boolean(
     params.isExplicitAssorted ||
-    /assorted|متنوع/i.test(`${params.titleEn || ''} ${params.titleAr || ''}`)
+    /assorted|متنوع|مشكل/i.test(`${params.titleEn || ''} ${params.titleAr || ''}`)
   )
   const enMeasures = extractUnitMeasurementsFromText(params.titleEn)
   const arMeasures = extractUnitMeasurementsFromText(params.titleAr)
@@ -127,34 +131,86 @@ export function detectEnArUnitVolumeConflict(params: {
           `${params.eachSizeValue}${params.eachSizeUnit}`
         )
       : null
+  const structuredTotal =
+    params.totalContentValue != null &&
+    Number(params.totalContentValue) > 0 &&
+    (params.totalContentUnit || params.eachSizeUnit)
+      ? toBaseUnitMeasurement(
+          String(params.totalContentValue),
+          String(params.totalContentUnit || params.eachSizeUnit),
+          `${params.totalContentValue}${params.totalContentUnit || params.eachSizeUnit}`
+        )
+      : structured && params.innerPackCount && Number(params.innerPackCount) > 1
+        ? {
+            rawText: `${params.innerPackCount}x${structured.rawText}`,
+            count: Number(params.innerPackCount),
+            value: structured.value * Number(params.innerPackCount),
+            totalValue: structured.value * Number(params.innerPackCount),
+            unit: structured.unit
+          }
+        : null
+
+  const matchesStructuredMeasure = (m: NormalizedUnitMeasurement): boolean => {
+    const candidates = [structured, structuredTotal].filter(Boolean) as NormalizedUnitMeasurement[]
+    if (candidates.length === 0) return true
+    return candidates.some(
+      (cand) =>
+        cand.unit === m.unit &&
+        (Math.abs(m.value - cand.value) / Math.max(m.value, cand.value) <= 0.05 ||
+          Math.abs(m.totalValue - cand.value) / Math.max(m.totalValue, cand.value) <= 0.05)
+    )
+  }
 
   if (enMeasures.length > 0 && arMeasures.length > 0) {
-    // Prefer matching dimension pair (e.g. volume vs volume) so stray cross-dimension bleed ("LARGE 400G")
-    // does not obscure or false-fail a matching primary volume offer (1.5L X2 vs 1.5L X2).
+    // Check point/count mismatches on non-weight tokens like "(1500 Points)" vs "(١٠٥٠ نقطة)"
     const sameDimPairs = enMeasures.flatMap((enM) =>
       arMeasures.filter((arM) => arM.unit === enM.unit).map((arM) => ({ enM, arM }))
     )
 
     if (sameDimPairs.length > 0) {
+      // Multi-value variant lists (e.g. "30/32/36.5g" vs "٣٦,٥/٣٢/٣٠ جرام"): compare unordered sets
+      if (enMeasures.length > 1 || arMeasures.length > 1) {
+        const sameDimEn = enMeasures.filter((e) => arMeasures.some((a) => a.unit === e.unit))
+        const sameDimAr = arMeasures.filter((a) => enMeasures.some((e) => e.unit === a.unit))
+        const allEnMatched = sameDimEn.every((e) =>
+          sameDimAr.some(
+            (a) =>
+              a.unit === e.unit &&
+              (Math.abs(e.value - a.value) / Math.max(e.value, a.value) <= 0.05 ||
+                Math.abs(e.totalValue - a.totalValue) / Math.max(e.totalValue, a.totalValue) <= 0.05)
+          )
+        )
+        const allArMatched = sameDimAr.every((a) =>
+          sameDimEn.some(
+            (e) =>
+              e.unit === a.unit &&
+              (Math.abs(e.value - a.value) / Math.max(e.value, a.value) <= 0.05 ||
+                Math.abs(e.totalValue - a.totalValue) / Math.max(e.totalValue, a.totalValue) <= 0.05)
+          )
+        )
+        if ((allEnMatched && allArMatched) || (isExplicitAssorted && allEnMatched)) {
+          return null
+        }
+      }
+
       const hasAgreeingPair = sameDimPairs.some(({ enM, arM }) => {
         const maxEach = Math.max(enM.value, arM.value)
         const maxTotal = Math.max(enM.totalValue, arM.totalValue)
         const matchesEach = maxEach > 0 && Math.abs(enM.value - arM.value) / maxEach <= 0.05
         const matchesTotal = maxTotal > 0 && Math.abs(enM.totalValue - arM.totalValue) / maxTotal <= 0.05
         if (!matchesEach && !matchesTotal) return false
-        if (!structured || isExplicitAssorted) return true
+        if (!structured && !structuredTotal) return true
+        if (isExplicitAssorted) return true
 
-        const sumMeasures = enMeasures.reduce((acc, m) => acc + (m.unit === structured.unit ? m.value : 0), 0)
-        const isSumMatch = sumMeasures > 0 && Math.abs(sumMeasures - structured.value) / Math.max(sumMeasures, structured.value) <= 0.05
+        const sumMeasures = enMeasures.reduce((acc, m) => acc + (structured && m.unit === structured.unit ? m.value : 0), 0)
+        const isSumMatch = Boolean(structured && sumMeasures > 0 && Math.abs(sumMeasures - structured.value) / Math.max(sumMeasures, structured.value) <= 0.05)
 
-        return (
-          (enM.unit === structured.unit &&
-            Math.abs(enM.value - structured.value) / Math.max(enM.value, structured.value) <= 0.05) ||
-          isSumMatch
-        )
+        return matchesStructuredMeasure(enM) || isSumMatch
       })
       if (!hasAgreeingPair) {
-        if (isExplicitAssorted) return null
+        if (isExplicitAssorted && sameDimPairs.some(({ enM, arM }) => Math.abs(enM.value - arM.value) / Math.max(enM.value, arM.value) <= 0.05)) {
+          return null
+        }
         const { enM, arM } = sameDimPairs[0]
         return `EN measurement "${enM.rawText}" (${formatMeasure(enM)}) conflicts with Arabic measurement "${arM.rawText}" (${formatMeasure(arM)}).`
       }
@@ -183,8 +239,7 @@ export function detectEnArUnitVolumeConflict(params: {
         if (m.unit !== structured.unit) {
           return `Title measurement "${m.rawText}" (${formatMeasure(m)}) conflicts with structured size ${structured.rawText} (${structured.value}${structured.unit}).`
         }
-        const maxVal = Math.max(m.value, structured.value)
-        if (maxVal > 0 && Math.abs(m.value - structured.value) / maxVal > 0.05) {
+        if (!matchesStructuredMeasure(m)) {
           return `Title measurement "${m.rawText}" (${formatMeasure(m)}) conflicts with structured size ${structured.rawText} (${structured.value}${structured.unit}).`
         }
       }
@@ -417,7 +472,14 @@ export function revalidateOfferItem(params: {
   const isExplicitAssorted =
     assortmentStatus === 'unsplit_assortment' ||
     assortmentStatus === 'assorted' ||
-    /assorted|متنوع/i.test(`${titleEn} ${titleAr}`)
+    assortmentStatus === 'explicit_assortment' ||
+    assortmentStatus === 'visual_multiple_variants' ||
+    assortmentStatus === 'multiple_variants' ||
+    item.v3RetentionMode === 'unsplit_assortment' ||
+    item.v3RetentionMode === 'unsplit_non_catalog_candidate' ||
+    item.canonical?.reconciled_v3?.assortment?.status === 'explicit_assortment' ||
+    item.canonical?.reconciled_v3?.assortment?.status === 'visual_multiple_variants' ||
+    /assorted|متنوع|مشكل/i.test(`${titleEn} ${titleAr}`)
 
   const domain = detectItemDomainFromTitle(
     titleEn,
@@ -499,6 +561,9 @@ export function revalidateOfferItem(params: {
     titleAr,
     eachSizeValue: typeof item.each_size_value === 'number' ? item.each_size_value : null,
     eachSizeUnit: item.each_size_unit || null,
+    totalContentValue: typeof item.total_content_value === 'number' ? item.total_content_value : null,
+    totalContentUnit: item.total_content_unit || null,
+    innerPackCount: typeof item.inner_pack_count === 'number' ? item.inner_pack_count : null,
     saleUnitType: item.sale_unit_type || null,
     isExplicitAssorted
   })
@@ -506,6 +571,23 @@ export function revalidateOfferItem(params: {
     nextConflicts.push('EN_AR_WEIGHT_VOLUME_CONFLICT')
     quarantineReasons.push('FACT_OR_PROMO_CONFLICT', 'EN_AR_WEIGHT_VOLUME_CONFLICT')
     blockingErrors.push(unitConflictMsg)
+  }
+
+  // Non-weight point/count discrepancy check (e.g. "1500 Points" vs "١٠٥٠ نقطة")
+  const normEnPts = normalizeArabicDigits(titleEn).match(/\b(\d+(?:\.\d+)?)\s*(?:points?|pts)\b/i)
+  const normArPts = normalizeArabicDigits(titleAr).match(/\b(\d+(?:\.\d+)?)\s*(?:نقطة|نقاط)\b/i)
+  if (normEnPts && normArPts && Math.abs(Number(normEnPts[1]) - Number(normArPts[1])) > 0.01) {
+    nextConflicts.push('EN_AR_WEIGHT_VOLUME_CONFLICT')
+    quarantineReasons.push('FACT_OR_PROMO_CONFLICT', 'EN_AR_WEIGHT_VOLUME_CONFLICT')
+    blockingErrors.push(`EN points "${normEnPts[1]}" conflicts with Arabic points "${normArPts[1]}".`)
+  }
+
+  // Unsplit multi-price compound offer guard: block offers carrying multiple distinct sub-item prices
+  const compoundPriceConflict = detectUnsplitMultiPriceCompoundOffer({ offer: item })
+  if (compoundPriceConflict) {
+    nextConflicts.push('UNSPLIT_MULTI_PRICE_COMPOUND_OFFER')
+    quarantineReasons.push('UNSPLIT_MULTI_PRICE_COMPOUND_OFFER')
+    blockingErrors.push(compoundPriceConflict)
   }
 
   // Quantity / pack count conflict check
@@ -571,30 +653,54 @@ export function revalidateOfferItem(params: {
     blockingErrors.push(internalQty.reason || 'Contradictory quantity or pack fields.')
   }
 
-  // Assortment ambiguity check
-  const isAmbiguousAssortment =
-    !isExplicitAssorted &&
-    (assortmentStatus === 'visual_multiple_variants' ||
-      assortmentStatus === 'multiple_variants' ||
-      assortmentStatus === 'ambiguous')
-  if (isAmbiguousAssortment) {
-    nextConflicts.push('INCOMPLETE_VISIBLE_ASSORTMENT')
-    quarantineReasons.push('INCOMPLETE_VISIBLE_ASSORTMENT')
-    blockingErrors.push('Card shows multiple or incomplete assortment variants; confirm single-SKU identity and set assortment_status to confirmed_single_sku.')
+  // Incomplete/unsplit assortment notice: never a commercial publication blocker (exact comparison stays disabled elsewhere)
+  if (assortmentStatus === 'ambiguous' || assortmentStatus === 'visual_multiple_variants' || assortmentStatus === 'multiple_variants') {
+    warnings.push('Assortment offer has unenumerated or multiple variants; exact catalog comparison remains restricted.')
   }
 
-  // Carry over other unconfirmed extraction-time conflicts until explicitly resolved after fixing facts
+  // Carry over other unconfirmed extraction-time conflicts only if still supported by unedited raw evidence
   const isUntouchedOperatorItem = !(item.isOperatorModified || item.operatorEdited || confirmConflictResolution)
+  const cleanTitleHasBothMeasures =
+    extractUnitMeasurementsFromText(titleEn).length > 0 && extractUnitMeasurementsFromText(titleAr).length > 0
+  const rawSourceEn =
+    item.canonical?.reconciled_v3?.source_card?.raw_text?.title_en ??
+    item.canonical?.reconciled_v3?.source_card?.raw_text?.product_name_en ??
+    null
+  const rawSourceAr =
+    item.canonical?.reconciled_v3?.source_card?.raw_text?.title_ar ??
+    item.canonical?.reconciled_v3?.source_card?.raw_text?.product_name_ar ??
+    null
+  const rawConflictMsg =
+    rawSourceEn && rawSourceAr
+      ? detectEnArUnitVolumeConflict({
+          titleEn: String(rawSourceEn),
+          titleAr: String(rawSourceAr),
+          eachSizeValue: typeof item.each_size_value === 'number' ? item.each_size_value : null,
+          eachSizeUnit: item.each_size_unit || null,
+          totalContentValue: typeof item.total_content_value === 'number' ? item.total_content_value : null,
+          totalContentUnit: item.total_content_unit || null,
+          innerPackCount: typeof item.inner_pack_count === 'number' ? item.inner_pack_count : null,
+          saleUnitType: item.sale_unit_type || null,
+          isExplicitAssorted
+        })
+      : null
+  const hasRawConflictEvidence = Boolean(
+    rawConflictMsg || (!rawSourceEn && !rawSourceAr && !cleanTitleHasBothMeasures)
+  )
+
   for (const code of existingConflicts) {
     if (
       code === 'EN_AR_WEIGHT_VOLUME_CONFLICT' ||
       code === 'EN_AR_PACK_COUNT_CONFLICT'
     ) {
-      if (isUntouchedOperatorItem) {
+      if (isUntouchedOperatorItem && !cleanTitleHasBothMeasures && hasRawConflictEvidence) {
         if (!nextConflicts.includes(code)) nextConflicts.push(code)
         if (!quarantineReasons.includes('FACT_OR_PROMO_CONFLICT')) quarantineReasons.push('FACT_OR_PROMO_CONFLICT')
         if (!quarantineReasons.includes(code)) quarantineReasons.push(code)
-        blockingErrors.push(`Extraction conflict ${code} requires operator inspection and confirmation after verifying package sizes.`)
+        blockingErrors.push(
+          rawConflictMsg ||
+            `Extraction conflict ${code} requires operator inspection and confirmation after verifying package sizes.`
+        )
       }
       continue
     }
@@ -602,9 +708,9 @@ export function revalidateOfferItem(params: {
       code === 'SINGLE_DAY_OFFER_EXCEPTION' ||
       code === 'CURRENCY_UNVERIFIED_OR_CONFLICT' ||
       code === 'PROMO_QTY_VS_MFG_PACK_CONFLICT' ||
+      code === 'INCOMPLETE_VISIBLE_ASSORTMENT' ||
       (isExplicitAssorted &&
-        (code === 'INCOMPLETE_VISIBLE_ASSORTMENT' ||
-          code === 'MULTIPLE_PRODUCT_VARIANTS_DETECTED' ||
+        (code === 'MULTIPLE_PRODUCT_VARIANTS_DETECTED' ||
           code === 'WEIGHT_RANGE_UNPAIRED'))
     ) {
       continue
@@ -647,8 +753,11 @@ export function revalidateOfferItem(params: {
     item.display_unit_price_label_ar = null
     item.display_unit_price_label_en = null
   } else if (isExplicitAssorted) {
-    const combinedSizes = `${titleEn} ${titleAr} ${item.sizeOrWeight || ''}`
-    const hasMultipleSizes = /\d+(?:\.\d+)?\s*(?:ml|l|ltr|g|gm|gms|kg)\s*[\/\\,]\s*\d+(?:\.\d+)?\s*(?:ml|l|ltr|g|gm|gms|kg)/i.test(combinedSizes)
+    const combinedSizes = normalizeArabicDigits(`${titleEn} ${titleAr} ${item.sizeOrWeight || ''}`)
+    const hasMultipleSizes =
+      /\d+(?:\.\d+)?\s*(?:ml|l|ltr|g|gm|gms|kg)?\s*[\/\\,]\s*\d+(?:\.\d+)?(?:\s*[\/\\,]\s*\d+(?:\.\d+)?)*\s*(?:ml|l|ltr|g|gm|gms|kg)/i.test(
+        combinedSizes
+      )
     if (hasMultipleSizes) {
       item.unit_price = null
       item.unit_price_unit = null
@@ -658,18 +767,14 @@ export function revalidateOfferItem(params: {
     }
   }
 
-  const activeQuarantines = isExplicitAssorted
-    ? dedupQuarantines.filter((c) => !NON_BLOCKING_ASSORTMENT_CODES.has(c))
-    : dedupQuarantines
-  const activeBlocking = isExplicitAssorted
-    ? dedupBlocking.filter((msg) => !/assortment variants|single-SKU|INCOMPLETE_VISIBLE_ASSORTMENT/i.test(msg))
-    : dedupBlocking
+  const activeQuarantines = dedupQuarantines.filter((c) => !NON_BLOCKING_ASSORTMENT_CODES.has(c))
+  const activeBlocking = dedupBlocking.filter(
+    (msg) => !/assortment variants|single-SKU|INCOMPLETE_VISIBLE_ASSORTMENT/i.test(msg)
+  )
 
   const hasHardConflicts =
     activeQuarantines.length > 0 ||
-    dedupConflicts.some((c) =>
-      isExplicitAssorted ? !NON_BLOCKING_ASSORTMENT_CODES.has(c) : c !== 'SINGLE_DAY_OFFER_EXCEPTION'
-    )
+    dedupConflicts.some((c) => !NON_BLOCKING_ASSORTMENT_CODES.has(c))
   const isValid = !hasHardConflicts && activeBlocking.length === 0
 
   const nextRetentionMode = isValid
@@ -680,9 +785,7 @@ export function revalidateOfferItem(params: {
         : item.v3RetentionMode ?? null
     : 'quarantined_do_not_publish'
 
-  const finalConflicts = isExplicitAssorted
-    ? dedupConflicts.filter((c) => !NON_BLOCKING_ASSORTMENT_CODES.has(c))
-    : dedupConflicts
+  const finalConflicts = dedupConflicts.filter((c) => !NON_BLOCKING_ASSORTMENT_CODES.has(c))
 
   return {
     isValid,

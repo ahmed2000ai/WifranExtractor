@@ -113,6 +113,8 @@ export function validateOfferQuantityConsistency(offer: {
   const isCountUnit = (u: string) =>
     u === 'pcs' || u === 'pc' || u === 'piece' || u === 'pieces' || u === 'egg' || u === 'eggs' || u === 'each'
   const isL = (u: string) => u === 'l' || u === 'ltr' || u === 'lt' || u === 'liter' || u === 'litre' || u === 'liters'
+  const isDimensionalLengthUnit = (u: string) =>
+    ['cm', 'mm', 'm', 'meter', 'meters', 'in', 'inch', 'inches', 'ft', 'سم', 'ملم', 'ملمتر', 'متر', 'بوصة'].includes(u)
 
   // Convert to common base if units differ (g vs kg, ml vs l/liter)
   let eachBase = eachVal
@@ -125,13 +127,23 @@ export function validateOfferQuantityConsistency(offer: {
     if (isL(totalUnit)) totalBase = totalVal * 1000
   } else if (
     eachUnit !== totalUnit &&
-    !(isCountUnit(eachUnit) && isCountUnit(totalUnit))
+    !(isCountUnit(eachUnit) && isCountUnit(totalUnit)) &&
+    !(isDimensionalLengthUnit(eachUnit) && isDimensionalLengthUnit(totalUnit))
   ) {
     return {
       isValid: false,
       code: 'CONTRADICTORY_QUANTITY_FIELDS',
       reason: `Contradictory measurement dimensions: each_size_unit="${eachUnit}" vs total_content_unit="${totalUnit}".`
     }
+  }
+
+  // Cookware, bedding, and general merchandise sets report summed or paired dimensions (e.g. 20cm + 26cm = 46cm),
+  // not uniform mass/volume multiplication (inner_pack_count * each_size = total_content).
+  if (
+    (isDimensionalLengthUnit(eachUnit) && isDimensionalLengthUnit(totalUnit)) ||
+    (offer.sale_unit_type || '').toLowerCase() === 'set'
+  ) {
+    return { isValid: true }
   }
 
   // 3. Arithmetic consistency check: inner_pack_count * eachBase must match totalBase (within 5% margin)

@@ -50,6 +50,8 @@ import type { MatchingProgressEvent } from '../../shared/types/catalogMatching';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DatabaseContext } from '../db/databaseEnvironmentResolver';
 import { CatalogMatchingOrchestrator } from './catalogMatchingOrchestrator';
+import { applyWorRecoveryOverlayToOffers } from '../resolution/worRecoveryImportService';
+import { sharedWorBatchExportService } from '../resolution/worBatchExportService';
 import type { HybridExtractionProvider, HybridPageRunResult } from '../../shared/types/hybridExtractionV3';
 import { renderPdfPagesStreaming } from '../pdf/streamingPdfRenderService';
 import { sharedPageFirstPipelineService } from '../page-first/pageFirstPipelineService';
@@ -2477,6 +2479,21 @@ export class BatchOrchestrationService {
       reasons.push(`Date check: ${meta.validityNormalizationError}`);
     }
 
+    const currentYear = new Date().getUTCFullYear();
+    const startYear = startIso ? Number(startIso.slice(0, 4)) : null;
+    const endYear = endIso ? Number(endIso.slice(0, 4)) : null;
+    const hasAnomalousUnverifiedYear = Boolean(
+      !meta.verified &&
+        meta.discoverySource !== 'operator_verified' &&
+        ((startYear !== null && Math.abs(startYear - currentYear) > 1) ||
+          (endYear !== null && Math.abs(endYear - currentYear) > 1))
+    );
+    if (hasAnomalousUnverifiedYear) {
+      reasons.push(
+        `Anomalous extracted year (${startIso} to ${endIso} vs current ${currentYear}) requires operator verification.`
+      );
+    }
+
     const hasValidityEvidence = Boolean(
       meta.verified ||
         meta.evidenceByField?.validity?.evidenceText ||
@@ -2517,7 +2534,22 @@ export class BatchOrchestrationService {
     if (!meta.supermarketId || !meta.supermarketName) unresolved.push('retailer');
     const startIso = extractStrictIsoDate(meta.offerStartDate).date;
     const endIso = extractStrictIsoDate(meta.offerEndDate).date;
-    if (!startIso || !endIso || startIso > endIso || (!meta.verified && (meta.conflictingValidity?.length || 0) > 0)) {
+    const currentYear = new Date().getUTCFullYear();
+    const startYear = startIso ? Number(startIso.slice(0, 4)) : null;
+    const endYear = endIso ? Number(endIso.slice(0, 4)) : null;
+    const hasAnomalousUnverifiedYear = Boolean(
+      !meta.verified &&
+        meta.discoverySource !== 'operator_verified' &&
+        ((startYear !== null && Math.abs(startYear - currentYear) > 1) ||
+          (endYear !== null && Math.abs(endYear - currentYear) > 1))
+    );
+    if (
+      !startIso ||
+      !endIso ||
+      startIso > endIso ||
+      hasAnomalousUnverifiedYear ||
+      (!meta.verified && (meta.conflictingValidity?.length || 0) > 0)
+    ) {
       unresolved.push('validity');
     }
     // Note: `title` is strictly optional and NEVER marks metadata incomplete.
@@ -5472,9 +5504,22 @@ export class BatchOrchestrationService {
       offer.quarantineReasons = dynamicReval.quarantineReasons.filter(pruneResolvedMetadataError);
       offer.blockingErrors = dynamicReval.blockingErrors.filter(pruneResolvedMetadataError);
       offer.warnings = (offer.warnings || []).filter(
-        (w) =>
-          !/^(?:CURRENCY_UNVERIFIED_OR_CONFLICT|UNSUPPORTED_OR_UNVERIFIED_CURRENCY|MISSING_CRITICAL_IDENTITY_ATTRIBUTES)$/i.test(String(w)) &&
-          !(String(w) === 'PROMO_QTY_VS_MFG_PACK_CONFLICT' && !dynamicReval.conflictCodes.includes('PROMO_QTY_VS_MFG_PACK_CONFLICT'))
+        (w) => {
+          const wStr = String(w);
+          if (/^(?:CURRENCY_UNVERIFIED_OR_CONFLICT|UNSUPPORTED_OR_UNVERIFIED_CURRENCY|MISSING_CRITICAL_IDENTITY_ATTRIBUTES|INCOMPLETE_VISIBLE_ASSORTMENT)$/i.test(wStr)) {
+            return false;
+          }
+          if (
+            (wStr === 'PROMO_QTY_VS_MFG_PACK_CONFLICT' ||
+              wStr === 'EN_AR_WEIGHT_VOLUME_CONFLICT' ||
+              wStr === 'EN_AR_PACK_COUNT_CONFLICT' ||
+              wStr === 'CONTRADICTORY_QUANTITY_FIELDS') &&
+            !dynamicReval.conflictCodes.includes(wStr)
+          ) {
+            return false;
+          }
+          return true;
+        }
       );
       if (dynamicReval.v3RetentionMode) offer.v3RetentionMode = dynamicReval.v3RetentionMode;
       if (dynamicReval.imageSubjectScope !== undefined && dynamicReval.imageSubjectScope !== null) {
@@ -5652,7 +5697,7 @@ export class BatchOrchestrationService {
         undefined,
         undefined,
         this.getBatchesBaseDir()
-      ).loadManifest(batchId);
+      ).loadEffectiveManifestForRead(batchId);
     } catch {
       matchingManifest = null;
     }
@@ -5930,8 +5975,17 @@ export class BatchOrchestrationService {
       }
     }
 
+    const withWorOverlay = filters?.skipWorOverlay
+      ? unifiedOffers
+      : applyWorRecoveryOverlayToOffers({
+          batchDir: this.getBatchDir(batchId),
+          offers: unifiedOffers,
+          manifest,
+          matchingManifest
+        });
+
     // Apply filtering
-    let filtered = unifiedOffers;
+    let filtered = withWorOverlay;
     if (filters) {
       if (filters.leafletId) {
         filtered = filtered.filter((o) => o.leafletId === filters.leafletId);
@@ -6263,7 +6317,8 @@ export class BatchOrchestrationService {
       markOfferPublished(key, false);
     }
 
-    // Propagate per-item publicationState onto each leaflet's staged-draft.json (never bulk-marking deferred items)
+    // Propagate per-item publicationState onto each leaflet's staged-draft.json (never bulk-marking deferred/excluded/superseded items)
+    const worOverlayForPub = sharedWorBatchExportService.loadOverlay(this.getBatchDir(input.batchId));
     for (const leaflet of manifest.leaflets) {
       const draftPath = path.join(leaflet.workspacePath, 'staged-draft.json');
       if (!fs.existsSync(draftPath)) continue;
@@ -6276,6 +6331,23 @@ export class BatchOrchestrationService {
             const pageNum = it.pageNumber || 1;
             const sourceOfferId = it.sourceOfferId || it.id;
             const key = `${input.batchId}:${leaflet.leafletId}:${pageNum}:${sourceOfferId}`;
+            const worDec = worOverlayForPub?.sourceDecisions?.[key];
+            if (worDec?.supersededBySplit) {
+              const allChildrenPublished =
+                Array.isArray(worDec.splitChildKeys) &&
+                worDec.splitChildKeys.length > 0 &&
+                worDec.splitChildKeys.every((ck) => {
+                  const childDec = worOverlayForPub?.sourceDecisions?.[ck];
+                  return childDec?.excluded || childDec?.deferredByOperator || Boolean(manifest.publishedOffers?.[ck]);
+                });
+              if (!allChildrenPublished) {
+                allItemsPublished = false;
+              }
+              continue;
+            }
+            if (worDec?.excluded || worDec?.deferredByOperator) {
+              continue;
+            }
             if (publishedSet.has(key) || alreadyPublishedSet.has(key)) {
               it.publicationState = manifest.publishedOffers[key];
               mutated = true;
