@@ -14,6 +14,7 @@ import {
   type CrossRetailerProductGroup
 } from '../../../../shared/utils/crossRetailerGrouping'
 import type { UnifiedBatchOffer } from '../../../../shared/types/batchExtraction'
+import { LEAFLET_AI_CAP_USD } from '../../../../shared/types/costAccounting'
 
 interface CatalogMatchingWorkspaceProps {
   batchId: string
@@ -115,7 +116,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
     let unmounted = false
     void refreshStatusAndSummaries()
 
-    const unsubProgress = window.wifranExtractor.matching.onProgress?.((data) => {
+    const unsubProgress = window.wifranExtractor?.matching?.onProgress?.((data) => {
       if (unmounted || data.batchId !== batchId) return
       setProgressText(data.statusText)
       setProgressPercent(data.percent)
@@ -184,7 +185,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
     setRunStartClientMs(Date.now())
     setElapsedTickMs(0)
     setReqElapsedTickMs(0)
-    setProgressText('Resuming pending matching requests under the fixed $2.50 per-leaflet AI limit...')
+    setProgressText(`Resuming pending matching requests under the fixed $${LEAFLET_AI_CAP_USD.toFixed(2)} per-leaflet AI limit...`)
     setProgressPercent(5)
     try {
       const result = await window.wifranExtractor.matching.start({
@@ -213,7 +214,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
     setRunStartClientMs(Date.now())
     setElapsedTickMs(0)
     setReqElapsedTickMs(0)
-    setProgressText('Retrying failed/uncertain matching requests under the fixed $2.50 per-leaflet AI limit...')
+    setProgressText(`Retrying failed/uncertain matching requests under the fixed $${LEAFLET_AI_CAP_USD.toFixed(2)} per-leaflet AI limit...`)
     setProgressPercent(5)
     try {
       const result = await window.wifranExtractor.matching.retryFailedOnly({
@@ -578,7 +579,7 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
           <p className="text-[11px] text-slate-400 mt-0.5">
             {hideLegacyMatchingControls || (manifest as any)?.wprSessionId
               ? 'Populated from Product Resolver v2.0 reconciliation. Only uncertain/exceptional offers require review before publish.'
-              : 'Automatic matching shares each leaflet\x27s fixed $2.50 cumulative AI allowance. Commercially safe non-catalog offers do not require per-item approval clicks.'}
+              : `Automatic matching shares each leaflet's fixed $${LEAFLET_AI_CAP_USD.toFixed(2)} cumulative AI allowance. Commercially safe non-catalog offers do not require per-item approval clicks.`}
           </p>
         </div>
 
@@ -740,19 +741,19 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
           <summary className="cursor-pointer select-none font-semibold text-slate-300 flex flex-wrap items-center justify-between gap-2">
             <span>📊 Advanced: Matching Details &amp; Catalog Proposals Inspector</span>
             <span className="font-mono text-[11px] text-emerald-300">
-              {manifest.totals.totalExtractedOffers} Evaluated · ${manifest.totals.actualCostUsd.toFixed(4)} Matching Cost
+              {manifest.totals?.totalExtractedOffers ?? 0} Evaluated · ${(manifest.totals?.actualCostUsd ?? 0).toFixed(4)} Matching Cost
             </span>
           </summary>
           <div className="mt-3 space-y-4">
           <div className="grid grid-cols-2 md:grid-cols-6 gap-2.5">
             <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-lg text-center">
               <span className="text-[10px] text-slate-400">Matched Offers</span>
-              <p className="text-sm font-bold text-white mt-0.5">{manifest.totals.totalExtractedOffers}</p>
+              <p className="text-sm font-bold text-white mt-0.5">{manifest.totals?.totalExtractedOffers ?? 0}</p>
             </div>
             <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-lg text-center">
               <span className="text-[10px] text-slate-400">Cache / Exact ($0)</span>
               <p className="text-sm font-bold text-emerald-400 mt-0.5">
-                {manifest.totals.cacheMatchesCount + manifest.totals.deterministicMatchesCount}
+                {(manifest.totals?.cacheMatchesCount ?? 0) + (manifest.totals?.deterministicMatchesCount ?? 0)}
               </p>
             </div>
             <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-lg text-center">
@@ -769,13 +770,13 @@ export const CatalogMatchingWorkspace: React.FC<CatalogMatchingWorkspaceProps> =
             </div>
             <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-lg text-center">
               <span className="text-[10px] text-slate-400">Matching Stage Cost</span>
-              <p className={`text-sm font-bold mt-0.5 font-mono ${manifest.totals.actualCostUsd === 0 ? 'text-emerald-300' : 'text-cyan-300'}`}>
-                ${manifest.totals.actualCostUsd.toFixed(4)}
+              <p className={`text-sm font-bold mt-0.5 font-mono ${(manifest.totals?.actualCostUsd ?? 0) === 0 ? 'text-emerald-300' : 'text-cyan-300'}`}>
+                ${(manifest.totals?.actualCostUsd ?? 0).toFixed(4)}
               </p>
             </div>
           </div>
 
-          {!isMatching && manifest.status === 'completed' && manifest.totals.geminiRequestsCount === 0 && (
+          {!isMatching && manifest.status === 'completed' && (manifest.totals?.geminiRequestsCount ?? 0) === 0 && (
             <div className="p-2.5 bg-emerald-950/35 border border-emerald-800/70 rounded-lg text-xs text-emerald-200 flex items-center justify-between gap-2">
               <span>
                 Deterministic matching complete — 0 Gemini AI calls required ($0.0000 cost).

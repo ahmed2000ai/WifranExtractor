@@ -20,11 +20,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'fs
 import { extname, join } from 'path';
 import {
   getVertexAiClient,
-  getGeminiDeveloperClient,
-  isVertexAiConfigured,
-  isGeminiDeveloperConfigured
+  isVertexAiConfigured
 } from '../geminiClient';
 import { globalGeminiApiQueue } from '../globalGeminiApiQueue';
+import { LEAFLET_AI_CAP_USD } from '../../../shared/types/costAccounting';
 import { calculateGeminiCost, type GeminiTokenUsageInput } from '../geminiPricingTable';
 import {
   buildLedgerEntryFromProviderCall,
@@ -247,27 +246,13 @@ export function preflightHybridLiveProvider(
       reason: 'HYBRID_LIVE_AUTHORIZATION_REQUIRED: explicitLiveAuthorization must be explicitly true.'
     };
   }
-  if (!options.client && !options.vertexClient && !options.developerClient) {
-    const hasVertex = isVertexAiConfigured();
-    const hasDev = isGeminiDeveloperConfigured();
-    const targetModel = options.model || HYBRID_LIVE_DEFAULT_MODEL;
-
-    if (targetModel === 'gemini-3.8-flash') {
-      if (!hasVertex && !hasDev) {
-        return {
-          ok: false,
-          reason:
-            'NO_VALID_PROVIDER: Neither Vertex AI nor Gemini Developer API credentials are configured for gemini-3.8-flash.'
-        };
-      }
-    } else {
-      if (!hasDev) {
-        return {
-          ok: false,
-          reason:
-            'MISSING_GEMINI_DEVELOPER_API_KEY: Gemini Developer API key is required as the operational provider for this model. Please configure GEMINI_DEVELOPER_API_KEY.'
-        };
-      }
+  if (!options.client && !options.vertexClient) {
+    if (!isVertexAiConfigured()) {
+      return {
+        ok: false,
+        reason:
+          'VERTEX_AI_NOT_CONFIGURED: Valid Google Cloud service account credentials file (GOOGLE_APPLICATION_CREDENTIALS) and GCP_PROJECT_ID are required for Vertex AI Flex extraction.'
+      };
     }
   }
   return { ok: true, reason: null };
@@ -290,43 +275,29 @@ export function createHybridGeminiLiveProvider(
   const tier = options.tier || HYBRID_LIVE_DEFAULT_TIER;
   const timeoutMs = options.perRequestTimeoutMs ?? HYBRID_LIVE_DEFAULT_TIMEOUT_MS;
 
-  // Resolve Primary and Fallback clients
+  // Resolve Vertex AI or injected mock client ONLY (FO-04: zero Gemini Developer API dispatch/fallback)
   let primaryClient: MinimalGenAiClient | undefined;
   let fallbackClient: MinimalGenAiClient | undefined;
 
   if (options.client) {
     primaryClient = options.client;
     fallbackClient = undefined;
-  } else if (options.vertexClient || options.developerClient) {
-    primaryClient = options.vertexClient || options.developerClient;
-    fallbackClient = options.vertexClient && options.developerClient ? options.developerClient : undefined;
+  } else if (options.vertexClient) {
+    primaryClient = options.vertexClient;
+    fallbackClient = undefined;
   } else {
-    const isFlashHigh = model === 'gemini-3.8-flash';
-    if (isFlashHigh) {
-      if (isVertexAiConfigured()) {
-        primaryClient = getVertexAiClient() as unknown as MinimalGenAiClient;
-        if (isGeminiDeveloperConfigured()) {
-          fallbackClient = getGeminiDeveloperClient() as unknown as MinimalGenAiClient;
-        }
-      } else if (isGeminiDeveloperConfigured()) {
-        primaryClient = getGeminiDeveloperClient() as unknown as MinimalGenAiClient;
-      }
-    } else {
-      primaryClient = getGeminiDeveloperClient() as unknown as MinimalGenAiClient;
-      fallbackClient = undefined;
-    }
+    primaryClient = getVertexAiClient() as unknown as MinimalGenAiClient;
+    fallbackClient = undefined;
   }
 
   if (!primaryClient) {
-    throw new Error('NO_ACTIVE_GENAI_CLIENT: Neither primary nor fallback Gemini client could be initialized.');
+    throw new Error('NO_ACTIVE_GENAI_CLIENT: Vertex AI Gemini client could not be initialized.');
   }
 
-  const isPrimaryVertex = Boolean((primaryClient as any).vertexai);
+  const isPrimaryVertex = options.client ? false : true;
   const initialApiProvider: 'vertex_ai' | 'gemini_developer' | 'mock' = options.client
     ? 'mock'
-    : isPrimaryVertex
-      ? 'vertex_ai'
-      : 'gemini_developer';
+    : 'vertex_ai';
 
   const configuredPageMaxOutputTokens = options.maxOutputTokens ?? HYBRID_LIVE_DEFAULT_MAX_OUTPUT_TOKENS;
   const configuredCropMaxOutputTokens = Math.max(
@@ -1443,7 +1414,7 @@ export function createHybridGeminiLiveProvider(
           recoverableTimeout: false,
           capacityUnavailable: false,
           errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
-          errorMessage: auxRes1.reason || 'Per-leaflet $2.50 budget cap reached before Gemini API call.',
+          errorMessage: auxRes1.reason || `Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} budget cap reached before Gemini API call.`,
           outcomeUnknown: false,
           usageReported: false,
           durationMs: 0,
@@ -1847,7 +1818,7 @@ export function createHybridGeminiLiveProvider(
           recoverableTimeout: false,
           capacityUnavailable: false,
           errorCode: 'LEAFLET_AI_CAP_EXCEEDED',
-          errorMessage: auxFallbackRes.reason || 'Per-leaflet $2.50 AI cap reached before provider failover.',
+          errorMessage: auxFallbackRes.reason || `Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} AI cap reached before provider failover.`,
           outcomeUnknown,
           finishReason: primaryLedger.finishReason ?? null,
           usageReported: primaryLedger.usageStatus === 'measured',
@@ -2099,11 +2070,7 @@ export function createHybridGeminiLiveProvider(
     };
   }
 
-  const activeProviderId = fallbackClient
-    ? `vertex_gemini_${model}_${tier}_with_dev_fallback`
-    : initialApiProvider === 'gemini_developer'
-      ? `gemini_dev_${model}_${tier}`
-      : `vertex_gemini_${model}_${tier}`;
+  const activeProviderId = `vertex_gemini_${model}_${tier}`;
 
   return {
     providerId: activeProviderId,

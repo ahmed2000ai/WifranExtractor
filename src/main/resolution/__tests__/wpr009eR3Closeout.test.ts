@@ -28,9 +28,79 @@ import {
   applyWorRecoveryOverlayToOffers,
   mergeWorRecoveryIntoManifest
 } from '../worRecoveryImportService'
-import { loadActiveCatalogSnapshotFromDb } from '../wprBatchExportService'
+import { loadActiveCatalogSnapshotFromDb, sharedWprBatchExportService } from '../wprBatchExportService'
+import type { WprResolutionSessionState } from '../../../shared/types/productResolutionV2'
 import { loadSystemRuntimeState } from '../wprSessionEpochGuard'
 import { readZipBuffer } from '../wprZipArchive'
+
+function writeCompletedWprSessionForR3Test(params: {
+  batchDir: string
+  batchId: string
+  offers: UnifiedBatchOffer[]
+  resetGeneration: number
+  catalogEpochId: string
+}): void {
+  const nowIso = '2026-12-10T00:01:00Z'
+  const session: WprResolutionSessionState = {
+    schemaVersion: 'wifran.wpr_session/2.0',
+    batchId: params.batchId,
+    extractionSessionId: `ext_${params.batchId}`,
+    databaseContext: 'DEVELOPMENT_TEST',
+    resetGeneration: params.resetGeneration,
+    catalogEpochId: params.catalogEpochId,
+    totalExtractedOffers: params.offers.length,
+    totalEligibleOffers: params.offers.length,
+    excludedOffers: [],
+    batches: [
+      {
+        resBatchId: `${params.batchId}_wpr_b01`,
+        batchVersion: 1,
+        status: 'reconciled',
+        offerCount: params.offers.length,
+        expectedOfferIds: params.offers.map((o) => o.batchOfferKey),
+        offerKeyByUniqueId: Object.fromEntries(params.offers.map((o) => [o.batchOfferKey, o.batchOfferKey])),
+        uniqueIdByOfferKey: Object.fromEntries(params.offers.map((o) => [o.batchOfferKey, o.batchOfferKey])),
+        sourceLeaflets: [],
+        inputArchiveSha256: 'test_wpr_in_sha',
+        importedResultSha256: 'test_wpr_res_sha',
+        zipPath: '',
+        exportedAt: nowIso,
+        importedAt: nowIso,
+        validationResult: {
+          validatedOfferIds: params.offers.map((o) => o.batchOfferKey),
+          productBearingCount: params.offers.length,
+          nonItemPromotionsCount: 0,
+          unidentifiedCount: 0,
+          publicationReadyCount: params.offers.length,
+          exceptionalReviewCount: 0,
+          newProductsProposedCount: 0,
+          warnings: []
+        } as any
+      } as any
+    ],
+    reconciliation: {
+      reconciledAt: nowIso,
+      totalReconciledOffers: params.offers.length,
+      newProductsMergedAcrossBatchesCount: 0,
+      newProductsDeduplicatedAgainstDbCount: 0,
+      supportedNewProductsCount: 0,
+      provisionalNewProductsCount: 0,
+      reusedBrandsCount: 0,
+      newBrandsStagedCount: 0,
+      categoryAssignmentsCount: 0,
+      publicationReadyOffersCount: params.offers.length,
+      exceptionalReviewOffersCount: 0,
+      decisionsByOfferKey: Object.fromEntries(
+        params.offers.map((o) => [o.batchOfferKey, { status: 'mapped', scope: 'single', coverage: 'complete' }])
+      )
+    } as any,
+    completenessGate: {} as any,
+    imports: [],
+    createdAt: nowIso,
+    updatedAt: nowIso
+  }
+  sharedWprBatchExportService.saveSessionAtomic(params.batchDir, session)
+}
 
 const DOCS_DIR = path.resolve(process.cwd(), 'project-knowledge/wifran_docs')
 const MIGRATIONS_001_028 = [
@@ -582,6 +652,14 @@ describe('WPR-009E-R3 Recovery, Overlap, Promotion-Only & Closeout Suite', () =>
     } as any
 
     const snapshot = await loadActiveCatalogSnapshotFromDb(client)
+    const ep585 = await loadSystemRuntimeState(client)
+    writeCompletedWprSessionForR3Test({
+      batchDir,
+      batchId,
+      offers,
+      resetGeneration: ep585.resetGeneration,
+      catalogEpochId: ep585.catalogEpochId
+    })
     const exp = await exporter.exportRecoveryPackage({
       batchId,
       batchDir,
@@ -1547,6 +1625,14 @@ describe('WPR-009E-R3 Recovery, Overlap, Promotion-Only & Closeout Suite', () =>
     } as any
 
     const snapshot = await loadActiveCatalogSnapshotFromDb(client)
+    const ep1550 = await loadSystemRuntimeState(client)
+    writeCompletedWprSessionForR3Test({
+      batchDir,
+      batchId,
+      offers: [item],
+      resetGeneration: ep1550.resetGeneration,
+      catalogEpochId: ep1550.catalogEpochId
+    })
     const exp = await exporter.exportRecoveryPackage({
       batchId,
       batchDir,

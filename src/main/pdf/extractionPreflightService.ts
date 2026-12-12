@@ -3,6 +3,7 @@ import { existsSync } from 'fs';
 import { basename } from 'path';
 import { sharedBatchOrchestrationService } from '../batch/batchOrchestrationService';
 import { estimateBatchApiCost } from '../../shared/utils/geminiPricingAndCostEstimator';
+import { LEAFLET_AI_CAP_USD } from '../../shared/types/costAccounting';
 import type {
   PreflightLeafletSummary,
   ExtractionPreflightResult,
@@ -304,7 +305,7 @@ export class ExtractionPreflightService {
       totalPayablePages += l.payablePages.length;
     });
 
-    // 5. Calculate informational estimates under fixed $2.50 per-leaflet policy
+    // 5. Calculate informational estimates under fixed per-leaflet policy
     const costEstimate = estimateBatchApiCost({
       targetPageCount: totalPayablePages,
       extractionPipelineMode: pipelineMode,
@@ -312,7 +313,7 @@ export class ExtractionPreflightService {
       tier
     });
 
-    const fixedBatchInfoCapUsd = Number((preflightLeaflets.length * 2.5).toFixed(2));
+    const fixedBatchInfoCapUsd = Number((preflightLeaflets.length * LEAFLET_AI_CAP_USD).toFixed(2));
 
     return {
       ok: true,

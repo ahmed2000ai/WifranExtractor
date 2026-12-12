@@ -40,16 +40,15 @@ describe('WIFRAN-005J-UAT-FIX-06 — Consolidated Authorization, Auto-Accepted B
     );
 
     expect(screen.getByText(/Estimated Total Cost/i)).toBeInTheDocument();
-    const capInput = screen.getByLabelText(/Maximum Authorized Spending Cap \(USD\)/i) as HTMLInputElement;
-    expect(Number(capInput.value)).toBeGreaterThan(0);
+    expect(screen.getByText(/Per-Leaflet Fixed Maximum/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$4\.85 \/ leaflet/i)).toBeInTheDocument();
 
-    fireEvent.change(capInput, { target: { value: '0.2500' } });
     const startBtn = screen.getByRole('button', { name: /Start Processing \(1 Leaflet, 2 Pages\)/i });
     fireEvent.click(startBtn);
 
     expect(onStart).toHaveBeenCalledWith(
       expect.objectContaining({
-        approvedMaxBudgetUsd: 0.25,
+        approvedMaxBudgetUsd: 4.85,
         targetDatabaseContext: 'PRODUCTION_UI'
       })
     );

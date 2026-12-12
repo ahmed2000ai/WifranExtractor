@@ -6,6 +6,9 @@ import type {
   ProcessingStageStatus
 } from '../../../../shared/types/batchExtraction';
 import { estimateBatchApiCost } from '../../../../shared/utils/geminiPricingAndCostEstimator';
+import { LEAFLET_AI_CAP_USD } from '../../../../shared/types/costAccounting';
+import { computeBatchWorkflowState } from '../../../../shared/utils/batchWorkflowState';
+import type { WprResolutionSessionState } from '../../../../shared/types/productResolutionV2';
 import { BatchWorkflowStepper } from './BatchWorkflowStepper';
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard';
 import { LiveActivityTraceDrawer } from './LiveActivityTraceDrawer';
@@ -43,6 +46,7 @@ export function BatchProgressDashboard({
   onSwitchBatch
 }: BatchProgressDashboardProps): JSX.Element {
   const [manifest, setManifest] = useState<BatchManifest | null>(null);
+  const [wprSession, setWprSession] = useState<WprResolutionSessionState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
@@ -60,6 +64,7 @@ export function BatchProgressDashboard({
   const [isRecoveringDeterministic, setIsRecoveringDeterministic] = useState(false);
   const [isReconcilingSplit, setIsReconcilingSplit] = useState(false);
   const [deterministicRecoveryReport, setDeterministicRecoveryReport] = useState<string | null>(null);
+  const [showAdvancedDetails, setShowAdvancedDetails] = useState(false);
 
   // Tracks the batch ID for which initial default selection has been established
   const initializedBatchIdRef = useRef<string | null>(null);
@@ -86,6 +91,13 @@ export function BatchProgressDashboard({
       const data = await window.wifranExtractor.batch.getManifest(batchId);
       if (data) {
         setManifest(data);
+        const stillRunning = data.status === 'extracting' || data.status === 'validating';
+        if (!stillRunning && window.wifranExtractor?.productResolution?.getSession) {
+          window.wifranExtractor.productResolution
+            .getSession(batchId)
+            .then((sess) => setWprSession(sess ?? null))
+            .catch(() => undefined);
+        }
         const selectableLeafletIds = data.leaflets
           .filter((l) => l.transferStatus !== 'transferred' && l.publicationStatus !== 'published')
           .map((l) => l.leafletId);
@@ -173,25 +185,49 @@ export function BatchProgressDashboard({
     }
   };
 
-  // Auto-advance newly authorized batches once into Step 3 when extraction finishes or auto-matching begins
+  const handleRetryFailedPages = async (leafletId?: string) => {
+    if (!manifest) return;
+    const isHybridV3Batch = manifest.extractionPipelineMode === 'hybrid_v3';
+    if (isHybridV3Batch && (!authHybridFeature || !authHybridLive)) {
+      setError('Retrying failed Hybrid V3 pages requires explicit authorization for feature scope and live Gemini calls.');
+      return;
+    }
+    setIsResuming(true);
+    setError(null);
+    try {
+      const updated = await window.wifranExtractor.batch.retryFailedPages({
+        batchId,
+        leafletId,
+        targetDatabaseContext: manifest.approvedScope?.targetDatabaseContext ?? 'PRODUCTION_UI',
+        approvedMaxBudgetUsd: manifest.approvedScope?.approvedMaxBudgetUsd ?? null,
+        hybridV3ExplicitAuthorization: isHybridV3Batch ? authHybridFeature : undefined,
+        hybridV3FeatureEnabled: isHybridV3Batch ? authHybridFeature : undefined,
+        hybridV3ExplicitLiveAuthorization: isHybridV3Batch ? authHybridLive : undefined
+      });
+      setManifest(updated);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setIsResuming(false);
+    }
+  };
+
+  // Auto-advance newly authorized batches once into Step 3 ONLY when extraction completes cleanly
   useEffect(() => {
     if (!autoAdvanceToStep3OnReady || !onAutoAdvanceToStep3 || !manifest) return;
     if (manifest.batchId !== batchId) return;
     if (autoAdvancedBatchIdRef.current === batchId) return;
 
-    const stageMatching = liveProcessingStages?.matching ?? manifest.processingStages?.matching ?? manifest.matchingSummary?.status;
-    const extractionFinished =
-      manifest.status === 'completed' ||
-      manifest.status === 'completed_with_errors' ||
-      stageMatching === 'running' ||
-      stageMatching === 'completed' ||
-      stageMatching === 'failed';
+    const effectiveManifest: BatchManifest = liveProcessingStages
+      ? { ...manifest, processingStages: liveProcessingStages }
+      : manifest;
+    const wf = computeBatchWorkflowState({ batchManifest: effectiveManifest, wprSession });
 
-    if (extractionFinished && (manifest.totals.completedPdfs > 0 || manifest.totals.totalOffers > 0)) {
+    if (wf.extraction.isComplete && wf.extraction.canEnterStep3) {
       autoAdvancedBatchIdRef.current = batchId;
       onAutoAdvanceToStep3();
     }
-  }, [autoAdvanceToStep3OnReady, onAutoAdvanceToStep3, manifest, batchId, liveProcessingStages]);
+  }, [autoAdvanceToStep3OnReady, onAutoAdvanceToStep3, manifest, batchId, liveProcessingStages, wprSession]);
 
   if (loading && !manifest) {
     return (
@@ -225,7 +261,11 @@ export function BatchProgressDashboard({
       ? Math.round((totals.completedPdfs / totals.totalPdfs) * 100)
       : 0;
 
-  const canPreview = totals.completedPdfs > 0 || totals.totalOffers > 0;
+  const workflowManifest: BatchManifest = liveProcessingStages
+    ? { ...manifest, processingStages: liveProcessingStages }
+    : manifest;
+  const workflowState = computeBatchWorkflowState({ batchManifest: workflowManifest, wprSession });
+  const canPreview = workflowState.extraction.canEnterStep3;
   const canResume = manifest.status === 'cancelled' || manifest.status === 'completed_with_errors' || manifest.status === 'failed';
   const isPreStart = manifest.status === 'created';
   const isHybridV3 = manifest.extractionPipelineMode === 'hybrid_v3';
@@ -263,6 +303,13 @@ export function BatchProgressDashboard({
 
   const handleSplitOrContinue = async () => {
     if (!manifest || selectedLeafletIds.length === 0) return;
+    if (workflowState.extraction.isRunning || !canPreview) {
+      setError(
+        workflowState.extraction.blockingReasons.join(', ') ||
+          'Extraction must complete cleanly without failed/skipped pages before advancing to Step 3.'
+      );
+      return;
+    }
     if (isAllActiveSelected) {
       onOpenUnifiedPreview();
       return;
@@ -414,13 +461,28 @@ export function BatchProgressDashboard({
   const effectiveModel = b1Sel?.model || rawModel || 'gemini-3.8-flash';
   const effectiveThinking = b1Sel?.thinkingLevel || (effectiveModel.includes('hydrogen') ? 'MEDIUM' : 'HIGH');
   const engineLabel = b1Sel
-    ? b1Sel.fallbackProvider
-      ? `${b1Sel.label} (Vertex AI Flex Primary • Dev API Fallback)`
-      : `${b1Sel.label} (${b1Sel.provider === 'vertex_ai' ? 'Vertex AI' : 'Developer API'} ${executionMode.toUpperCase()})`
+    ? `${b1Sel.label} (Vertex AI ${executionMode.toUpperCase()})`
     : effectiveModel.includes('flash')
-      ? `Gemini 3.8 Flash ${effectiveThinking} (Vertex AI Flex Primary • Dev API Fallback)`
-      : `Gemini 4 Hydrogen ${effectiveThinking} (Developer API ${executionMode.toUpperCase()})`;
+      ? `Gemini 3.8 Flash ${effectiveThinking} (Vertex AI ${executionMode.toUpperCase()})`
+      : `Gemini 4 Hydrogen ${effectiveThinking} (Vertex AI ${executionMode.toUpperCase()})`;
   const effectiveDpi = manifest.renderDpi || 200;
+  const totalSelectedPages = totals.totalPages || 0;
+  const completedPagesUnique = Math.min(totalSelectedPages || totals.pagesProcessed, totals.pagesProcessed || 0);
+  const failedRetryPagesCount = workflowState.extraction.failedPagesCount || 0;
+  const remainingPagesCount = Math.max(0, totalSelectedPages - completedPagesUnique - failedRetryPagesCount);
+  const elapsedMinutes = activeExtractionSeconds > 0 ? activeExtractionSeconds / 60 : 0;
+  const throughputPagesPerMin =
+    completedPagesUnique >= 1 && elapsedMinutes > 0 ? completedPagesUnique / elapsedMinutes : null;
+  const etaSeconds =
+    isRunning && completedPagesUnique >= 3 && activeExtractionSeconds > 0 && remainingPagesCount > 0
+      ? Math.round((activeExtractionSeconds / completedPagesUnique) * remainingPagesCount)
+      : null;
+  const formatSecondsCompact = (secs: number): string => {
+    if (secs < 60) return `${secs}s`;
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}m ${s}s`;
+  };
   const dimensions = manifest.transmittedImageDimensions ||
     (manifest.leaflets?.[0]?.renderedPageDimensions
       ? {
@@ -438,6 +500,7 @@ export function BatchProgressDashboard({
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl space-y-6">
       <BatchWorkflowStepper
         currentStep={2}
+        disabledSteps={canPreview ? [] : [3, 4]}
         onStepClick={(step) => {
           if (step === 1) onBackToSelector();
           if (step >= 3 && canPreview) onOpenUnifiedPreview();
@@ -458,12 +521,24 @@ export function BatchProgressDashboard({
           <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
             <span>Engine: <strong className="text-indigo-300 font-semibold">{engineLabel}</strong></span>
             <span>•</span>
-            <span>Resolution: <strong className="text-cyan-300 font-mono">{effectiveDpi} DPI ({effectiveDpi === 400 ? 'High-Res' : 'Standard'})</strong></span>
-            <span>•</span>
-            <span>Dimensions: <strong className="text-amber-200 font-mono">{dimensionsLabel}</strong></span>
-            <span>•</span>
-            <span>Pipeline: <strong className="text-slate-300 font-mono">{manifest.extractionPipelineMode === 'hybrid_v3' ? 'Hybrid V3' : 'Legacy PageFirst'}</strong></span>
+            <span>Selected Pages: <strong className="text-slate-200 font-mono">{totalSelectedPages}</strong></span>
+            <button
+              type="button"
+              onClick={() => setShowAdvancedDetails((v) => !v)}
+              className="ml-1 px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-300 rounded"
+            >
+              {showAdvancedDetails ? '▾ Hide Technical Details' : '▸ Advanced Details'}
+            </button>
           </p>
+          {showAdvancedDetails && (
+            <p className="text-[11px] text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
+              <span>Resolution: <strong className="text-cyan-300">{effectiveDpi} DPI ({effectiveDpi === 400 ? 'High-Res' : 'Standard'})</strong></span>
+              <span>•</span>
+              <span>Dimensions: <strong className="text-amber-200">{dimensionsLabel}</strong></span>
+              <span>•</span>
+              <span>Pipeline: <strong className="text-slate-300">{manifest.extractionPipelineMode === 'hybrid_v3' ? 'Hybrid V3' : 'Legacy PageFirst'}</strong></span>
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-3">
@@ -536,7 +611,7 @@ export function BatchProgressDashboard({
             <div className="font-bold text-white flex items-center gap-2">
               <span>⚡</span>
               <span>
-                Step 2 — Authorized Scope ({manifest.leaflets.length} Leaflet(s) • {totals.totalPages} Page(s) • Fixed max $2.50 / leaflet)
+                Step 2 — Authorized Scope ({manifest.leaflets.length} Leaflet(s) • {totals.totalPages} Page(s) • Fixed max ${LEAFLET_AI_CAP_USD.toFixed(2)} / leaflet)
               </span>
             </div>
             <p className="text-slate-400 text-[11px] mt-0.5">
@@ -576,6 +651,61 @@ export function BatchProgressDashboard({
           >
             {isStarting ? 'Starting Processing...' : '▶ Start Processing'}
           </button>
+        </div>
+      )}
+
+      {/* Failed / skipped page warning & recovery status */}
+      {!workflowState.extraction.isRunning && workflowState.extraction.hasFailedOrSkippedPages && (
+        <div
+          data-testid="step2-incomplete-extraction-banner"
+          className="p-3.5 rounded-xl bg-amber-950/50 border border-amber-700/80 text-xs text-amber-200 space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-amber-100">
+              ⚠ Incomplete Extraction — {workflowState.extraction.failedPagesCount} failed/skipped page(s) across{' '}
+              {workflowState.extraction.incompleteLeafletsCount} leaflet(s)
+            </div>
+            <button
+              type="button"
+              data-testid="retry-failed-pages-button"
+              onClick={() => handleRetryFailedPages()}
+              disabled={isResuming || (isHybridV3 && (!authHybridFeature || !authHybridLive))}
+              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white font-bold rounded-lg transition-colors"
+            >
+              {isResuming ? 'Retrying Failed Pages...' : '↻ Retry Failed Pages'}
+            </button>
+          </div>
+          <div className="text-[11px] text-amber-200/90">
+            {manifest.leaflets
+              .filter((l) => (l.failedPageNumbers?.length ?? 0) > 0)
+              .map((l) => `${l.fileName}: failed page(s) [${(l.failedPageNumbers || []).join(', ')}]`)
+              .join(' • ') || 'Affected leaflet pages must be retried or resumed before starting WPR.'}
+          </div>
+          {isHybridV3 && !canResume && (
+            <div className="pt-1 space-y-1 text-[11px]">
+              <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={authHybridFeature}
+                  onChange={(e) => setAuthHybridFeature(e.target.checked)}
+                />
+                <span>Authorize Hybrid V3 targeted failed-page recovery scope.</span>
+              </label>
+              <label className="flex items-center gap-2 text-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={authHybridLive}
+                  onChange={(e) => setAuthHybridLive(e.target.checked)}
+                />
+                <span>Authorize paid live Gemini API calls for failed page(s) only.</span>
+              </label>
+            </div>
+          )}
+          {!canPreview && (
+            <div className="text-[11px] text-rose-200 font-semibold">
+              Step 3 (Review / WPR) is locked until extraction completes cleanly or failed pages are recovered.
+            </div>
+          )}
         </div>
       )}
 
@@ -656,12 +786,11 @@ export function BatchProgressDashboard({
           />
         </div>
 
-        {/* Sub-stage pipeline indicators (Extraction -> Metadata -> Crops -> Catalog Matching) */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 pt-2">
+        {/* Sub-stage pipeline indicators (Extraction -> Metadata Discovery -> Offer Crops) */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-2">
           {renderStagePill('1. Extraction', effectiveStages.extraction, manifest.stageDurationsMs?.b1Extraction)}
           {renderStagePill('2. Metadata Discovery', effectiveStages.metadata, manifest.stageDurationsMs?.metadata)}
-          {renderStagePill('3. Offer & Product Crops', effectiveStages.crops, manifest.stageDurationsMs?.crops)}
-          {renderStagePill('4. Cross-Leaflet Matching', effectiveStages.matching, manifest.stageDurationsMs?.matching)}
+          {renderStagePill('3. Offer Crops', effectiveStages.crops, manifest.stageDurationsMs?.crops)}
         </div>
 
         {manifest.matchingSummary?.status === 'failed' && manifest.matchingSummary?.error && (
@@ -682,43 +811,48 @@ export function BatchProgressDashboard({
         )}
       </div>
 
-      {/* Aggregated Totals Banner */}
+      {/* Simplified Extraction Progress Summary (FO-05) */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
         <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-          <span className="text-[11px] text-slate-400">Total Leaflets</span>
-          <p className="text-base font-bold text-white mt-0.5">{totals.totalPdfs}</p>
+          <span className="text-[11px] text-slate-400">Selected Pages</span>
+          <p className="text-base font-bold text-white mt-0.5 font-mono">{totalSelectedPages}</p>
+          <p className="text-[10px] text-slate-500 mt-0.5">{totals.totalPdfs} leaflet(s)</p>
         </div>
         <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-          <span className="text-[11px] text-emerald-400">Completed</span>
-          <p className="text-base font-bold text-emerald-400 mt-0.5">{totals.completedPdfs}</p>
+          <span className="text-[11px] text-emerald-400">Completed Pages</span>
+          <p className="text-base font-bold text-emerald-400 mt-0.5 font-mono">{completedPagesUnique}</p>
+          <p className="text-[10px] text-slate-500 mt-0.5">{totals.totalOffers} offer(s)</p>
         </div>
         <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-          <span className="text-[11px] text-rose-400">Failed</span>
-          <p className="text-base font-bold text-rose-400 mt-0.5">{totals.failedPdfs}</p>
+          <span className="text-[11px] text-indigo-400">{isRunning ? 'Active / Remaining' : 'Remaining'}</span>
+          <p className="text-base font-bold text-indigo-300 mt-0.5 font-mono">{remainingPagesCount}</p>
         </div>
         <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-          <span className="text-[11px] text-slate-400">Pages Processed</span>
-          <p className="text-base font-bold text-indigo-400 mt-0.5">
-            {totals.pagesProcessed} / {totals.totalPages}
+          <span className="text-[11px] text-rose-400">Failed / Retry</span>
+          <p className="text-base font-bold text-rose-400 mt-0.5 font-mono">{failedRetryPagesCount}</p>
+        </div>
+        <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
+          <span className="text-[11px] text-slate-400">Elapsed / ETA</span>
+          <p className="text-sm font-bold text-slate-200 mt-0.5 font-mono">
+            {isRunning ? formatSecondsCompact(activeExtractionSeconds) : formatDuration(manifest.stageDurationsMs?.total) || '—'}
+            {etaSeconds !== null ? ` · ETA ${formatSecondsCompact(etaSeconds)}` : ''}
+          </p>
+          <p className="text-[10px] text-slate-500 mt-0.5 font-mono">
+            {throughputPagesPerMin !== null ? `${throughputPagesPerMin.toFixed(1)} pg/min` : isRunning ? 'Sampling...' : 'Ready'}
           </p>
         </div>
         <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-          <span className="text-[11px] text-slate-400">Offers Extracted</span>
-          <p className="text-base font-bold text-amber-400 mt-0.5">{totals.totalOffers}</p>
-        </div>
-        <div className="bg-slate-950/70 border border-slate-800 p-3 rounded-lg text-center">
-          <span className="text-[11px] text-slate-400">Actual API Cost</span>
+          <span className="text-[11px] text-slate-400">Measured API Cost</span>
           <p className="text-base font-bold text-cyan-400 mt-0.5 font-mono">${totals.totalCostUsd.toFixed(4)}</p>
-          {typeof manifest.costSummary?.totalApiCalls === 'number' && (
-            <p className="text-[10px] text-slate-400 mt-0.5 font-mono">
-              {manifest.costSummary.totalApiCalls} call(s) · Fixed max $2.50 / leaflet
-            </p>
-          )}
+          <p className="text-[10px] text-slate-400 mt-0.5 font-mono">
+            {typeof manifest.costSummary?.totalApiCalls === 'number' ? `${manifest.costSummary.totalApiCalls} call(s) · ` : ''}
+            Max ${(manifest.costSummary?.leafletCapUsd ?? LEAFLET_AI_CAP_USD).toFixed(2)} / leaflet
+          </p>
         </div>
       </div>
 
-      {/* Prominent Post-Run / Reopened Extraction Cost Summary */}
-      {!isPreStart && manifest.costSummary && (
+      {/* Collapsible Advanced Cost & Recovery Details */}
+      {!isPreStart && manifest.costSummary && showAdvancedDetails && (
         <div className="space-y-3">
           <ExtractionCostSummaryCard
             costSummary={manifest.costSummary}
@@ -730,7 +864,7 @@ export function BatchProgressDashboard({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-slate-300">
                   <strong>Per-Leaflet AI Limit:</strong>{' '}
-                  <span className="font-mono text-emerald-300">Fixed maximum $2.50 / leaflet</span>
+                  <span className="font-mono text-emerald-300">Fixed maximum ${(manifest.costSummary?.leafletCapUsd ?? LEAFLET_AI_CAP_USD).toFixed(2)} / leaflet</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {(manifest.parentBatchId || (manifest.splitHistory && manifest.splitHistory.length > 0)) && (
@@ -816,7 +950,8 @@ export function BatchProgressDashboard({
             </span>
             <button
               type="button"
-              disabled={selectedLeafletIds.length === 0 || isSplitting}
+              disabled={selectedLeafletIds.length === 0 || isSplitting || workflowState.extraction.isRunning || !canPreview}
+              title={!canPreview ? workflowState.extraction.blockingReasons.join(', ') : undefined}
               onClick={handleSplitOrContinue}
               className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold rounded-lg shadow transition-all flex items-center gap-1.5"
             >

@@ -2,9 +2,16 @@
  * WIFRAN-WPR-009E: Wifran Offer Recovery v1.0 (WOR) Contracts & Overlay Types
  */
 
-export const WOR_INPUT_SCHEMA_VERSION = 'wifran.offer_recovery.input/1.0' as const
-export const WOR_OUTPUT_SCHEMA_VERSION = 'wifran.offer_recovery.output/1.0' as const
-export const WOR_POLICY_VERSION = '1.0' as const
+export const WOR_INPUT_SCHEMA_VERSION_1_0 = 'wifran.offer_recovery.input/1.0' as const
+export const WOR_OUTPUT_SCHEMA_VERSION_1_0 = 'wifran.offer_recovery.output/1.0' as const
+export const WOR_INPUT_SCHEMA_VERSION = 'wifran.offer_recovery.input/1.1' as const
+export const WOR_OUTPUT_SCHEMA_VERSION = 'wifran.offer_recovery.output/1.1' as const
+export const WOR_POLICY_VERSION = '1.1' as const
+export const WOR_LEGACY_PROMOTION_ONLY_REVIEW_QUESTION =
+  'Retain this as a promotion-only record (no comparable advertised price)?' as const
+
+export type WorSupportedProtocolVersion = '1.0' | '1.1'
+export type WorPromotionOnlyReasonCode = 'DISCOUNT_WITHOUT_PRICE' | 'UNDEFINED_BASKET'
 
 export const WOR_SUPPORTED_ENUMS = {
   price_basis: [
@@ -81,6 +88,8 @@ export interface WorSnapshot {
   catalog_epoch_id: string
   reset_generation: number
   state_sha256: string
+  wpr_session_digest?: string | null
+  protocol_version?: WorSupportedProtocolVersion
 }
 
 export interface WorInputPart {
@@ -110,7 +119,8 @@ export interface WorInputCandidate {
 }
 
 export interface WorInputManifest {
-  schema_version: typeof WOR_INPUT_SCHEMA_VERSION
+  schema_version: typeof WOR_INPUT_SCHEMA_VERSION | typeof WOR_INPUT_SCHEMA_VERSION_1_0
+  protocol_version?: WorSupportedProtocolVersion
   batch_id: string
   recovery_id: string
   snapshot: WorSnapshot
@@ -135,7 +145,7 @@ export interface WorTaxonomyEntry {
   name_ar: string
 }
 
-export type WorAction = 'keep' | 'correct' | 'split' | 'exclude' | 'review'
+export type WorAction = 'keep' | 'correct' | 'split' | 'exclude' | 'review' | 'promotion_only'
 export type WorEvidenceSupport = 'price' | 'quantity' | 'identity' | 'disposition'
 
 export interface WorEvidenceItem {
@@ -219,7 +229,7 @@ export interface WorDecision {
 }
 
 export interface WorOutputPayload {
-  schema_version: typeof WOR_OUTPUT_SCHEMA_VERSION
+  schema_version: typeof WOR_OUTPUT_SCHEMA_VERSION | typeof WOR_OUTPUT_SCHEMA_VERSION_1_0
   batch_id: string
   recovery_id: string
   input_archive_sha256: string
@@ -236,6 +246,9 @@ export interface WorExportRecord {
   zipPath: string
   inputArchiveSha256: string
   snapshot: WorSnapshot
+  inputSchemaVersion?: typeof WOR_INPUT_SCHEMA_VERSION | typeof WOR_INPUT_SCHEMA_VERSION_1_0
+  protocolVersion?: WorSupportedProtocolVersion
+  wprSessionDigest?: string | null
   candidateCount: number
   excludedNonItemCount: number
   candidateIds: string[]
@@ -244,6 +257,7 @@ export interface WorExportRecord {
   candidatePartIdsById: Record<string, string[]>
   exportedCatalogRefs: string[]
   status: 'exported' | 'imported' | 'superseded'
+  supersededReason?: string | null
 }
 
 export interface WorImportRecord {
@@ -252,6 +266,7 @@ export interface WorImportRecord {
   fileName: string | null
   inputArchiveSha256: string
   resultSha256: string
+  schemaVersion?: typeof WOR_OUTPUT_SCHEMA_VERSION | typeof WOR_OUTPUT_SCHEMA_VERSION_1_0
   outcome: 'accepted' | 'idempotent_replay' | 'rejected'
   errors: string[]
   warnings: string[]
@@ -262,6 +277,7 @@ export interface WorImportRecord {
     splitParentsCount: number
     splitChildrenCreatedCount: number
     excludeCount: number
+    promotionOnlyCount?: number
     reviewCount: number
     newProductsAcceptedCount: number
     reusedCatalogRefsCount: number
@@ -294,6 +310,10 @@ export interface WorSourceDecisionOverlay {
   splitChildKeys: string[]
   excluded: boolean
   deferredByOperator: boolean
+  promotionOnly?: boolean
+  promotionOnlyKind?: 'percentage_only_promotion' | 'undefined_basket_promotion' | null
+  promotionOnlyCode?: WorPromotionOnlyReasonCode | null
+  promotionOnlyReason?: string | null
   appliedOffer?: WorAppliedOfferOverlay | null
   resolvedAt: string
   resolvedBy: 'wor_v1' | 'operator'

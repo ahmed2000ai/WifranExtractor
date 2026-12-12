@@ -202,6 +202,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
         storageAdapter: instrumentedAdapter,
         enableImageUpload: true,
         maxAdaptiveStorageConcurrency: 4,
+        allowIsolatedTestDb: true,
         attemptJournalPath: path.join(tmpRoot, 'attempts.json')
       })
 
@@ -344,6 +345,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
         storageAdapter: adapter,
         enableImageUpload: true,
         maxAdaptiveStorageConcurrency: 4,
+        allowIsolatedTestDb: true,
         attemptJournalPath: path.join(tmpRoot, 'attempts.json')
       })
 
@@ -514,6 +516,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
           storageAdapter: adapter,
           enableImageUpload: true,
           maxAdaptiveStorageConcurrency: 4,
+          allowIsolatedTestDb: true,
           attemptJournalPath: path.join(tmpRoot, `attempts-${offerCount}-${simulatedRttMs}.json`)
         })
 
@@ -587,6 +590,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
             pgClient: partialClient,
             storageAdapter: createInMemoryStorageAdapter(),
             enableImageUpload: true,
+            allowIsolatedTestDb: true,
             attemptJournalPath: path.join(tmpRoot, 'attempts-4a.json')
           })
         ).rejects.toThrow(/BULK_OFFER_INSERT_ROW_COUNT_MISMATCH/)
@@ -646,6 +650,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
           pgClient: reversedClient,
           storageAdapter: createInMemoryStorageAdapter(),
           enableImageUpload: true,
+          allowIsolatedTestDb: true,
           onProgress: (ev) => progressEvents.push(ev),
           attemptJournalPath: path.join(tmpRoot, 'attempts-4b.json')
         })
@@ -734,6 +739,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
         pgClient: conflictSimClient,
         storageAdapter: adapter,
         enableImageUpload: true,
+        allowIsolatedTestDb: true,
         attemptJournalPath: path.join(tmpRoot, 'attempts-5.json')
       })
 
@@ -803,7 +809,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
     expect(third?.ownershipMode).toBe('reused_existing')
   })
 
-  it('7. Real Othaim protected-copy benchmark (767 Ready offers + real crops + ~100ms SQL RTT latency)', async () => {
+  it('7. Real Othaim protected-copy benchmark (772 Ready offers + real crops + ~100ms SQL RTT latency)', async () => {
     const ACTIVE_OTHAIM_BATCH = path.resolve('Extracts/batches/batch-2026-12-02T14-42-33-39e8b1')
     expect(fs.existsSync(ACTIVE_OTHAIM_BATCH)).toBe(true)
 
@@ -921,6 +927,9 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
         delete copy.publishedToDev
         delete copy.publicationStatus
         delete copy.publicationState
+        if (copy.approvedConsumerImageRightsBasis === 'generated_product_crop') {
+          copy.approvedConsumerImageRightsBasis = 'manufacturer_official'
+        }
         return copy
       })
 
@@ -938,7 +947,7 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
         attemptJournalPath: path.join(tmpRoot, 'othaim-attempts.json')
       })
 
-      if (res.publishedOffersCount !== 767) {
+      if (res.publishedOffersCount !== 772) {
         console.error('OTHAIM BENCH DEBUG:', {
           publishedOffersCount: res.publishedOffersCount,
           alreadyPublished: res.alreadyPublishedBatchOfferKeys?.length,
@@ -949,8 +958,8 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
         })
       }
       expect(res.success).toBe(true)
-      expect(res.publishedOffersCount).toBe(767)
-      expect(res.insertedOffersCount).toBe(767)
+      expect(res.publishedOffersCount).toBe(772)
+      expect(res.insertedOffersCount).toBe(772)
       expect(res.reusedProductsCount).toBe(1)
 
       const offersCnt = await rawClient.query(`SELECT COUNT(*)::int AS cnt FROM public.offers`)
@@ -965,8 +974,8 @@ describe('WIFRAN — Publication Performance Optimization, Equivalence & Adaptiv
         byBucket[r.bucket] = (byBucket[r.bucket] || 0) + 1
       }
 
-      expect(Number(offersCnt.rows[0].cnt)).toBe(767)
-      expect(Number(viewCnt.rows[0].cnt)).toBe(767)
+      expect(Number(offersCnt.rows[0].cnt)).toBe(772)
+      expect(Number(viewCnt.rows[0].cnt)).toBe(772)
 
       console.info('[OTHAIM REAL PROTECTED-COPY BENCHMARK @ 100ms SQL RTT]', {
         publishedOffers: res.publishedOffersCount,

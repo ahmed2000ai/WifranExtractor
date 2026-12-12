@@ -4,6 +4,7 @@ import type { BatchReviewTriageSummary } from '../../../../shared/utils/reviewTr
 interface AuthoritativeBatchSummaryProps {
   summary: BatchReviewTriageSummary
   testId?: string
+  wprComplete?: boolean
 }
 
 /**
@@ -13,10 +14,11 @@ interface AuthoritativeBatchSummaryProps {
  */
 export const AuthoritativeBatchSummary: React.FC<AuthoritativeBatchSummaryProps> = ({
   summary,
-  testId
+  testId,
+  wprComplete = true
 }) => {
   const reviewAndIssueCount = summary.needsReviewCount + summary.blockedCount
-  const showRecoveryPending = summary.recoveryPendingCount > 0
+  const showRecoveryPending = !wprComplete || summary.recoveryPendingCount > 0
   const showNeedsReview = reviewAndIssueCount > 0
   const showPromotionOnly = summary.promotionOnlyCount > 0
   const showPublished = summary.publishedCount > 0
@@ -61,8 +63,8 @@ export const AuthoritativeBatchSummary: React.FC<AuthoritativeBatchSummaryProps>
       {showRecoveryPending && (
         <div className="flex-1 min-w-[130px] bg-slate-950/70 border border-indigo-900/60 p-3 rounded-lg text-center">
           <span className="text-[11px] text-slate-400">Recovery Pending</span>
-          <p className="text-base font-bold text-indigo-300 mt-0.5">
-            {summary.recoveryPendingCount}
+          <p className={`font-bold mt-0.5 ${wprComplete ? 'text-base text-indigo-300' : 'text-xs text-slate-400'}`}>
+            {wprComplete ? summary.recoveryPendingCount : 'After WPR'}
           </p>
         </div>
       )}

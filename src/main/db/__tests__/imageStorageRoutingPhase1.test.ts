@@ -137,7 +137,8 @@ describe('FIX-08 Phase 1 — Publication Image Storage Routing & Fail-Closed Gua
         offerCardCropPath: evidenceCardPath,
         productThumbCropPath: evidenceThumbPath,
         consumerProductImagePath: sharedConsumerProdPath,
-        consumerDisplayImagePath: null
+        consumerDisplayImagePath: null,
+        approvedConsumerImageRightsBasis: 'manufacturer_official'
       })
 
       // Offer 2: Approved non-catalog offer with private evidence crop + exclusive consumerDisplayImagePath
@@ -161,7 +162,8 @@ describe('FIX-08 Phase 1 — Publication Image Storage Routing & Fail-Closed Gua
         imageSubjectScope: 'representative_assortment',
         offerCardCropPath: evidenceCardPath,
         consumerDisplayImagePath: exclusiveConsumerDisplayPath,
-        approvedConsumerImageSourceKind: 'generic_library' as any
+        approvedConsumerImageSourceKind: 'generic_library' as any,
+        approvedConsumerImageRightsBasis: 'operator_verified_display_image'
       })
 
       const manifest: MatchingRunManifest = {
@@ -478,7 +480,8 @@ describe('FIX-08 Phase 1 — Publication Image Storage Routing & Fail-Closed Gua
       const offer = buildOffer({
         offerCardCropPath: evidenceCardPath,
         consumerDisplayImagePath: consumerDisplayPath,
-        approvedConsumerImageSourceKind: 'generic_library' as any
+        approvedConsumerImageSourceKind: 'generic_library' as any,
+        approvedConsumerImageRightsBasis: 'operator_verified_display_image'
       })
       const pubService = new CatalogPublicationService(new VerifiedMatchCacheService(tmp, 'development'))
 
@@ -539,7 +542,8 @@ describe('FIX-08 Phase 1 — Publication Image Storage Routing & Fail-Closed Gua
         batchOfferKey: 'b-p1:l1:1:o01',
         offerCardCropPath: evidenceCardPath,
         consumerDisplayImagePath: consumerDisplayPath,
-        approvedConsumerImageSourceKind: 'promotional_leaflet_crop' as any
+        approvedConsumerImageSourceKind: 'promotional_leaflet_crop' as any,
+        approvedConsumerImageRightsBasis: 'operator_verified_display_image'
       })
       const preflightPre012 = await pubService.assessPublicationPreflight({
         manifest,

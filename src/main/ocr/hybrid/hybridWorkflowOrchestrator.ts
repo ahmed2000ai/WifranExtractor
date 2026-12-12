@@ -11,10 +11,11 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import type { OfferContractV3Record } from '../../../shared/types/extractorContractV3';
-import type {
-  GeminiUsageLedgerEntry,
-  GeminiUsageOutcome,
-  GeminiUsageStageCategory
+import {
+  LEAFLET_AI_CAP_USD,
+  type GeminiUsageLedgerEntry,
+  type GeminiUsageOutcome,
+  type GeminiUsageStageCategory
 } from '../../../shared/types/costAccounting';
 import {
   sharedGeminiCostLedgerService,
@@ -1196,7 +1197,7 @@ export async function runHybridPageWorkflow(
     if (!b1Reserve.allowed) {
       return {
         ok: false,
-        abortedReason: b1Reserve.reason || 'LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $2.50 budget limit reached.',
+        abortedReason: b1Reserve.reason || `LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} budget limit reached.`,
         featureEnabled: true,
         databaseWritesEnabled: false,
         leafletId: input.leafletId,

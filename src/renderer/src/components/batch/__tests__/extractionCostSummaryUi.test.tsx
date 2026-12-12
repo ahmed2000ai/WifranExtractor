@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { render, screen, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, waitFor, cleanup, fireEvent } from '@testing-library/react';
 import { ExtractionCostSummaryCard } from '../ExtractionCostSummaryCard';
 import { BatchProgressDashboard } from '../BatchProgressDashboard';
 import { UnifiedBatchPreview } from '../UnifiedBatchPreview';
@@ -199,6 +199,11 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
       />
     );
 
+    const advBtn = await screen.findByRole('button', { name: /Advanced Details/i });
+    expect(screen.getAllByText('$0.0328').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('EXTRACTION COST SUMMARY')).not.toBeInTheDocument();
+    fireEvent.click(advBtn);
+
     await waitFor(() => {
       expect(screen.getByText('TOTAL GEMINI API COST: $0.0328 USD')).toBeInTheDocument();
     });
@@ -282,7 +287,7 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
 
     expect(screen.getByText(/Expected Normal Cost/i)).toBeInTheDocument();
     expect(screen.getByText(/Per-Leaflet Fixed Maximum/i)).toBeInTheDocument();
-    expect(screen.getByText(/\$2\.50 \/ leaflet/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$4\.85 \/ leaflet/i)).toBeInTheDocument();
   });
 
   it('renders PDF Page Resolution selector with 400 DPI default and passes selected DPI on start', () => {
@@ -368,8 +373,8 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
     expect(screen.getByText(/gemini-4-hydrogen/)).toBeInTheDocument();
     expect(screen.getByText(/\(MEDIUM\)/)).toBeInTheDocument();
 
-    // Actual service tier verified
-    expect(screen.getByText(/Developer API FLEX/)).toBeInTheDocument();
+    // Actual service tier verified (FO-04 Vertex AI default)
+    expect(screen.getByText(/Vertex AI FLEX/i)).toBeInTheDocument();
     expect(screen.getByText(/✓ Verified/)).toBeInTheDocument();
 
     // 400 DPI & High-Res
@@ -416,7 +421,7 @@ describe('Extraction Cost Summary UI & Dual Pre-Run Display', () => {
     });
 
     rerender(<ExtractionCostSummaryCard costSummary={fallbackSummary} batchStatus="completed" />);
-    expect(screen.getByText(/Vertex AI → Developer API FLEX/i)).toBeInTheDocument();
+    expect(screen.getByText(/Vertex AI \(Legacy Fallback\) FLEX/i)).toBeInTheDocument();
     expect(screen.getAllByText('Unavailable').length).toBeGreaterThanOrEqual(2);
   });
 });

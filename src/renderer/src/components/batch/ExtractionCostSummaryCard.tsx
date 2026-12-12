@@ -1,5 +1,5 @@
 import React from 'react';
-import type { BatchExtractionCostSummary } from '../../../../shared/types/costAccounting';
+import { LEAFLET_AI_CAP_USD, type BatchExtractionCostSummary } from '../../../../shared/types/costAccounting';
 import type { BatchManifest } from '../../../../shared/types/batchExtraction';
 
 interface ExtractionCostSummaryCardProps {
@@ -82,11 +82,11 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
       ? 'fallback_used'
       : inferredPerPageProvider || null);
   const verifiedProviderLabel =
-    effectiveActualProvider === 'vertex_ai'
-      ? 'Vertex AI'
+    effectiveActualProvider === 'gemini_developer'
+      ? 'Legacy Developer API'
       : effectiveActualProvider === 'fallback_used'
-        ? 'Vertex AI → Developer API'
-        : 'Developer API';
+        ? 'Vertex AI (Legacy Fallback)'
+        : 'Vertex AI';
   const b1PromptLabel = costSummary.b1PromptVersion || 'Unavailable';
   const b1SchemaLabel = costSummary.b1SchemaVersion || 'Unavailable';
   const b2CostTotal =
@@ -368,16 +368,12 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
                     {pg.elapsedTimeMs ? `${(pg.elapsedTimeMs / 1000).toFixed(1)}s` : '—'}
                   </td>
                   <td className="py-1 px-3 text-center font-sans">
-                    {pg.fallbackActivated ? (
-                      <span className="text-[10px] text-amber-300 font-semibold" title="Vertex AI Flex → Gemini Developer API Flex failover">
-                        Vertex → Dev
-                      </span>
-                    ) : pg.provider === 'vertex_ai' ? (
-                      <span className="text-[10px] text-purple-300">Vertex AI</span>
-                    ) : pg.provider === 'gemini_developer' ? (
-                      <span className="text-[10px] text-blue-300">Dev API</span>
+                    {pg.provider === 'gemini_developer' ? (
+                      <span className="text-[10px] text-slate-400">Legacy Dev API</span>
                     ) : pg.provider === 'cache' ? (
                       <span className="text-[10px] text-slate-400">Cache</span>
+                    ) : pg.provider ? (
+                      <span className="text-[10px] text-purple-300">Vertex AI</span>
                     ) : (
                       <span className="text-[10px] text-slate-500">—</span>
                     )}
@@ -539,7 +535,7 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
                             : 'bg-emerald-950/70 text-emerald-300 border border-emerald-700/60'
                         }`}
                       >
-                        {row.exhausted ? 'Limit Reached ($2.50)' : 'Within $2.50 Limit'}
+                        {row.exhausted ? `Limit Reached ($${row.capUsd.toFixed(2)})` : `Within $${row.capUsd.toFixed(2)} Limit`}
                       </span>
                     </div>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px]">
@@ -607,7 +603,7 @@ export const ExtractionCostSummaryCard: React.FC<ExtractionCostSummaryCardProps>
                 <th className="py-1.5 px-3 font-semibold text-right">Offers</th>
                 <th className="py-1.5 px-3 font-semibold text-right">Calls (Fail)</th>
                 <th className="py-1.5 px-3 font-semibold text-right">Measured AI cost</th>
-                <th className="py-1.5 px-3 font-semibold text-right">Remaining ($2.50 max)</th>
+                <th className="py-1.5 px-3 font-semibold text-right">Remaining (${(leafletCapUsd || LEAFLET_AI_CAP_USD).toFixed(2)} max)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70 bg-slate-950/60 text-slate-300">

@@ -5,12 +5,17 @@ import type {
   WorRecoveryOverlayState,
   WorRecoverySessionState
 } from '../../../../shared/types/offerRecoveryV1';
+import type { WorkflowWorStageStatus } from '../../../../shared/utils/batchWorkflowState';
 
 interface Props {
   batchId: string;
   recoveryPendingCount: number;
   excludedCount: number;
   targetDatabaseContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+  wprComplete?: boolean;
+  worStageStatus?: WorkflowWorStageStatus;
+  worStatusMessage?: string;
+  hasStaleWorExport?: boolean;
   onOverlayUpdated?: (overlay: WorRecoveryOverlayState | null) => void;
   onBatchUpdated: () => Promise<void> | void;
 }
@@ -20,6 +25,9 @@ export const OfferRecoveryWorkspace: React.FC<Props> = ({
   recoveryPendingCount,
   excludedCount,
   targetDatabaseContext,
+  wprComplete = false,
+  worStatusMessage: upstreamStatusMessage,
+  hasStaleWorExport = false,
   onOverlayUpdated,
   onBatchUpdated
 }) => {
@@ -61,6 +69,30 @@ export const OfferRecoveryWorkspace: React.FC<Props> = ({
   const latestAcceptedImport =
     session?.imports?.slice().reverse().find((i) => i.outcome === 'accepted') ?? null;
 
+  if (!wprComplete) {
+    return (
+      <div
+        data-testid="wor-locked-pending-wpr"
+        className="px-4 py-3 rounded-xl bg-slate-900/75 border border-slate-700/80 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300"
+      >
+        <div className="space-y-0.5">
+          <div>
+            <strong className="font-semibold text-white">🩺 Wifran Offer Recovery (WOR v1.1):</strong>{' '}
+            {upstreamStatusMessage || 'Available after product resolution is complete.'}
+          </div>
+          {hasStaleWorExport && (
+            <div className="text-[11px] text-amber-300">
+              A previous preliminary WOR snapshot was invalidated because WPR state is incomplete or changed.
+            </div>
+          )}
+        </div>
+        <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-800 border border-slate-600 text-slate-300">
+          Pending WPR
+        </span>
+      </div>
+    );
+  }
+
   if (recoveryPendingCount === 0 && !latestAcceptedImport && !previewState) {
     return (
       <div
@@ -68,7 +100,7 @@ export const OfferRecoveryWorkspace: React.FC<Props> = ({
         className="px-4 py-2.5 rounded-xl bg-emerald-950/35 border border-emerald-800/70 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-200"
       >
         <div>
-          <strong className="font-semibold">✓ Offer Recovery (WOR v1.0):</strong> Automatically skipped — zero remaining recovery candidates.
+          <strong className="font-semibold">✓ Offer Recovery (WOR v1.1):</strong> Automatically skipped — zero remaining recovery candidates after product resolution.
           {excludedCount > 0 ? ` (${excludedCount} confirmed non-item advertisement(s) accounted for and excluded.)` : ''}
         </div>
         <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-950 border border-emerald-700/70 text-emerald-300">
@@ -80,7 +112,7 @@ export const OfferRecoveryWorkspace: React.FC<Props> = ({
 
   const handleExportZip = async () => {
     const api = window.wifranExtractor?.offerRecovery;
-    if (!api) return;
+    if (!api || !wprComplete) return;
     setExporting(true);
     setStatusMessage(null);
     try {
@@ -185,7 +217,7 @@ export const OfferRecoveryWorkspace: React.FC<Props> = ({
           text:
             res.outcome === 'idempotent_replay'
               ? `WOR result "${res.recoveryId}" was already imported cleanly (idempotent replay).`
-              : `WOR result imported (${res.counts.keepCount} kept, ${res.counts.correctCount} corrected, ${res.counts.splitParentsCount} split -> ${res.counts.splitChildrenCreatedCount} offers, ${res.counts.excludeCount} excluded, ${res.counts.reviewCount} needing review). Local state updated only — Production publish remains manual in Step 4.`
+              : `WOR result imported (${res.counts.keepCount} kept, ${res.counts.correctCount} corrected, ${res.counts.splitParentsCount} split -> ${res.counts.splitChildrenCreatedCount} offers, ${res.counts.promotionOnlyCount ?? 0} promotion-only, ${res.counts.excludeCount} excluded, ${res.counts.reviewCount} needing review). Local state updated only — Production publish remains manual in Step 4.`
         });
         await onBatchUpdated();
       }
@@ -212,7 +244,7 @@ export const OfferRecoveryWorkspace: React.FC<Props> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-bold text-white flex items-center gap-2">
-            <span>🩺 Wifran Offer Recovery v1.0 (WOR)</span>
+            <span>🩺 Wifran Offer Recovery v1.1 (WOR)</span>
             <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-indigo-950 border border-indigo-700 text-indigo-200">
               {recoveryPendingCount} Pending · {excludedCount} Excluded
             </span>
@@ -315,6 +347,10 @@ export const OfferRecoveryWorkspace: React.FC<Props> = ({
             <div className="bg-slate-900 p-2 rounded border border-slate-800">
               <span className="text-slate-400">Exclude:</span>{' '}
               <strong className="text-slate-300 font-mono">{previewState.preview.counts.excludeCount}</strong>
+            </div>
+            <div className="bg-slate-900 p-2 rounded border border-slate-800">
+              <span className="text-slate-400">Promotion Only:</span>{' '}
+              <strong className="text-violet-300 font-mono">{previewState.preview.counts.promotionOnlyCount ?? 0}</strong>
             </div>
             <div className="bg-slate-900 p-2 rounded border border-slate-800">
               <span className="text-slate-400">Needs Review:</span>{' '}

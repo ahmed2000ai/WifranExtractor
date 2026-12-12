@@ -9,8 +9,8 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
-import { tmpdir } from 'os'
 import { join } from 'path'
+import { resolveOperationalRootDir, assertSafeOperationalWritePath } from '../config/operationalPaths'
 import { createHash } from 'crypto'
 import {
   NormalizedIdentityAttributes,
@@ -37,11 +37,12 @@ export class VerifiedMatchCacheService {
   private store: CacheStore | null = null
 
   constructor(baseDir?: string, environment: 'production' | 'development' = 'production') {
+    if (baseDir) {
+      assertSafeOperationalWritePath(baseDir, 'verified-match-cache-dir')
+    }
     this.cacheDir =
       baseDir ||
-      (process.env.VITEST === 'true'
-        ? join(tmpdir(), `wifran-vitest-${process.pid}`, 'cache')
-        : join(process.cwd(), 'Extracts', 'cache'))
+      join(resolveOperationalRootDir('extracts'), 'cache')
     this.environment = environment
     this.cacheFilePath = join(this.cacheDir, `verified-matches-${environment}.json`)
   }

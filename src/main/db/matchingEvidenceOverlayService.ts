@@ -9,6 +9,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'fs'
 import { dirname, join } from 'path'
+import { resolveOperationalRootDir, assertSafeOperationalWritePath } from '../config/operationalPaths'
 import { MatchingEvidenceAnnotation } from '../../shared/types/catalogMatching'
 
 export interface EvidenceOverlayFile {
@@ -24,16 +25,17 @@ export class MatchingEvidenceOverlayService {
   private cache: Map<string, MatchingEvidenceAnnotation> | null = null
 
   constructor(filePath?: string, scope: string = 'workspace') {
+    if (filePath) {
+      assertSafeOperationalWritePath(filePath, 'matching-evidence-overlay')
+    }
     this.filePath =
-      filePath || join(process.cwd(), 'Extracts', 'matching-evidence', 'evidence-annotations.json')
+      filePath || join(resolveOperationalRootDir('extracts'), 'matching-evidence', 'evidence-annotations.json')
     this.scope = scope
   }
 
   public static createForBatch(batchId: string): MatchingEvidenceOverlayService {
     const batchOverlayPath = join(
-      process.cwd(),
-      'Extracts',
-      'batches',
+      resolveOperationalRootDir('batches'),
       batchId,
       'catalog-matching',
       'evidence-annotations.json'

@@ -1,11 +1,17 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
 import type { BatchManifest, UnifiedBatchOffer } from '../../shared/types/batchExtraction'
 import type { MatchingProposal, MatchingRunManifest, TemporaryProductGroup } from '../../shared/types/catalogMatching'
 import {
+  WOR_INPUT_SCHEMA_VERSION,
+  WOR_INPUT_SCHEMA_VERSION_1_0,
+  WOR_LEGACY_PROMOTION_ONLY_REVIEW_QUESTION,
   WOR_OUTPUT_SCHEMA_VERSION,
+  WOR_OUTPUT_SCHEMA_VERSION_1_0,
   WOR_SUPPORTED_ENUMS,
   type WorAction,
+  type WorPromotionOnlyReasonCode,
   type WorAppliedOfferOverlay,
   type WorCommercialSnapshot,
   type WorDecision,
@@ -27,6 +33,7 @@ import {
 } from '../../shared/utils/offerRevalidation'
 import { applyAuthoritativeOfferNormalization } from '../../shared/utils/sharedOfferNormalization'
 import { resolveIntraBatchSameProductPriceOverlaps } from '../../shared/utils/intraBatchOverlapPolicy'
+import { computeBatchWorkflowState, computeWprSessionDigest } from '../../shared/utils/batchWorkflowState'
 import { generateDurableItemAnchor } from '../../shared/utils/sourceIdentityAndDuplicateUtils'
 import type { SqlQueryable } from '../db/schemaCompatibilityService'
 import { parseStrictJsonNoDuplicateKeys, sha256Hex } from './pythonCompatibleSerializer'
@@ -36,7 +43,10 @@ import {
   getExpectedPrecedenceTaxonomyId,
   taxonomyIdToDeterministicUuid
 } from './taxonomyV1Registry'
-import type { WprCatalogSnapshotData } from './wprBatchExportService'
+import {
+  sharedWprBatchExportService,
+  type WprCatalogSnapshotData
+} from './wprBatchExportService'
 import {
   canonicalWprUnitNorm,
   normWprCompact
@@ -94,7 +104,9 @@ const PRICE_BASIS_SET = new Set<string>(WOR_SUPPORTED_ENUMS.price_basis)
 const SALE_UNIT_SET = new Set<string>(WOR_SUPPORTED_ENUMS.sale_unit_type)
 const PROMO_MECHANIC_SET = new Set<string>(WOR_SUPPORTED_ENUMS.promo_mechanic)
 const MEASUREMENT_UNIT_SET = new Set<string>(WOR_SUPPORTED_ENUMS.measurement_unit)
-const VALID_ACTIONS = new Set<WorAction>(['keep', 'correct', 'split', 'exclude', 'review'])
+const VALID_ACTIONS = new Set<WorAction>(['keep', 'correct', 'split', 'exclude', 'review', 'promotion_only'])
+
+const PROMOTION_ONLY_REASON_RE = /^PROMOTION_ONLY:(DISCOUNT_WITHOUT_PRICE|UNDEFINED_BASKET)\s*\|\s*(.+)$/
 const VALID_IDENTITY_TYPES = new Set(['packaged_product', 'generic_product', 'non_grocery_product'])
 const VALID_PROD_QUALITIES = new Set(['supported', 'provisional'])
 const VALID_SCOPES = new Set(['single', 'assortment', 'bundle', 'unknown'])
@@ -138,6 +150,51 @@ function filterWarningsForWorResolution(rawWarnings: unknown, suppressUnitConfli
       }
       return true
     })
+}
+
+function parsePromotionOnlyDecision(
+  dec: WorDecision,
+  outputSchemaVersion: string
+): {
+  code: WorPromotionOnlyReasonCode
+  explanation: string
+  kind: 'percentage_only_promotion' | 'undefined_basket_promotion'
+  isLegacyV10Tagged: boolean
+} | null {
+  const isExplicit11 = dec.action === 'promotion_only'
+  const isLegacy10Tagged =
+    dec.action === 'review' &&
+    outputSchemaVersion === WOR_OUTPUT_SCHEMA_VERSION_1_0 &&
+    dec.review_question === WOR_LEGACY_PROMOTION_ONLY_REVIEW_QUESTION &&
+    typeof dec.reason === 'string' &&
+    PROMOTION_ONLY_REASON_RE.test(dec.reason.trim())
+  if (!isExplicit11 && !isLegacy10Tagged) return null
+  const m = PROMOTION_ONLY_REASON_RE.exec(String(dec.reason || '').trim())
+  if (!m) {
+    return {
+      code: 'DISCOUNT_WITHOUT_PRICE',
+      explanation: '',
+      kind: 'percentage_only_promotion',
+      isLegacyV10Tagged: isLegacy10Tagged
+    }
+  }
+  const code = m[1] as WorPromotionOnlyReasonCode
+  return {
+    code,
+    explanation: m[2].trim(),
+    kind: code === 'UNDEFINED_BASKET' ? 'undefined_basket_promotion' : 'percentage_only_promotion',
+    isLegacyV10Tagged: isLegacy10Tagged
+  }
+}
+
+function isLegacyPromotionOnlyTaggedDecision(dec: WorDecision, outputSchemaVersion: string): boolean {
+  return (
+    dec.action === 'review' &&
+    outputSchemaVersion === WOR_OUTPUT_SCHEMA_VERSION_1_0 &&
+    dec.review_question === WOR_LEGACY_PROMOTION_ONLY_REVIEW_QUESTION &&
+    typeof dec.reason === 'string' &&
+    PROMOTION_ONLY_REASON_RE.test(dec.reason.trim())
+  )
 }
 
 function isNonEmptyString(v: unknown): v is string {
@@ -581,6 +638,28 @@ export class WorRecoveryImportService {
           resolvedAt: nowIso,
           resolvedBy: 'wor_v1'
         }
+      } else if (dec.action === 'promotion_only' || (dec.action === 'review' && isLegacyPromotionOnlyTaggedDecision(dec, parsed.schema_version))) {
+        const promoInfo = parsePromotionOnlyDecision(dec, parsed.schema_version)!
+        sourceDecisions[dec.id] = {
+          candidateId: dec.id,
+          sourceOfferId: parentOffer.sourceOfferId,
+          revisionSha256: dec.revision_sha256,
+          action: 'promotion_only',
+          reason: dec.reason,
+          reviewQuestion: null,
+          evidence: dec.evidence,
+          supersededBySplit: false,
+          splitChildKeys: [],
+          excluded: false,
+          deferredByOperator: false,
+          promotionOnly: true,
+          promotionOnlyKind: promoInfo.kind,
+          promotionOnlyCode: promoInfo.code,
+          promotionOnlyReason: promoInfo.explanation,
+          appliedOffer: null,
+          resolvedAt: nowIso,
+          resolvedBy: 'wor_v1'
+        }
       } else if (dec.action === 'review') {
         sourceDecisions[dec.id] = {
           candidateId: dec.id,
@@ -719,6 +798,7 @@ export class WorRecoveryImportService {
       fileName: params.fileName ?? null,
       inputArchiveSha256: exportRecord.inputArchiveSha256,
       resultSha256: resultSha,
+      schemaVersion: parsed.schema_version,
       outcome: 'accepted',
       errors: [],
       warnings: validation.warnings,
@@ -762,6 +842,7 @@ export class WorRecoveryImportService {
       splitParentsCount: 0,
       splitChildrenCreatedCount: 0,
       excludeCount: 0,
+      promotionOnlyCount: 0,
       reviewCount: 0,
       newProductsAcceptedCount: 0,
       reusedCatalogRefsCount: 0
@@ -815,9 +896,11 @@ export class WorRecoveryImportService {
     }
 
     checkExactKeys(parsed, REQUIRED_TOP_KEYS, 'root', errors)
-    if (parsed.schema_version !== WOR_OUTPUT_SCHEMA_VERSION) {
+    const isOutputV11 = parsed.schema_version === WOR_OUTPUT_SCHEMA_VERSION
+    const isOutputV10 = parsed.schema_version === WOR_OUTPUT_SCHEMA_VERSION_1_0
+    if (!isOutputV11 && !isOutputV10) {
       errors.push(
-        `UNSUPPORTED_SCHEMA_VERSION: Expected "${WOR_OUTPUT_SCHEMA_VERSION}", got "${String(parsed.schema_version)}".`
+        `UNSUPPORTED_SCHEMA_VERSION: Expected "${WOR_OUTPUT_SCHEMA_VERSION}" or "${WOR_OUTPUT_SCHEMA_VERSION_1_0}", got "${String(parsed.schema_version)}".`
       )
     }
     if (parsed.job_status !== 'complete') {
@@ -850,6 +933,24 @@ export class WorRecoveryImportService {
         warnings,
         counts: emptyCounts,
         candidatePreviews
+      }
+    }
+
+    if (isOutputV11 || isOutputV10) {
+      const expectedProtocol =
+        exportRecord.protocolVersion ||
+        exportRecord.snapshot?.protocol_version ||
+        (exportRecord.inputSchemaVersion === WOR_INPUT_SCHEMA_VERSION
+          ? '1.1'
+          : exportRecord.inputSchemaVersion === WOR_INPUT_SCHEMA_VERSION_1_0
+            ? '1.0'
+            : '1.0')
+      const expectedOutputSchema =
+        expectedProtocol === '1.1' ? WOR_OUTPUT_SCHEMA_VERSION : WOR_OUTPUT_SCHEMA_VERSION_1_0
+      if (parsed.schema_version !== expectedOutputSchema) {
+        errors.push(
+          `SCHEMA_VERSION_MISMATCH: Recovery export "${exportRecord.recoveryId}" used protocol ${expectedProtocol} (requires "${expectedOutputSchema}"), got "${String(parsed.schema_version)}".`
+        )
       }
     }
 
@@ -900,6 +1001,9 @@ export class WorRecoveryImportService {
       if (snap.state_sha256 !== exportRecord.snapshot.state_sha256) {
         errors.push(`STALE_SNAPSHOT_STATE_SHA256: state_sha256 does not match exported recovery snapshot.`)
       }
+      if (exportRecord.wprSessionDigest && snap.wpr_session_digest && snap.wpr_session_digest !== exportRecord.wprSessionDigest) {
+        errors.push(`STALE_SNAPSHOT_WPR_DIGEST: snapshot.wpr_session_digest does not match exported recovery snapshot.`)
+      }
     }
 
     try {
@@ -916,6 +1020,40 @@ export class WorRecoveryImportService {
       }
     } catch (epochErr: any) {
       errors.push(epochErr?.message || String(epochErr))
+    }
+
+    // Upstream workflow completion & WPR session digest check
+    const wprSession = sharedWprBatchExportService.loadSession(params.batchDir)
+    const matchingManifestPath = path.join(params.batchDir, 'matching', 'manifest.json')
+    const matchingManifest: MatchingRunManifest | null = fs.existsSync(matchingManifestPath)
+      ? JSON.parse(fs.readFileSync(matchingManifestPath, 'utf8'))
+      : null
+    const diskBatchManifestPath = path.join(params.batchDir, 'batch-manifest.json')
+    const effectiveBatchManifest: BatchManifest | null =
+      params.batchManifest ??
+      (fs.existsSync(diskBatchManifestPath) ? JSON.parse(fs.readFileSync(diskBatchManifestPath, 'utf8')) : null)
+    const wfState = computeBatchWorkflowState({
+      batchManifest: effectiveBatchManifest,
+      wprSession,
+      worSession: session,
+      matchingManifest,
+      currentOffers: params.offers
+    })
+    if (effectiveBatchManifest && !wfState.extraction.isComplete) {
+      errors.push(
+        `EXTRACTION_INCOMPLETE: WOR import requires every selected page to finish cleanly (${wfState.extraction.blockingReasons.join(', ')}).`
+      )
+    }
+    if (!wfState.wpr.isComplete) {
+      errors.push(
+        `WPR_INCOMPLETE: WOR import requires complete WPR resolution and reconciliation (${wfState.wpr.blockingReasons.join(', ')}).`
+      )
+    }
+    const liveWprDigest = computeWprSessionDigest({ wprSession, matchingManifest })
+    if (exportRecord.wprSessionDigest && liveWprDigest && exportRecord.wprSessionDigest !== liveWprDigest) {
+      errors.push(
+        `STALE_WOR_EXPORT_WPR_CHANGED: WPR resolution state changed after WOR export "${exportRecord.recoveryId}". Re-export the WOR Input ZIP before importing.`
+      )
     }
 
     // Live source-state drift protection: verify current offers/leaflet metadata haven't changed since export
@@ -1071,6 +1209,7 @@ export class WorRecoveryImportService {
     let splitParentsCount = 0
     let splitChildrenCreatedCount = 0
     let excludeCount = 0
+    let promotionOnlyCount = 0
     let reviewCount = 0
 
     for (let i = 0; i < parsed.decisions.length; i++) {
@@ -1123,6 +1262,109 @@ export class WorRecoveryImportService {
         if (Array.isArray(ev.supports)) {
           for (const s of ev.supports) supportedSet.add(s)
         }
+      }
+
+      if (dec.action === 'promotion_only' && !isOutputV11) {
+        errors.push(
+          `${dec.id}: WOR_V1_0_UNSUPPORTED_ACTION: action="promotion_only" requires schema_version "${WOR_OUTPUT_SCHEMA_VERSION}".`
+        )
+        continue
+      }
+
+      const promoInfo = parsePromotionOnlyDecision(dec, parsed.schema_version)
+      if (promoInfo) {
+        if (dec.action === 'promotion_only' && dec.review_question !== null) {
+          errors.push(`${dec.id}: promotion_only action requires review_question=null.`)
+        }
+        if (!Array.isArray(dec.offers) || dec.offers.length !== 0) {
+          errors.push(`${dec.id}: promotion_only action requires offers=[].`)
+        }
+        if (!PROMOTION_ONLY_REASON_RE.test(String(dec.reason || '').trim()) || !promoInfo.explanation) {
+          errors.push(
+            `${dec.id}: PROMOTION_ONLY_INVALID_REASON: reason must match "PROMOTION_ONLY:(DISCOUNT_WITHOUT_PRICE|UNDEFINED_BASKET) | <explanation>".`
+          )
+        }
+        if (dec.evidence.length === 0) {
+          errors.push(`${dec.id}: promotion_only requires at least one inspected visual evidence entry.`)
+        }
+        const hasAllowedCrop = [...allowedImagePaths].some((p) => !/(?:^|\/)pages?\//i.test(p))
+        const hasAllowedPage = [...allowedImagePaths].some((p) => /(?:^|\/)pages?\//i.test(p))
+        const citedPaths = dec.evidence.map((ev) => String(ev?.path || ''))
+        if (hasAllowedCrop && !citedPaths.some((p) => !/(?:^|\/)pages?\//i.test(p))) {
+          errors.push(`${dec.id}: promotion_only requires evidence citing the assigned full-offer crop.`)
+        }
+        if (hasAllowedPage && !citedPaths.some((p) => /(?:^|\/)pages?\//i.test(p))) {
+          errors.push(`${dec.id}: promotion_only requires evidence citing the assigned source page image.`)
+        }
+        if (!supportedSet.has('disposition') || (!supportedSet.has('price') && !supportedSet.has('price_basis'))) {
+          errors.push(
+            `${dec.id}: promotion_only requires visual evidence supporting both "price" (or "price_basis") and "disposition".`
+          )
+        }
+
+        const origOffer = offersByKey.get(dec.id)
+        if (origOffer) {
+          const subItems = Array.isArray((origOffer.canonical as any)?.reconciled_v3?.sub_items)
+            ? ((origOffer.canonical as any).reconciled_v3.sub_items as any[])
+            : []
+          const hasRecoverableSubPrices = subItems.some(
+            (si: any) =>
+              typeof si?.independent_promo_price === 'number' &&
+              Number.isFinite(si.independent_promo_price) &&
+              si.independent_promo_price > 0
+          )
+          if (hasRecoverableSubPrices) {
+            errors.push(
+              `${dec.id}: PROMOTION_ONLY_CONTRADICTION: Source evidence contains recoverable independent sub-item prices; split/correct instead.`
+            )
+          }
+          if (
+            promoInfo.code === 'DISCOUNT_WITHOUT_PRICE' &&
+            typeof origOffer.promoPrice === 'number' &&
+            Number.isFinite(origOffer.promoPrice) &&
+            origOffer.promoPrice > 0
+          ) {
+            errors.push(
+              `${dec.id}: PROMOTION_ONLY_CONTRADICTION: Offer already has a positive advertised promoPrice (${origOffer.promoPrice}); DISCOUNT_WITHOUT_PRICE applies only when no usable price is advertised.`
+            )
+          }
+          if (promoInfo.code === 'UNDEFINED_BASKET') {
+            const titleText = `${origOffer.titleEn || ''} ${origOffer.titleAr || ''}`
+            const hasBasketWording = /\b(?:basket|ramadan\s*box|grocery\s*box|carton\s*box)\b|سلة|مقاضي/i.test(
+              titleText
+            )
+            const proposalWpr = (matchingManifest?.proposals?.[dec.id] as any)?.wprResolution
+            const hasConcreteSingleProduct =
+              proposalWpr?.scope === 'single' &&
+              proposalWpr?.coverage === 'complete' &&
+              (proposalWpr?.memberLinks?.length ?? 0) === 1 &&
+              !hasBasketWording
+            const hasConcreteBundleItems =
+              subItems.length >= 2 &&
+              subItems.every(
+                (si: any) =>
+                  isNonEmptyString(si?.title_en || si?.title_ar) &&
+                  (si?.each_size_value != null || si?.size_text || si?.quantity)
+              ) &&
+              !hasBasketWording
+            if (hasConcreteSingleProduct || hasConcreteBundleItems) {
+              errors.push(
+                `${dec.id}: PROMOTION_ONLY_CONTRADICTION: Offer represents a concretely defined product or bundle rather than an undefined basket.`
+              )
+            }
+          }
+        }
+
+        promotionOnlyCount++
+        candidatePreviews.push({
+          id: dec.id,
+          action: 'promotion_only',
+          titleEn: origOffer?.titleEn ?? null,
+          resultingOfferCount: 0,
+          reason: dec.reason,
+          reviewQuestion: null
+        })
+        continue
       }
 
       if (dec.action === 'review') {
@@ -1486,6 +1728,7 @@ export class WorRecoveryImportService {
       splitParentsCount,
       splitChildrenCreatedCount,
       excludeCount,
+      promotionOnlyCount,
       reviewCount,
       newProductsAcceptedCount: usedNewProductRefs.size,
       reusedCatalogRefsCount: reusedRefsSet.size
@@ -1880,6 +2123,13 @@ function projectCommercialOntoUnifiedOffer(params: {
           ? 'bundle'
           : baseOffer.assortment_status ?? null
 
+  if (resolvedAssortmentStatus === 'single_sku') {
+    clonedCanonical.assortment = {
+      ...(clonedCanonical.assortment || {}),
+      status: 'single_sku'
+    }
+  }
+
   const nextOffer: UnifiedBatchOffer = {
     ...baseOffer,
     titleEn: commercial.title_en,
@@ -2201,6 +2451,25 @@ export function applyWorRecoveryOverlayToOffers(params: {
         recoveryOverlayAction: 'operator_deferred',
         recoveryOverlayReason: dec.reason,
         recoveryReviewQuestion: null
+      })
+      continue
+    }
+
+    if (dec.action === 'promotion_only' || dec.promotionOnly) {
+      result.push({
+        ...offer,
+        promotionOnly: true,
+        promotionOnlyKind:
+          dec.promotionOnlyKind ??
+          (dec.promotionOnlyCode === 'UNDEFINED_BASKET'
+            ? 'undefined_basket_promotion'
+            : 'percentage_only_promotion'),
+        promotionOnlyReason: dec.promotionOnlyReason ?? dec.reason,
+        recoveryOverlayAction: 'promotion_only',
+        recoveryOverlayReason: dec.reason,
+        recoveryReviewQuestion: null,
+        recoveryExcluded: false,
+        recoveryDeferred: false
       })
       continue
     }

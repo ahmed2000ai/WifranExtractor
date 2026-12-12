@@ -98,6 +98,7 @@ import {
   type BatchJournalMutationEntry
 } from './publicationJournalAndUndoService'
 import {
+  buildContentAddressedStoragePath,
   createGuardedStorageAdapter,
   stageContentAddressedUpload,
   withStorageTransientRetry,
@@ -111,9 +112,12 @@ import {
   buildStrictWprIdentityKey
 } from '../resolution/wprIdentityCompatibility'
 import { taxonomyIdToDeterministicUuid } from '../resolution/taxonomyV1Registry'
+import { detectImageMimeType } from './productImageEnrichmentService'
 
 export const STORAGE_STAGING_CONCURRENCY = 1
 export const STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY = 4
+export const STORAGE_STAGING_INITIAL_CONCURRENCY = 6
+export const STORAGE_STAGING_FAST_MAX_CONCURRENCY = 8
 import {
   findMatchingCatalogSupermarket,
   findNearMatchingCatalogSupermarkets,
@@ -131,6 +135,7 @@ export type UploadOfferImageFn = (input: {
 export const PRIVATE_EVIDENCE_BUCKET = 'offer-images'
 export const PUBLIC_PRODUCT_IMAGES_BUCKET = 'product-images'
 export const PUBLIC_OFFER_DISPLAY_IMAGES_BUCKET = 'offer-display-images'
+export const OWNER_AUTHORIZED_OFFER_CROP_RIGHTS_BASIS = 'operator_verified_display_image'
 
 async function validateEvidenceBucketRoutingOrThrow(
   adapter: StorageLifecycleAdapter,
@@ -623,29 +628,134 @@ function isVerifiedRightsClearedConsumerImageForPublication(
   return true
 }
 
+interface DisplayImagePublicationPlan {
+  localFilePath: string
+  rightsBasis: string
+  sourceKind: string
+  extension: string
+  contentType: string
+  isAuthorizedFullOfferCrop: boolean
+}
+
+async function targetDbSupportsPromotionalLeafletCrop(
+  client: SqlQueryable | undefined,
+  cache?: Map<string, boolean>
+): Promise<boolean> {
+  if (!client) return true
+  if (cache?.has('promotional_leaflet_crop')) {
+    return Boolean(cache.get('promotional_leaflet_crop'))
+  }
+  try {
+    const res = await client.query<{ def: string }>(
+      `SELECT pg_get_constraintdef(oid) AS def
+       FROM pg_constraint
+       WHERE conname = 'offer_display_images_source_kind_check'
+       LIMIT 1`
+    )
+    if (res.rows.length > 0 && typeof res.rows[0].def === 'string') {
+      const supported = res.rows[0].def.includes('promotional_leaflet_crop')
+      cache?.set('promotional_leaflet_crop', supported)
+      return supported
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+function inspectValidImageFileMetadata(localFilePath: string): { mimeType: string; ext: string } | null {
+  try {
+    if (!fs.existsSync(localFilePath)) return null
+    const buf = fs.readFileSync(localFilePath)
+    if (!buf || buf.length === 0) return null
+    return detectImageMimeType(buf)
+  } catch {
+    return null
+  }
+}
+
+function resolveWprEffectiveDisplayImagePlan(
+  offer: UnifiedBatchOffer,
+  isNonCatalogAssortmentOrDisplay: boolean,
+  isWprSession: boolean,
+  supportsPromotionalLeafletCrop = true
+): DisplayImagePublicationPlan | null {
+  if (isVerifiedRightsClearedConsumerImageForPublication(offer, offer.consumerDisplayImagePath, isWprSession, 'display')) {
+    const meta = inspectValidImageFileMetadata(offer.consumerDisplayImagePath!)
+    const rightsBasis = normalizeImageRightsBasis(offer.approvedConsumerImageRightsBasis)
+    if (meta && isAllowedDisplayImageRightsBasis(rightsBasis)) {
+      return {
+        localFilePath: offer.consumerDisplayImagePath!,
+        rightsBasis,
+        sourceKind: (offer as any).approvedConsumerImageSourceKind || 'promotional_leaflet_crop',
+        extension: meta.ext,
+        contentType: meta.mimeType,
+        isAuthorizedFullOfferCrop: false
+      }
+    }
+  }
+  if (!isWprSession) {
+    if (
+      isNonCatalogAssortmentOrDisplay &&
+      offer.consumerProductImagePath &&
+      offer.consumerImageApprovalStatus !== 'rejected' &&
+      offer.consumerImageApprovalStatus !== 'invalidated_identity_changed' &&
+      offer.consumerProductImagePath !== offer.offerCardCropPath &&
+      !offer.consumerProductImagePath.toLowerCase().includes('offer_card_crop') &&
+      fs.existsSync(offer.consumerProductImagePath)
+    ) {
+      const meta = inspectValidImageFileMetadata(offer.consumerProductImagePath)
+      const rightsBasis = normalizeImageRightsBasis(offer.approvedConsumerImageRightsBasis)
+      if (meta && isAllowedDisplayImageRightsBasis(rightsBasis)) {
+        return {
+          localFilePath: offer.consumerProductImagePath,
+          rightsBasis,
+          sourceKind: (offer as any).approvedConsumerImageSourceKind || 'promotional_leaflet_crop',
+          extension: meta.ext,
+          contentType: meta.mimeType,
+          isAuthorizedFullOfferCrop: false
+        }
+      }
+    }
+  }
+  // WPR-010B: Owner-authorized automatic consumer display publication for eligible full-offer crops
+  // strictly into `offer-display-images` (`public.offer_display_images`) with `promotional_leaflet_crop`
+  // + `operator_verified_display_image`, never into `product-images` (`public.product_images`).
+  if (
+    supportsPromotionalLeafletCrop &&
+    offer.offerCardCropPath &&
+    (offer.consumerImageApprovalStatus || '').trim().toLowerCase() !== 'rejected' &&
+    fs.existsSync(offer.offerCardCropPath)
+  ) {
+    const meta = inspectValidImageFileMetadata(offer.offerCardCropPath)
+    if (meta) {
+      return {
+        localFilePath: offer.offerCardCropPath,
+        rightsBasis: OWNER_AUTHORIZED_OFFER_CROP_RIGHTS_BASIS,
+        sourceKind: 'promotional_leaflet_crop',
+        extension: meta.ext,
+        contentType: meta.mimeType,
+        isAuthorizedFullOfferCrop: true
+      }
+    }
+  }
+  return null
+}
+
 function resolveWprEffectiveDisplayImagePath(
   offer: UnifiedBatchOffer,
   isNonCatalogAssortmentOrDisplay: boolean,
-  isWprSession: boolean
+  isWprSession: boolean,
+  supportsPromotionalLeafletCrop = false
 ): string | null {
-  if (isVerifiedRightsClearedConsumerImageForPublication(offer, offer.consumerDisplayImagePath, isWprSession, 'display')) {
-    return offer.consumerDisplayImagePath!
-  }
-  if (isWprSession) {
-    return null
-  }
-  if (
-    isNonCatalogAssortmentOrDisplay &&
-    offer.consumerProductImagePath &&
-    offer.consumerImageApprovalStatus !== 'rejected' &&
-    offer.consumerImageApprovalStatus !== 'invalidated_identity_changed' &&
-    offer.consumerProductImagePath !== offer.offerCardCropPath &&
-    !offer.consumerProductImagePath.toLowerCase().includes('offer_card_crop') &&
-    fs.existsSync(offer.consumerProductImagePath)
-  ) {
-    return offer.consumerProductImagePath
-  }
-  return null
+  return (
+    resolveWprEffectiveDisplayImagePlan(
+      offer,
+      isNonCatalogAssortmentOrDisplay,
+      isWprSession,
+      supportsPromotionalLeafletCrop
+    )?.localFilePath ?? null
+  )
 }
 
 function checkExistingOfferSourceConflict(
@@ -1629,11 +1739,12 @@ export class CatalogPublicationService {
           ? isVerifiedRightsClearedConsumerImageForPublication(o, o.consumerProductImagePath, true)
           : Boolean(o.consumerProductImagePath)
       )
-      const needsDisplayBucket = offers.some((o) =>
-        isWprSession
-          ? isVerifiedRightsClearedConsumerImageForPublication(o, o.consumerDisplayImagePath, true)
-          : Boolean(o.consumerDisplayImagePath)
-      )
+      const needsDisplayBucket = offers.some((o) => {
+        const isNonCatalogAssortmentOrDisplay =
+          o.imageSubjectScope === 'representative_assortment' ||
+          manifest.nonCatalogApprovals?.[o.batchOfferKey]?.decision === 'approved'
+        return Boolean(resolveWprEffectiveDisplayImagePath(o, isNonCatalogAssortmentOrDisplay, isWprSession, true))
+      })
       if (needsProductBucket && !(await params.bucketChecker(params.productImagesBucket || PUBLIC_PRODUCT_IMAGES_BUCKET))) {
         blockingReasons.push(
           `CONSUMER_IMAGE_BUCKET_MISSING: Required public bucket "${params.productImagesBucket || PUBLIC_PRODUCT_IMAGES_BUCKET}" does not exist.`
@@ -1723,14 +1834,20 @@ export class CatalogPublicationService {
       const tempId = proposal?.decision === 'temporary' ? proposal.temporaryId : null
       const tempGroup = tempId ? manifest.temporaryProducts?.[tempId] ?? null : null
 
-      const computedSourceOfferId = computeStableSourceOfferId(offer)
-      const prevOfferKey = seenSourceOfferIds.get(computedSourceOfferId)
-      if (prevOfferKey) {
-        blockingReasons.push(
-          `DUPLICATE_SOURCE_OFFER_ID: Collision detected for source_offer_id "${computedSourceOfferId}" between offers (${prevOfferKey} and ${offer.batchOfferKey}).`
-        )
-      } else {
-        seenSourceOfferIds.set(computedSourceOfferId, offer.batchOfferKey)
+      const isSelectedForRun = !selectedOfferSet || selectedOfferSet.has(offer.batchOfferKey)
+      // Source-ID collisions must be evaluated within the authorized publication subset.
+      // Unselected offers remain deferred; they must not reserve a source ID for this run.
+      // With no explicit selection, retain the existing full-batch duplicate guard.
+      if (isSelectedForRun) {
+        const computedSourceOfferId = computeStableSourceOfferId(offer)
+        const prevOfferKey = seenSourceOfferIds.get(computedSourceOfferId)
+        if (prevOfferKey) {
+          blockingReasons.push(
+            `DUPLICATE_SOURCE_OFFER_ID: Collision detected for source_offer_id "${computedSourceOfferId}" between offers (${prevOfferKey} and ${offer.batchOfferKey}).`
+          )
+        } else {
+          seenSourceOfferIds.set(computedSourceOfferId, offer.batchOfferKey)
+        }
       }
 
       const assessment = assessOfferPublicationOutcome({
@@ -1770,8 +1887,6 @@ export class CatalogPublicationService {
         alreadyPublishedOfferKeys.push(offer.batchOfferKey)
         continue
       }
-
-      const isSelectedForRun = !selectedOfferSet || selectedOfferSet.has(offer.batchOfferKey)
 
       const triage = classifyOfferReviewTriage({
         offer,
@@ -2835,8 +2950,31 @@ export class CatalogPublicationService {
     const stagedEvidenceCardByKey = new Map<string, Awaited<ReturnType<typeof stageContentAddressedUpload>>>()
     const stagedEvidenceThumbByKey = new Map<string, Awaited<ReturnType<typeof stageContentAddressedUpload>>>()
     const stagedConsumerProductByKey = new Map<string, Awaited<ReturnType<typeof stageContentAddressedUpload>>>()
-    const stagedConsumerDisplayByKey = new Map<string, Awaited<ReturnType<typeof stageContentAddressedUpload>>>()
+    const stagedConsumerDisplayByKey = new Map<
+      string,
+      Awaited<ReturnType<typeof stageContentAddressedUpload>> & { rightsBasis?: string; sourceKind?: string }
+    >()
     const supportedSourceKindCache = new Map<string, boolean>()
+    let supportsPromoCropDisplay = false
+    {
+      let probeOwned: SqlQueryable | null = null
+      try {
+        if (!params.pgClient) {
+          const guarded = createGuardedPgClient(context)
+          probeOwned = guarded
+          await guarded.connect()
+        }
+        const probeClient: SqlQueryable = params.pgClient || probeOwned!
+        supportsPromoCropDisplay = await targetDbSupportsPromotionalLeafletCrop(
+          probeClient,
+          supportedSourceKindCache
+        )
+      } catch {
+        supportsPromoCropDisplay = false
+      } finally {
+        await probeOwned?.end?.().catch(() => {})
+      }
+    }
     const exclusiveStagedForRollback: Array<{ bucket: string; objectPath: string }> = []
     const exclusiveRollbackSeen = new Set<string>()
 
@@ -2987,26 +3125,27 @@ export class CatalogPublicationService {
 
           const isNonCatalogAssortmentOrDisplay =
             ass.outcome !== 'catalog_linked' || imgScope === 'representative_assortment'
-          const effectiveDisplayImagePath = resolveWprEffectiveDisplayImagePath(
+          const displayPlan = resolveWprEffectiveDisplayImagePlan(
             offer,
             isNonCatalogAssortmentOrDisplay,
-            isWprPublication
+            isWprPublication,
+            supportsPromoCropDisplay
           )
 
-          if (effectiveDisplayImagePath) {
+          if (displayPlan) {
             const displayConflict = checkImageFilePackageConflict(
-              effectiveDisplayImagePath,
+              displayPlan.localFilePath,
               offer.each_size_value,
               offer.each_size_unit,
               offer.inner_pack_count
             )
             if (!displayConflict.blocked) {
               storageTasks.push({
-                dedupKey: `${offerDisplayImagesBucket}|offers|${effectiveDisplayImagePath}|webp`,
+                dedupKey: `${offerDisplayImagesBucket}|offers|${displayPlan.localFilePath}|${displayPlan.extension}`,
                 bucket: offerDisplayImagesBucket,
-                localFilePath: effectiveDisplayImagePath,
+                localFilePath: displayPlan.localFilePath,
                 scopePrefix: 'offers',
-                extension: 'webp',
+                extension: displayPlan.extension,
                 validateBucket: () =>
                   validateConsumerBucketCached(offerDisplayImagesBucket, PUBLIC_OFFER_DISPLAY_IMAGES_BUCKET),
                 onStaged: (staged) => {
@@ -3016,7 +3155,12 @@ export class CatalogPublicationService {
                     expectedBucket: PUBLIC_OFFER_DISPLAY_IMAGES_BUCKET,
                     context
                   })
-                  stagedConsumerDisplayByKey.set(offer.batchOfferKey, { ...staged, publicUrl: validatedUrl })
+                  stagedConsumerDisplayByKey.set(offer.batchOfferKey, {
+                    ...staged,
+                    publicUrl: validatedUrl,
+                    rightsBasis: displayPlan.rightsBasis,
+                    sourceKind: displayPlan.sourceKind
+                  })
                 }
               })
             }
@@ -3096,6 +3240,48 @@ export class CatalogPublicationService {
         }
 
         const uniqueGroups = Array.from(tasksByDedupKey.values())
+        let knownExistingStoragePaths: Set<string> | undefined
+        if (uniqueGroups.length >= 2) {
+          let storageProbeOwned: SqlQueryable | null = null
+          try {
+            if (!params.pgClient) {
+              const guarded = createGuardedPgClient(context)
+              storageProbeOwned = guarded
+              await guarded.connect()
+            }
+            const storageProbeClient: SqlQueryable = params.pgClient || storageProbeOwned!
+            const bucketSet = new Set<string>()
+            const pathSet = new Set<string>()
+            for (const group of uniqueGroups) {
+              const p = group[0]
+              const hi = localFileShaCache.get(p.localFilePath)
+              if (!hi) continue
+              bucketSet.add(p.bucket)
+              pathSet.add(
+                buildContentAddressedStoragePath({
+                  scopePrefix: p.scopePrefix,
+                  contentSha256: hi.sha256,
+                  extension: p.extension
+                })
+              )
+            }
+            if (bucketSet.size > 0 && pathSet.size > 0) {
+              const soRes = await storageProbeClient.query<{ bucket_id: string; name: string }>(
+                `SELECT bucket_id, name
+                 FROM storage.objects
+                 WHERE bucket_id = ANY($1::text[])
+                   AND name = ANY($2::text[])`,
+                [Array.from(bucketSet), Array.from(pathSet)]
+              )
+              knownExistingStoragePaths = new Set(soRes.rows.map((r) => `${r.bucket_id}/${r.name}`))
+            }
+          } catch {
+            knownExistingStoragePaths = undefined
+          } finally {
+            await storageProbeOwned?.end?.().catch(() => {})
+          }
+        }
+
         let nextGroupIdx = 0
         let completedGroups = 0
         let stagingAborted = false
@@ -3104,12 +3290,20 @@ export class CatalogPublicationService {
         const maxAllowedConcurrency = Math.max(
           1,
           Math.min(
-            STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY,
+            params.maxAdaptiveStorageConcurrency != null
+              ? STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY
+              : STORAGE_STAGING_FAST_MAX_CONCURRENCY,
             params.maxAdaptiveStorageConcurrency ??
-              (uniqueGroups.length >= 12 ? STORAGE_STAGING_ADAPTIVE_MAX_CONCURRENCY : STORAGE_STAGING_CONCURRENCY)
+              (uniqueGroups.length >= 6 ? STORAGE_STAGING_FAST_MAX_CONCURRENCY : STORAGE_STAGING_CONCURRENCY)
           )
         )
-        let targetConcurrency = STORAGE_STAGING_CONCURRENCY
+        const initialConcurrency =
+          params.maxAdaptiveStorageConcurrency != null
+            ? STORAGE_STAGING_CONCURRENCY
+            : uniqueGroups.length >= 6
+              ? Math.min(STORAGE_STAGING_INITIAL_CONCURRENCY, maxAllowedConcurrency)
+              : STORAGE_STAGING_CONCURRENCY
+        let targetConcurrency = initialConcurrency
         let consecutiveCleanSuccesses = 0
         let activeWorkers = 0
 
@@ -3157,6 +3351,7 @@ export class CatalogPublicationService {
                       scopePrefix: primary.scopePrefix,
                       extension: primary.extension,
                       precomputedSha256: hashInfo?.sha256,
+                      knownExistingPaths: knownExistingStoragePaths,
                       retryOptions: adaptiveRetryOptions
                     })
                     if (staged) {
@@ -3166,10 +3361,12 @@ export class CatalogPublicationService {
                       }
                     }
                     consecutiveCleanSuccesses++
-                    if (targetConcurrency === 1 && consecutiveCleanSuccesses >= 4 && maxAllowedConcurrency >= 2) {
+                    if (targetConcurrency < 2 && consecutiveCleanSuccesses >= 4 && maxAllowedConcurrency >= 2) {
                       targetConcurrency = 2
-                    } else if (targetConcurrency === 2 && consecutiveCleanSuccesses >= 12 && maxAllowedConcurrency >= 4) {
+                    } else if (targetConcurrency < 4 && consecutiveCleanSuccesses >= 12 && maxAllowedConcurrency >= 4) {
                       targetConcurrency = Math.min(4, maxAllowedConcurrency)
+                    } else if (targetConcurrency < maxAllowedConcurrency && consecutiveCleanSuccesses >= 24) {
+                      targetConcurrency = maxAllowedConcurrency
                     }
                   } catch (workerErr: any) {
                     stagingAborted = true
@@ -3447,6 +3644,17 @@ export class CatalogPublicationService {
       const offerAssocCols = tableColsMap.get('offer_product_associations') || new Set<string>()
       const pubOpCols = tableColsMap.get('publication_operations') || new Set<string>()
       const brandCols = tableColsMap.get('brands') || new Set<string>()
+      const validCategoryIdSet = new Set<string>()
+      if (productCols.has('category_id')) {
+        try {
+          const validCatRes = await client.query<{ id: string }>(`SELECT id::text AS id FROM public.categories`)
+          for (const row of validCatRes.rows || []) {
+            if (row?.id != null) validCategoryIdSet.add(String(row.id))
+          }
+        } catch {
+          // Non-fatal fallback: empty set allows DB FK validation via fallback savepoint
+        }
+      }
 
       const runtimeEpoch: SystemRuntimeEpochState = await loadSystemRuntimeState(client, {
         allowPre024LegacyFallback: Boolean(params.allowIsolatedTestDb)
@@ -3832,10 +4040,7 @@ export class CatalogPublicationService {
                   sourceIdMap.set(sDocId, parentSourceId)
                   if (lId) sourceIdMap.set(lId, parentSourceId)
                   if (hasJournalTables && publishOperationId && updRes.rows.length > 0) {
-                    seqNo = await recordJournalMutation({
-                      client,
-                      publishOperationId,
-                      sequenceNo: seqNo,
+                    journalQueue.push({
                       tableName: 'offer_sources',
                       recordPk: parentSourceId,
                       mutationType: 'update',
@@ -3854,10 +4059,7 @@ export class CatalogPublicationService {
                   sourceIdMap.set(sDocId, parentSourceId)
                   if (lId) sourceIdMap.set(lId, parentSourceId)
                   if (hasJournalTables && publishOperationId) {
-                    seqNo = await recordJournalMutation({
-                      client,
-                      publishOperationId,
-                      sequenceNo: seqNo,
+                    journalQueue.push({
                       tableName: 'offer_sources',
                       recordPk: parentSourceId,
                       mutationType: 'update',
@@ -3951,10 +4153,7 @@ export class CatalogPublicationService {
                   if (lId) sourceIdMap.set(lId, parentSourceId)
 
                   if (hasJournalTables && publishOperationId) {
-                    seqNo = await recordJournalMutation({
-                      client,
-                      publishOperationId,
-                      sequenceNo: seqNo,
+                    journalQueue.push({
                       tableName: 'offer_sources',
                       recordPk: parentSourceId,
                       mutationType: 'insert',
@@ -4208,6 +4407,15 @@ export class CatalogPublicationService {
         prep: (typeof preparedTempGroups)[number]
         prodFields: Array<[string, any, string?]>
       }> = []
+      const deferredBrandAssignments: Array<{
+        pendingInsertIndex: number
+        brandFieldIdx: number
+        normBrKey: string
+        rawBrandForProd: string
+        brandNameAr: string
+        cleanBr: string
+        temporaryId: string
+      }> = []
 
       for (const prep of preparedTempGroups) {
         const {
@@ -4375,8 +4583,15 @@ export class CatalogPublicationService {
           continue
         }
 
-        // Resolve or seed canonical brand_id cleanly for future publications when brand is confirmed
+        // Resolve or defer canonical brand_id cleanly so missing brands can be upserted in bulk before product inserts
         let resolvedProdBrandId: string | null = null
+        let deferredBrandSpec: {
+          normBrKey: string
+          rawBrandForProd: string
+          brandNameAr: string
+          cleanBr: string
+          temporaryId: string
+        } | null = null
         const rawBrandForProd = (tempGroup.brandNameEn || tempGroup.brandNameAr || '').trim()
         if (
           rawBrandForProd &&
@@ -4415,77 +4630,12 @@ export class CatalogPublicationService {
                 })
               }
             } else {
-              const hasNormKey = brandCols.has('normalized_key')
-              await client.query('SAVEPOINT brand_upsert_sp')
-              try {
-                const existingBr = await client.query<Record<string, any>>(
-                  hasNormKey
-                    ? `SELECT * FROM public.brands WHERE normalized_key = $1 OR LOWER(name_en) = LOWER($2) LIMIT 1`
-                    : `SELECT * FROM public.brands WHERE LOWER(name_en) = LOWER($1) LIMIT 1`,
-                  hasNormKey ? [normBrKey, rawBrandForProd] : [rawBrandForProd]
-                )
-                if (existingBr.rows.length > 0) {
-                  resolvedProdBrandId = String(existingBr.rows[0].id)
-                  resolvedBrandIdByNormKey.set(normBrKey, resolvedProdBrandId)
-                  if (hasJournalTables && publishOperationId && !journaledBrandIds.has(resolvedProdBrandId)) {
-                    journaledBrandIds.add(resolvedProdBrandId)
-                    journalQueue.push({
-                      tableName: 'brands',
-                      recordPk: resolvedProdBrandId,
-                      mutationType: 'insert',
-                      preState: null,
-                      postState: null,
-                      reusedExisting: true,
-                      metadata: {
-                        normalizedKey: normBrKey,
-                        brandNameEn: existingBr.rows[0].name_en ?? rawBrandForProd
-                      }
-                    })
-                  }
-                } else {
-                  const brandSlug = cleanBr.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `brand-${normBrKey.slice(0, 8)}`
-                  const insBr = await client.query<Record<string, any>>(
-                    hasNormKey
-                      ? `INSERT INTO public.brands (name_en, name_ar, slug, normalized_key, is_active)
-                         VALUES ($1, $2, $3, $4, true)
-                         ON CONFLICT (normalized_key) WHERE normalized_key IS NOT NULL DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
-                         RETURNING *, (xmax = 0) AS _was_inserted`
-                      : `INSERT INTO public.brands (name_en, name_ar, slug, is_active)
-                         VALUES ($1, $2, $3, true)
-                         ON CONFLICT (slug) DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
-                         RETURNING *, (xmax = 0) AS _was_inserted`,
-                    hasNormKey
-                      ? [rawBrandForProd, tempGroup.brandNameAr || rawBrandForProd, `${brandSlug}-${normBrKey.slice(0, 4)}`, normBrKey]
-                      : [rawBrandForProd, tempGroup.brandNameAr || rawBrandForProd, `${brandSlug}-${normBrKey.slice(0, 4)}`]
-                  )
-                  if (insBr.rows.length > 0) {
-                    const rawRow = insBr.rows[0]
-                    resolvedProdBrandId = String(rawRow.id)
-                    resolvedBrandIdByNormKey.set(normBrKey, resolvedProdBrandId)
-                    const wasInserted = rawRow._was_inserted !== false
-                    const { _was_inserted, ...cleanBrandPost } = rawRow
-                    if (hasJournalTables && publishOperationId && !journaledBrandIds.has(resolvedProdBrandId)) {
-                      journaledBrandIds.add(resolvedProdBrandId)
-                      journalQueue.push({
-                        tableName: 'brands',
-                        recordPk: resolvedProdBrandId,
-                        mutationType: 'insert',
-                        preState: null,
-                        postState: wasInserted ? cleanBrandPost : null,
-                        reusedExisting: !wasInserted,
-                        metadata: {
-                          normalizedKey: normBrKey,
-                          brandNameEn: cleanBrandPost.name_en ?? rawBrandForProd,
-                          temporaryId: tempGroup.temporaryId
-                        }
-                      })
-                    }
-                  }
-                }
-                await client.query('RELEASE SAVEPOINT brand_upsert_sp')
-              } catch {
-                await client.query('ROLLBACK TO SAVEPOINT brand_upsert_sp').catch(() => {})
-                resolvedProdBrandId = null
+              deferredBrandSpec = {
+                normBrKey,
+                rawBrandForProd,
+                brandNameAr: tempGroup.brandNameAr || rawBrandForProd,
+                cleanBr,
+                temporaryId: tempGroup.temporaryId
               }
             }
           }
@@ -4604,36 +4754,283 @@ export class CatalogPublicationService {
               ])
         ]
         pendingProductInserts.push({ prep, prodFields })
+        if (deferredBrandSpec) {
+          const brandFieldIdx = prodFields.findIndex((f) => f[0] === 'brand_id')
+          if (brandFieldIdx >= 0) {
+            deferredBrandAssignments.push({
+              pendingInsertIndex: pendingProductInserts.length - 1,
+              brandFieldIdx,
+              ...deferredBrandSpec
+            })
+          }
+        }
+      }
+
+      if (deferredBrandAssignments.length > 0) {
+        const uniqueBrandSpecs = new Map<string, (typeof deferredBrandAssignments)[number]>()
+        for (const item of deferredBrandAssignments) {
+          if (!uniqueBrandSpecs.has(item.normBrKey)) {
+            uniqueBrandSpecs.set(item.normBrKey, item)
+          }
+        }
+        const hasNormKey = brandCols.has('normalized_key')
+        const unresolvedSpecs = Array.from(uniqueBrandSpecs.values()).filter(
+          (s) => !resolvedBrandIdByNormKey.has(s.normBrKey)
+        )
+        if (unresolvedSpecs.length > 0) {
+          try {
+            const existingBrRes = await client.query<Record<string, any>>(
+              hasNormKey
+                ? `SELECT * FROM public.brands WHERE normalized_key = ANY($1::text[]) OR LOWER(name_en) = ANY($2::text[])`
+                : `SELECT * FROM public.brands WHERE LOWER(name_en) = ANY($1::text[])`,
+              hasNormKey
+                ? [unresolvedSpecs.map((s) => s.normBrKey), unresolvedSpecs.map((s) => s.rawBrandForProd.toLowerCase())]
+                : [unresolvedSpecs.map((s) => s.rawBrandForProd.toLowerCase())]
+            )
+            const normTextKey = (v?: string | null) =>
+              String(v || '')
+                .replace(/[أإآ]/g, 'ا')
+                .replace(/ة/g, 'ه')
+                .replace(/ى/g, 'ي')
+                .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+                .replace(/é|É/g, 'e')
+                .toLowerCase()
+                .replace(/[^a-z0-9\u0600-\u06ff]+/g, '')
+            for (const row of existingBrRes.rows || []) {
+              const rowNorm = (row.normalized_key ? String(row.normalized_key).toLowerCase() : '') || normTextKey(row.name_en)
+              for (const spec of unresolvedSpecs) {
+                if (
+                  (hasNormKey && row.normalized_key && String(row.normalized_key).toLowerCase() === spec.normBrKey) ||
+                  String(row.name_en || '').toLowerCase() === spec.rawBrandForProd.toLowerCase() ||
+                  (rowNorm && rowNorm === spec.normBrKey)
+                ) {
+                  if (!resolvedBrandIdByNormKey.has(spec.normBrKey)) {
+                    const brId = String(row.id)
+                    resolvedBrandIdByNormKey.set(spec.normBrKey, brId)
+                    prefetchedBrandsByNormKey.set(spec.normBrKey, row)
+                    prefetchedBrandsById.set(brId, row)
+                    if (hasJournalTables && publishOperationId && !journaledBrandIds.has(brId)) {
+                      journaledBrandIds.add(brId)
+                      journalQueue.push({
+                        tableName: 'brands',
+                        recordPk: brId,
+                        mutationType: 'insert',
+                        preState: null,
+                        postState: null,
+                        reusedExisting: true,
+                        metadata: {
+                          normalizedKey: spec.normBrKey,
+                          brandNameEn: row.name_en ?? spec.rawBrandForProd
+                        }
+                      })
+                    }
+                  }
+                }
+              }
+            }
+
+            const toInsertBrands = unresolvedSpecs.filter((s) => !resolvedBrandIdByNormKey.has(s.normBrKey))
+            const BRAND_CHUNK_SIZE = 100
+            for (let i = 0; i < toInsertBrands.length; i += BRAND_CHUNK_SIZE) {
+              const chunk = toInsertBrands.slice(i, i + BRAND_CHUNK_SIZE)
+              const bParams: any[] = []
+              const bTuples: string[] = []
+              const usedSlugsInChunk = new Set<string>()
+              for (const spec of chunk) {
+                const rawSlug = spec.cleanBr.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `brand-${spec.normBrKey.slice(0, 8)}`
+                let candidateSlug = `${rawSlug}-${spec.normBrKey.slice(0, 4)}`
+                if (usedSlugsInChunk.has(candidateSlug)) {
+                  candidateSlug = `${rawSlug}-${crypto.createHash('sha1').update(spec.normBrKey).digest('hex').slice(0, 8)}`
+                }
+                usedSlugsInChunk.add(candidateSlug)
+                const base = bParams.length
+                if (hasNormKey) {
+                  bParams.push(spec.rawBrandForProd, spec.brandNameAr, candidateSlug, spec.normBrKey)
+                  bTuples.push(`($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, true)`)
+                } else {
+                  bParams.push(spec.rawBrandForProd, spec.brandNameAr, candidateSlug)
+                  bTuples.push(`($${base + 1}, $${base + 2}, $${base + 3}, true)`)
+                }
+              }
+              const insBrRes = await client.query<Record<string, any>>(
+                hasNormKey
+                  ? `INSERT INTO public.brands (name_en, name_ar, slug, normalized_key, is_active)
+                     VALUES ${bTuples.join(', ')}
+                     ON CONFLICT (normalized_key) WHERE normalized_key IS NOT NULL DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
+                     RETURNING *, (xmax = 0) AS _was_inserted`
+                  : `INSERT INTO public.brands (name_en, name_ar, slug, is_active)
+                     VALUES ${bTuples.join(', ')}
+                     ON CONFLICT (slug) DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
+                     RETURNING *, (xmax = 0) AS _was_inserted`,
+                bParams
+              )
+              for (let r = 0; r < (insBrRes.rows || []).length; r++) {
+                const rawRow = insBrRes.rows[r]
+                const matchedSpec =
+                  chunk.find(
+                    (s) =>
+                      (hasNormKey && rawRow.normalized_key && String(rawRow.normalized_key).toLowerCase() === s.normBrKey) ||
+                      String(rawRow.name_en || '').toLowerCase() === s.rawBrandForProd.toLowerCase()
+                  ) || chunk[r]
+                if (!matchedSpec) continue
+                const brId = String(rawRow.id)
+                resolvedBrandIdByNormKey.set(matchedSpec.normBrKey, brId)
+                const { _was_inserted, ...cleanBrandPost } = rawRow
+                prefetchedBrandsByNormKey.set(matchedSpec.normBrKey, cleanBrandPost)
+                prefetchedBrandsById.set(brId, cleanBrandPost)
+                const wasInserted = rawRow._was_inserted !== false
+                if (hasJournalTables && publishOperationId && !journaledBrandIds.has(brId)) {
+                  journaledBrandIds.add(brId)
+                  journalQueue.push({
+                    tableName: 'brands',
+                    recordPk: brId,
+                    mutationType: 'insert',
+                    preState: null,
+                    postState: wasInserted ? cleanBrandPost : null,
+                    reusedExisting: !wasInserted,
+                    metadata: {
+                      normalizedKey: matchedSpec.normBrKey,
+                      brandNameEn: cleanBrandPost.name_en ?? matchedSpec.rawBrandForProd,
+                      temporaryId: matchedSpec.temporaryId
+                    }
+                  })
+                }
+              }
+            }
+          } catch {
+            // Safe per-brand SAVEPOINT fallback only if bulk brand batch hits an unexpected constraint edge case
+            for (const spec of unresolvedSpecs) {
+              if (resolvedBrandIdByNormKey.has(spec.normBrKey)) continue
+              await client.query('SAVEPOINT brand_upsert_sp')
+              try {
+                const existingBr = await client.query<Record<string, any>>(
+                  hasNormKey
+                    ? `SELECT * FROM public.brands WHERE normalized_key = $1 OR LOWER(name_en) = LOWER($2) LIMIT 1`
+                    : `SELECT * FROM public.brands WHERE LOWER(name_en) = LOWER($1) LIMIT 1`,
+                  hasNormKey ? [spec.normBrKey, spec.rawBrandForProd] : [spec.rawBrandForProd]
+                )
+                if (existingBr.rows.length > 0) {
+                  const brId = String(existingBr.rows[0].id)
+                  resolvedBrandIdByNormKey.set(spec.normBrKey, brId)
+                  if (hasJournalTables && publishOperationId && !journaledBrandIds.has(brId)) {
+                    journaledBrandIds.add(brId)
+                    journalQueue.push({
+                      tableName: 'brands',
+                      recordPk: brId,
+                      mutationType: 'insert',
+                      preState: null,
+                      postState: null,
+                      reusedExisting: true,
+                      metadata: { normalizedKey: spec.normBrKey, brandNameEn: existingBr.rows[0].name_en ?? spec.rawBrandForProd }
+                    })
+                  }
+                } else {
+                  const brandSlug = spec.cleanBr.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `brand-${spec.normBrKey.slice(0, 8)}`
+                  const insBr = await client.query<Record<string, any>>(
+                    hasNormKey
+                      ? `INSERT INTO public.brands (name_en, name_ar, slug, normalized_key, is_active)
+                         VALUES ($1, $2, $3, $4, true)
+                         ON CONFLICT (normalized_key) WHERE normalized_key IS NOT NULL DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
+                         RETURNING *, (xmax = 0) AS _was_inserted`
+                      : `INSERT INTO public.brands (name_en, name_ar, slug, is_active)
+                         VALUES ($1, $2, $3, true)
+                         ON CONFLICT (slug) DO UPDATE SET name_en = COALESCE(brands.name_en, EXCLUDED.name_en)
+                         RETURNING *, (xmax = 0) AS _was_inserted`,
+                    hasNormKey
+                      ? [spec.rawBrandForProd, spec.brandNameAr, `${brandSlug}-${spec.normBrKey.slice(0, 4)}`, spec.normBrKey]
+                      : [spec.rawBrandForProd, spec.brandNameAr, `${brandSlug}-${spec.normBrKey.slice(0, 4)}`]
+                  )
+                  if (insBr.rows.length > 0) {
+                    const rawRow = insBr.rows[0]
+                    const brId = String(rawRow.id)
+                    resolvedBrandIdByNormKey.set(spec.normBrKey, brId)
+                    const wasInserted = rawRow._was_inserted !== false
+                    const { _was_inserted, ...cleanBrandPost } = rawRow
+                    if (hasJournalTables && publishOperationId && !journaledBrandIds.has(brId)) {
+                      journaledBrandIds.add(brId)
+                      journalQueue.push({
+                        tableName: 'brands',
+                        recordPk: brId,
+                        mutationType: 'insert',
+                        preState: null,
+                        postState: wasInserted ? cleanBrandPost : null,
+                        reusedExisting: !wasInserted,
+                        metadata: { normalizedKey: spec.normBrKey, brandNameEn: cleanBrandPost.name_en ?? spec.rawBrandForProd, temporaryId: spec.temporaryId }
+                      })
+                    }
+                  }
+                }
+                await client.query('RELEASE SAVEPOINT brand_upsert_sp')
+              } catch {
+                await client.query('ROLLBACK TO SAVEPOINT brand_upsert_sp').catch(() => {})
+              }
+            }
+          }
+        }
+        for (const item of deferredBrandAssignments) {
+          pendingProductInserts[item.pendingInsertIndex].prodFields[item.brandFieldIdx][1] =
+            resolvedBrandIdByNormKey.get(item.normBrKey) ?? null
+        }
       }
 
       // Execute pending product inserts in 100-row chunks with deterministic row reconciliation
       const PROD_CHUNK_SIZE = 100
       let insertedProdProgress = 0
-      const buildProdMatchSig = (fields: {
-        canonicalKey?: string | null
-        nameEn?: string | null
-        nameAr?: string | null
-        brandName?: string | null
-        variant?: string | null
-        sizeVal?: number | string | null
-        sizeUnit?: string | null
-        packCount?: number | string | null
-        saleUnit?: string | null
-      }) => {
-        if (fields.canonicalKey) return `ck:${fields.canonicalKey}`
-        return [
-          (fields.nameEn || '').trim().toLowerCase(),
-          (fields.nameAr || '').trim().toLowerCase(),
-          (fields.brandName || '').trim().toLowerCase(),
-          (fields.variant || '').trim().toLowerCase(),
-          fields.sizeVal != null ? Number(fields.sizeVal).toString() : 'null',
-          (normalizeMeasurementUnitCode(fields.sizeUnit) || '').toLowerCase(),
-          fields.packCount != null ? Number(fields.packCount).toString() : 'null',
-          (normalizeMeasurementUnitCode(fields.saleUnit) || '').toLowerCase()
-        ].join('|')
+      // Correlate RETURNING rows to the exact values sent to PostgreSQL, not to
+      // reconstructed WPR names. In particular, two display aliases can resolve
+      // to one brand_id, and supported products can have a null canonical key.
+      type ProductInsertFields = Array<[string, any, string?]>
+      const stableProductJson = (value: any): string => {
+        if (Array.isArray(value)) return `[${value.map(stableProductJson).join(',')}]`
+        if (value !== null && typeof value === 'object') {
+          return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stableProductJson(value[k])}`).join(',')}}`
+        }
+        return JSON.stringify(value) ?? 'null'
       }
-      for (let i = 0; i < pendingProductInserts.length; i += PROD_CHUNK_SIZE) {
-        const chunk = pendingProductInserts.slice(i, i + PROD_CHUNK_SIZE)
+      const productNumericSignature = (value: any): string => {
+        // PostgreSQL numeric values may return as strings, with a different scale.
+        // Compare exact decimal values without rounding via Number().
+        const match = String(value).match(/^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/)
+        if (!match) throw new Error('BULK_PRODUCT_INSERT_INVALID_NUMERIC_VALUE')
+        const fraction = match[3] || ''
+        let digits = (match[2] + fraction).replace(/^0+/, '')
+        if (!digits) return '0'
+        const trailingZeros = digits.length - digits.replace(/0+$/, '').length
+        digits = digits.replace(/0+$/, '')
+        const exponent = Number(match[4] || 0) - fraction.length + trailingZeros
+        if (!Number.isSafeInteger(exponent)) throw new Error('BULK_PRODUCT_INSERT_INVALID_NUMERIC_EXPONENT')
+        return `${match[1] === '-' ? '-' : ''}${digits}e${exponent}`
+      }
+      const productInsertValue = (column: string, value: any, cast?: string): string | null => {
+        if (value === null || value === undefined) return null
+        if (column === 'each_size_value' || column === 'inner_pack_count') {
+          return productNumericSignature(value)
+        }
+        if (cast === 'uuid') return String(value).toLowerCase()
+        if (cast === 'jsonb') return stableProductJson(typeof value === 'string' ? JSON.parse(value) : value)
+        return String(value)
+      }
+      const productInsertSignature = (fields: ProductInsertFields, row?: Record<string, any>): string | null => {
+        if (row && fields.some(([column]) => !Object.prototype.hasOwnProperty.call(row, column))) return null
+        return JSON.stringify(fields.map(([column, value, cast]) => [
+          column, productInsertValue(column, row ? row[column] : value, cast)
+        ]))
+      }
+      // A RETURNING result has no guaranteed row order. If two definitions have
+      // identical inserted values, put them in separate SQL statements so each
+      // returned row can still be associated unambiguously. Do not merge or drop
+      // any approved identity or bypass an existing database uniqueness constraint.
+      for (let i = 0; i < pendingProductInserts.length;) {
+        const chunk: typeof pendingProductInserts = []
+        const chunkSignatures = new Set<string>()
+        while (i < pendingProductInserts.length && chunk.length < PROD_CHUNK_SIZE) {
+          const item = pendingProductInserts[i]
+          const signature = productInsertSignature(item.prodFields)!
+          if (chunkSignatures.has(signature)) break
+          chunkSignatures.add(signature)
+          chunk.push(item)
+          i++
+        }
         const baseFields = chunk[0].prodFields
         const hasVerifiedAtCol = productCols.size === 0 || productCols.has('verified_at')
         const prodColsSql = hasVerifiedAtCol ? [...baseFields.map((f) => f[0]), 'verified_at'] : baseFields.map((f) => f[0])
@@ -4671,56 +5068,53 @@ export class CatalogPublicationService {
           )
         }
 
-        const usedRowIndices = new Set<number>()
         const matchedPairs: Array<{ prep: (typeof chunk)[number]['prep']; row: any }> = []
-        const minimalMockRows = returnedRows.every(
+        // Preserve the old id-only mock-client convention in isolated/non-production
+        // tests. Real Production must return a complete inserted row.
+        const minimalMockRows = (params.allowIsolatedTestDb || context !== 'PRODUCTION_UI') && returnedRows.every(
           (row: any) => row && !('name_en' in row) && !('brand_name' in row) && !('each_size_value' in row)
         )
-
-        for (let r = 0; r < chunk.length; r++) {
-          const { prep, prodFields } = chunk[r]
-          if (minimalMockRows) {
-            matchedPairs.push({ prep, row: returnedRows[r] })
-            continue
+        if (minimalMockRows) {
+          for (let r = 0; r < chunk.length; r++) {
+            matchedPairs.push({ prep: chunk[r].prep, row: returnedRows[r] })
           }
-          const canonicalKeyField = prodFields.find((f) => f[0] === 'canonical_product_key')?.[1] || null
-          const expectedSig = buildProdMatchSig({
-            canonicalKey: canonicalKeyField,
-            nameEn: prep.tempGroup.productNameEn,
-            nameAr: prep.tempGroup.productNameAr,
-            brandName: prep.tempGroup.brandNameEn,
-            variant: prep.tempGroup.variantOrFlavor,
-            sizeVal: prep.tempGroup.eachSizeValue,
-            sizeUnit: prep.tempGroup.eachSizeUnit,
-            packCount: prep.tempInnerPackCount,
-            saleUnit: prep.tempSaleUnit
-          })
-          let foundIdx = returnedRows.findIndex((row: any, idx: number) => {
-            if (usedRowIndices.has(idx)) return false
-            const resolvedRowBrand =
-              row.brand_name !== undefined
-                ? row.brand_name
-                : (row.brand_id ? prefetchedBrandsById.get(String(row.brand_id))?.name_en : null) ?? prep.tempGroup.brandNameEn
-            const rowSig = buildProdMatchSig({
-              canonicalKey: canonicalKeyField ? row.canonical_product_key : null,
-              nameEn: row.name_en,
-              nameAr: row.name_ar,
-              brandName: resolvedRowBrand,
-              variant: row.variant_or_flavor,
-              sizeVal: row.each_size_value,
-              sizeUnit: row.each_size_unit,
-              packCount: row.inner_pack_count,
-              saleUnit: row.sale_unit_type
-            })
-            return rowSig === expectedSig
-          })
-          if (foundIdx === -1) {
-            throw new Error(
-              `BULK_PRODUCT_INSERT_RECONCILIATION_FAILED: Could not reconcile returned product row for temporaryId=${prep.tempGroup.temporaryId}.`
-            )
+        } else {
+          const rowsBySignature = new Map<string, Record<string, any>>()
+          const chunkProductIds = new Set<string>()
+          for (const row of returnedRows) {
+            const productId = String(row?.id ?? '')
+            if (!/^[1-9]\d*$/.test(productId) || chunkProductIds.has(productId) || newlyCreatedProductIds.has(productId)) {
+              throw new Error('BULK_PRODUCT_INSERT_RECONCILIATION_FAILED: Invalid or repeated returned permanent product ID.')
+            }
+            chunkProductIds.add(productId)
+            const signature = productInsertSignature(baseFields, row)
+            if (signature === null || rowsBySignature.has(signature)) {
+              throw new Error('BULK_PRODUCT_INSERT_RECONCILIATION_FAILED: Incomplete or ambiguous returned product row.')
+            }
+            rowsBySignature.set(signature, row)
           }
-          usedRowIndices.add(foundIdx)
-          matchedPairs.push({ prep, row: returnedRows[foundIdx] })
+          for (const { prep, prodFields } of chunk) {
+            const expectedSignature = productInsertSignature(prodFields)!
+            const row = rowsBySignature.get(expectedSignature)
+            if (!row) {
+              const sameName = returnedRows.filter((candidate: any) =>
+                candidate.name_en === prep.tempGroup.productNameEn && candidate.name_ar === prep.tempGroup.productNameAr
+              )
+              const differingFields = sameName.length === 1
+                ? prodFields.filter(([column, value, cast]) =>
+                    productInsertValue(column, value, cast) !== productInsertValue(column, sameName[0][column], cast)
+                  ).map(([column]) => column).join(', ')
+                : 'no unique same-name candidate'
+              throw new Error(
+                `BULK_PRODUCT_INSERT_RECONCILIATION_FAILED: Could not reconcile returned product row for temporaryId=${prep.tempGroup.temporaryId}; differing fields: ${differingFields || 'unknown'}.`
+              )
+            }
+            rowsBySignature.delete(expectedSignature)
+            matchedPairs.push({ prep, row })
+          }
+          if (rowsBySignature.size !== 0) {
+            throw new Error('BULK_PRODUCT_INSERT_RECONCILIATION_FAILED: Unmatched returned product rows.')
+          }
         }
 
         for (const { prep, row } of matchedPairs) {
@@ -4868,6 +5262,91 @@ export class CatalogPublicationService {
         sourceOfferId: string
         superseded: NonNullable<UnifiedBatchOffer['supersededDuplicate']>
       }> = []
+      const pendingExistingCatUpdates = new Map<
+        string,
+        { prodRow: Record<string, any>; catId: string; reason: string }
+      >()
+      const pendingDuplicateSkips: Array<{
+        batchOfferKey: string
+        sourceOfferId: string
+        existingOfferId: string | null
+        classification: 'already_published' | 'duplicate_conflict' | 'skipped_policy'
+        reason: string
+        detailsJson: string
+      }> = []
+
+      const flushPendingCatUpdates = async (
+        entries: Array<{ prodId: string; prodRow: Record<string, any>; catId: string; reason: string }>,
+        countTowardsExistingProdCatUpdates: boolean
+      ) => {
+        if (entries.length === 0) return
+        const validEntries =
+          validCategoryIdSet.size > 0
+            ? entries.filter((e) => validCategoryIdSet.has(e.catId))
+            : entries
+        if (validEntries.length === 0) return
+        const preRowById = new Map<string, Record<string, any>>(
+          validEntries.map((e) => [e.prodId, e.prodRow])
+        )
+        const metaById = new Map<string, { catId: string; reason: string }>(
+          validEntries.map((e) => [e.prodId, { catId: e.catId, reason: e.reason }])
+        )
+        try {
+          const bulkUpdRes = await client.query<Record<string, any>>(
+            `UPDATE public.products p
+             SET category_id = u.cat_id, updated_at = now()
+             FROM unnest($1::bigint[], $2::uuid[]) AS u(id, cat_id)
+             WHERE p.id = u.id AND p.category_id IS NULL
+             RETURNING p.*`,
+            [validEntries.map((e) => e.prodId), validEntries.map((e) => e.catId)]
+          )
+          for (const row of bulkUpdRes.rows || []) {
+            const pIdStr = String(row.id)
+            const preRow = preRowById.get(pIdStr)
+            const meta = metaById.get(pIdStr)
+            if (countTowardsExistingProdCatUpdates) existingProdCatUpdatesCount++
+            if (hasJournalTables && publishOperationId && preRow && meta) {
+              journalQueue.push({
+                tableName: 'products',
+                recordPk: pIdStr,
+                mutationType: 'update',
+                preState: { ...preRow, category_id: null },
+                postState: row,
+                reusedExisting: true,
+                metadata: { reason: meta.reason, approvedCategoryId: meta.catId }
+              })
+            }
+          }
+        } catch {
+          // Safe fallback if mock client or constraint check requires row-level savepoint
+          for (const e of validEntries) {
+            await client.query('SAVEPOINT assign_cat_fallback_sp')
+            try {
+              const upd = await client.query<Record<string, any>>(
+                `UPDATE public.products SET category_id = $2::uuid, updated_at = now() WHERE id = $1 AND category_id IS NULL RETURNING *`,
+                [e.prodId, e.catId]
+              )
+              if (upd.rows.length > 0) {
+                if (countTowardsExistingProdCatUpdates) existingProdCatUpdatesCount++
+                if (hasJournalTables && publishOperationId) {
+                  journalQueue.push({
+                    tableName: 'products',
+                    recordPk: e.prodId,
+                    mutationType: 'update',
+                    preState: { ...e.prodRow, category_id: null },
+                    postState: upd.rows[0],
+                    reusedExisting: true,
+                    metadata: { reason: e.reason, approvedCategoryId: e.catId }
+                  })
+                }
+              }
+              await client.query('RELEASE SAVEPOINT assign_cat_fallback_sp')
+            } catch {
+              await client.query('ROLLBACK TO SAVEPOINT assign_cat_fallback_sp').catch(() => {})
+            }
+          }
+        }
+      }
 
       for (const offer of offers) {
         if (offer.supersededByRecoverySplit) {
@@ -5183,32 +5662,17 @@ export class CatalogPublicationService {
               productCols.has('category_id') &&
               (verifiedProd.category_id == null || verifiedProd.category_id === '')
             ) {
-              await client.query('SAVEPOINT assign_existing_cat_sp')
-              try {
-                const catUpd = await client.query<Record<string, any>>(
-                  `UPDATE public.products
-                   SET category_id = $2::uuid, updated_at = now()
-                   WHERE id = $1 AND category_id IS NULL
-                   RETURNING *`,
-                  [targetProductId, approvedCatForProd]
-                )
-                if (catUpd.rows.length > 0) {
-                  verifiedProd.category_id = approvedCatForProd
-                  if (hasJournalTables && publishOperationId) {
-                    journalQueue.push({
-                      tableName: 'products',
-                      recordPk: String(targetProductId),
-                      mutationType: 'update',
-                      preState: { ...verifiedProd, category_id: null },
-                      postState: catUpd.rows[0],
-                      reusedExisting: true,
-                      metadata: { reason: 'wpr_assign_missing_category', approvedCategoryId: approvedCatForProd }
-                    })
-                  }
+              const catIdStr = String(approvedCatForProd)
+              if (validCategoryIdSet.size === 0 || validCategoryIdSet.has(catIdStr)) {
+                const prodIdStr = String(targetProductId)
+                if (!pendingExistingCatUpdates.has(prodIdStr)) {
+                  pendingExistingCatUpdates.set(prodIdStr, {
+                    prodRow: { ...verifiedProd },
+                    catId: catIdStr,
+                    reason: 'wpr_assign_missing_category'
+                  })
                 }
-                await client.query('RELEASE SAVEPOINT assign_existing_cat_sp')
-              } catch {
-                await client.query('ROLLBACK TO SAVEPOINT assign_existing_cat_sp').catch(() => {})
+                verifiedProd.category_id = approvedCatForProd
               }
             }
 
@@ -5347,29 +5811,17 @@ export class CatalogPublicationService {
                   )
                 }
                 if (effCatId && productCols.has('category_id') && (validMemberProd.category_id == null || validMemberProd.category_id === '')) {
-                  await client.query('SAVEPOINT assign_member_cat_sp')
-                  try {
-                    const mCatUpd = await client.query<Record<string, any>>(
-                      `UPDATE public.products SET category_id = $2::uuid, updated_at = now() WHERE id = $1 AND category_id IS NULL RETURNING *`,
-                      [memberProdId, effCatId]
-                    )
-                    if (mCatUpd.rows.length > 0) {
-                      validMemberProd.category_id = effCatId
-                      if (hasJournalTables && publishOperationId) {
-                        journalQueue.push({
-                          tableName: 'products',
-                          recordPk: memberProdId,
-                          mutationType: 'update',
-                          preState: { ...validMemberProd, category_id: null },
-                          postState: mCatUpd.rows[0],
-                          reusedExisting: true,
-                          metadata: { reason: 'wpr_assign_missing_category_member', approvedCategoryId: effCatId }
-                        })
-                      }
+                  const catIdStr = String(effCatId)
+                  if (validCategoryIdSet.size === 0 || validCategoryIdSet.has(catIdStr)) {
+                    const memberIdStr = String(memberProdId)
+                    if (!pendingExistingCatUpdates.has(memberIdStr)) {
+                      pendingExistingCatUpdates.set(memberIdStr, {
+                        prodRow: { ...validMemberProd },
+                        catId: catIdStr,
+                        reason: 'wpr_assign_missing_category_member'
+                      })
                     }
-                    await client.query('RELEASE SAVEPOINT assign_member_cat_sp')
-                  } catch {
-                    await client.query('ROLLBACK TO SAVEPOINT assign_member_cat_sp').catch(() => {})
+                    validMemberProd.category_id = effCatId
                   }
                 }
                 if (!newlyCreatedProductIds.has(memberProdId)) {
@@ -5539,26 +5991,32 @@ export class CatalogPublicationService {
       reusedProductsCount += reusedExistingCatalogProductIds.size
       const tOfferTxStart = Date.now()
 
+      if (pendingExistingCatUpdates.size > 0) {
+        await flushPendingCatUpdates(
+          Array.from(pendingExistingCatUpdates.entries()).map(([prodId, val]) => ({
+            prodId,
+            ...val
+          })),
+          false
+        )
+      }
+
       if (hasJournalTables && publishOperationId && txSupersededDuplicatesToJournal.length > 0) {
         for (const item of txSupersededDuplicatesToJournal) {
-          await client.query(
-            `INSERT INTO public.publication_duplicate_skips (
-              publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
-            ) VALUES ($1, $2, $3, NULL, 'skipped_policy', $4, $5::jsonb)`,
-            [
-              publishOperationId,
-              item.batchOfferKey,
-              item.sourceOfferId,
-              item.superseded.reason,
-              JSON.stringify({
-                policy: 'lowest_advertised_price',
-                retainedBatchOfferKey: item.superseded.retainedBatchOfferKey,
-                retainedSourceOfferId: item.superseded.retainedSourceOfferId,
-                retainedPrice: item.superseded.retainedPrice,
-                supersededPrice: item.superseded.supersededPrice
-              })
-            ]
-          )
+          pendingDuplicateSkips.push({
+            batchOfferKey: item.batchOfferKey,
+            sourceOfferId: item.sourceOfferId,
+            existingOfferId: null,
+            classification: 'skipped_policy',
+            reason: item.superseded.reason,
+            detailsJson: JSON.stringify({
+              policy: 'lowest_advertised_price',
+              retainedBatchOfferKey: item.superseded.retainedBatchOfferKey,
+              retainedSourceOfferId: item.superseded.retainedSourceOfferId,
+              retainedPrice: item.superseded.retainedPrice,
+              supersededPrice: item.superseded.supersededPrice
+            })
+          })
         }
       }
 
@@ -5828,19 +6286,14 @@ export class CatalogPublicationService {
             proposal
           })
           if (hasJournalTables && publishOperationId) {
-            await client.query(
-              `INSERT INTO public.publication_duplicate_skips (
-                publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
-              ) VALUES ($1, $2, $3, $4, 'already_published', $5, $6::jsonb)`,
-              [
-                publishOperationId,
-                offer.batchOfferKey,
-                sourceOfferId,
-                reconEntry.existingOfferId,
-                reconEntry.reason,
-                JSON.stringify({ fieldDiffs: reconEntry.fieldDiffs })
-              ]
-            )
+            pendingDuplicateSkips.push({
+              batchOfferKey: offer.batchOfferKey,
+              sourceOfferId,
+              existingOfferId: reconEntry.existingOfferId,
+              classification: 'already_published',
+              reason: reconEntry.reason,
+              detailsJson: JSON.stringify({ fieldDiffs: reconEntry.fieldDiffs })
+            })
           }
           continue
         }
@@ -5849,22 +6302,17 @@ export class CatalogPublicationService {
           conflictsCount++
           skippedDuplicatesCount++
           if (hasJournalTables && publishOperationId) {
-            await client.query(
-              `INSERT INTO public.publication_duplicate_skips (
-                publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
-              ) VALUES ($1, $2, $3, $4, 'duplicate_conflict', $5, $6::jsonb)`,
-              [
-                publishOperationId,
-                offer.batchOfferKey,
-                sourceOfferId,
-                reconEntry.existingOfferId,
-                reconEntry.reason,
-                JSON.stringify({
-                  existingSourceOfferId: reconEntry.existingSourceOfferId,
-                  fieldDiffs: reconEntry.fieldDiffs
-                })
-              ]
-            )
+            pendingDuplicateSkips.push({
+              batchOfferKey: offer.batchOfferKey,
+              sourceOfferId,
+              existingOfferId: reconEntry.existingOfferId,
+              classification: 'duplicate_conflict',
+              reason: reconEntry.reason,
+              detailsJson: JSON.stringify({
+                existingSourceOfferId: reconEntry.existingSourceOfferId,
+                fieldDiffs: reconEntry.fieldDiffs
+              })
+            })
           }
           continue
         }
@@ -5884,19 +6332,14 @@ export class CatalogPublicationService {
         ) {
           skippedDuplicatesCount++
           if (hasJournalTables && publishOperationId) {
-            await client.query(
-              `INSERT INTO public.publication_duplicate_skips (
-                publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
-              ) VALUES ($1, $2, $3, $4, 'skipped_policy', $5, $6::jsonb)`,
-              [
-                publishOperationId,
-                offer.batchOfferKey,
-                sourceOfferId,
-                null,
-                'New offer skipped: unresolved identity uncertainty or positional collision requires explicit operator verification.',
-                JSON.stringify({ isCrossProductCollision, isAmbiguousIdentity })
-              ]
-            )
+            pendingDuplicateSkips.push({
+              batchOfferKey: offer.batchOfferKey,
+              sourceOfferId,
+              existingOfferId: null,
+              classification: 'skipped_policy',
+              reason: 'New offer skipped: unresolved identity uncertainty or positional collision requires explicit operator verification.',
+              detailsJson: JSON.stringify({ isCrossProductCollision, isAmbiguousIdentity })
+            })
           }
           continue
         }
@@ -5912,23 +6355,18 @@ export class CatalogPublicationService {
           if (!canProceed) {
             skippedDuplicatesCount++
             if (hasJournalTables && publishOperationId) {
-              await client.query(
-                `INSERT INTO public.publication_duplicate_skips (
-                  publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
-                ) VALUES ($1, $2, $3, $4, 'skipped_policy', $5, $6::jsonb)`,
-                [
-                  publishOperationId,
-                  offer.batchOfferKey,
-                  sourceOfferId,
-                  reconEntry.existingOfferId,
-                  isAmbiguousIdentity && isApprovedIndividually && !hasExplicitAmbiguityResolution
-                    ? 'Update candidate skipped: unresolved identity ambiguity requires explicit operator target verification.'
-                    : isCrossProductCollision
-                      ? 'Update candidate skipped: potential cross-product collision or ambiguous identity match. Explicit item-level approval required.'
-                      : 'Update candidate skipped: explicit update approval not granted.',
-                  JSON.stringify({ fieldDiffs: reconEntry.fieldDiffs, isCrossProductCollision, isAmbiguousIdentity })
-                ]
-              )
+              pendingDuplicateSkips.push({
+                batchOfferKey: offer.batchOfferKey,
+                sourceOfferId,
+                existingOfferId: reconEntry.existingOfferId,
+                classification: 'skipped_policy',
+                reason: isAmbiguousIdentity && isApprovedIndividually && !hasExplicitAmbiguityResolution
+                  ? 'Update candidate skipped: unresolved identity ambiguity requires explicit operator target verification.'
+                  : isCrossProductCollision
+                    ? 'Update candidate skipped: potential cross-product collision or ambiguous identity match. Explicit item-level approval required.'
+                    : 'Update candidate skipped: explicit update approval not granted.',
+                detailsJson: JSON.stringify({ fieldDiffs: reconEntry.fieldDiffs, isCrossProductCollision, isAmbiguousIdentity })
+              })
             }
             continue
           }
@@ -5956,19 +6394,14 @@ export class CatalogPublicationService {
         if (reconEntry?.classification === 'new' && existingOfferRow) {
           skippedDuplicatesCount++
           if (hasJournalTables && publishOperationId) {
-            await client.query(
-              `INSERT INTO public.publication_duplicate_skips (
-                publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
-              ) VALUES ($1, $2, $3, $4, 'skipped_policy', $5, $6::jsonb)`,
-              [
-                publishOperationId,
-                offer.batchOfferKey,
-                targetSourceOfferId,
-                existingOfferRow.id,
-                'New offer blocked: persistent source_offer_id already exists in database for another physical offer.',
-                JSON.stringify({ collidingSourceOfferId: targetSourceOfferId, existingOfferId: existingOfferRow.id })
-              ]
-            )
+            pendingDuplicateSkips.push({
+              batchOfferKey: offer.batchOfferKey,
+              sourceOfferId: targetSourceOfferId,
+              existingOfferId: existingOfferRow.id,
+              classification: 'skipped_policy',
+              reason: 'New offer blocked: persistent source_offer_id already exists in database for another physical offer.',
+              detailsJson: JSON.stringify({ collidingSourceOfferId: targetSourceOfferId, existingOfferId: existingOfferRow.id })
+            })
           }
           continue
         }
@@ -5979,19 +6412,14 @@ export class CatalogPublicationService {
           if (claimedExistingTargetIds.has(targetRecordId)) {
             skippedDuplicatesCount++
             if (hasJournalTables && publishOperationId) {
-              await client.query(
-                `INSERT INTO public.publication_duplicate_skips (
-                  publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
-                ) VALUES ($1, $2, $3, $4, 'skipped_policy', $5, $6::jsonb)`,
-                [
-                  publishOperationId,
-                  offer.batchOfferKey,
-                  targetSourceOfferId,
-                  targetRecordId,
-                  'Publication blocked: multiple incoming offers in the same batch claim the same target database record.',
-                  JSON.stringify({ targetRecordId })
-                ]
-              )
+              pendingDuplicateSkips.push({
+                batchOfferKey: offer.batchOfferKey,
+                sourceOfferId: targetSourceOfferId,
+                existingOfferId: targetRecordId,
+                classification: 'skipped_policy',
+                reason: 'Publication blocked: multiple incoming offers in the same batch claim the same target database record.',
+                detailsJson: JSON.stringify({ targetRecordId })
+              })
             }
             continue
           }
@@ -6373,6 +6801,36 @@ export class CatalogPublicationService {
           }
         } else {
           pendingOfferInserts.push(workItem)
+        }
+      }
+
+      if (hasJournalTables && publishOperationId && pendingDuplicateSkips.length > 0) {
+        const SKIP_CHUNK_SIZE = 200
+        for (let i = 0; i < pendingDuplicateSkips.length; i += SKIP_CHUNK_SIZE) {
+          const chunk = pendingDuplicateSkips.slice(i, i + SKIP_CHUNK_SIZE)
+          const skipParams: any[] = []
+          const skipTuples: string[] = []
+          for (const sk of chunk) {
+            const base = skipParams.length
+            skipParams.push(
+              publishOperationId,
+              sk.batchOfferKey,
+              sk.sourceOfferId,
+              sk.existingOfferId,
+              sk.classification,
+              sk.reason,
+              sk.detailsJson
+            )
+            skipTuples.push(
+              `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}::jsonb)`
+            )
+          }
+          await client.query(
+            `INSERT INTO public.publication_duplicate_skips (
+              publish_operation_id, batch_offer_key, source_offer_id, existing_offer_id, classification, reason, details
+            ) VALUES ${skipTuples.join(', ')}`,
+            skipParams
+          )
         }
       }
 
@@ -6807,15 +7265,23 @@ export class CatalogPublicationService {
             const params: any[] = []
             const tuples: string[] = []
             for (const c of chunk) {
+              const verifiedByteSize = Number(c.stagedConsumerProduct.byteSize)
+              const verifiedMimeType = String(c.stagedConsumerProduct.contentType || '').trim()
+              const verifiedSha256 = String(c.stagedConsumerProduct.contentSha256 || '').trim()
+              if (!Number.isFinite(verifiedByteSize) || verifiedByteSize <= 0 || !verifiedMimeType || !verifiedSha256) {
+                throw new Error(
+                  `IMAGE_METADATA_INVALID: Missing verified product image metadata (byteSize=${c.stagedConsumerProduct.byteSize}, mimeType=${verifiedMimeType}, sha256=${verifiedSha256 ? 'present' : 'missing'}) for product ${c.productIdNum}.`
+                )
+              }
               const b = params.length
               params.push(
                 c.productIdNum,
                 c.stagedConsumerProduct.bucket,
                 c.stagedConsumerProduct.objectPath,
                 c.safeProductUrl,
-                c.stagedConsumerProduct.contentType || 'image/webp',
-                c.stagedConsumerProduct.byteSize || 1024,
-                c.stagedConsumerProduct.contentSha256,
+                verifiedMimeType,
+                verifiedByteSize,
+                verifiedSha256,
                 c.rightsBasis,
                 operatorId || 'operator'
               )
@@ -7045,13 +7511,18 @@ export class CatalogPublicationService {
               expectedBucket: PUBLIC_OFFER_DISPLAY_IMAGES_BUCKET,
               context
             })
-            const rightsBasis = normalizeImageRightsBasis((postItem.offer as any).approvedConsumerImageRightsBasis)
+            const rightsBasis = normalizeImageRightsBasis(
+              postItem.stagedConsumerDisplay?.rightsBasis || (postItem.offer as any).approvedConsumerImageRightsBasis
+            )
             if (!isAllowedDisplayImageRightsBasis(rightsBasis)) {
               throw new Error(
                 `CONSUMER_IMAGE_POLICY_VIOLATION: Display image requires an explicit approved rights_basis (received "${rightsBasis || 'missing'}").`
               )
             }
-            const rawSourceKind = (postItem.offer as any).approvedConsumerImageSourceKind || 'promotional_leaflet_crop'
+            const rawSourceKind =
+              postItem.stagedConsumerDisplay?.sourceKind ||
+              (postItem.offer as any).approvedConsumerImageSourceKind ||
+              'promotional_leaflet_crop'
             const sourceKind = await assertSupportedDisplayImageSourceKind(client, rawSourceKind, supportedSourceKindCache)
             candidateDisplayImages.push({
               savedOfferId: postItem.savedOfferId,
@@ -7098,15 +7569,23 @@ export class CatalogPublicationService {
             const params: any[] = []
             const tuples: string[] = []
             for (const c of chunk) {
+              const verifiedByteSize = Number(c.stagedConsumerDisplay.byteSize)
+              const verifiedMimeType = String(c.stagedConsumerDisplay.contentType || '').trim()
+              const verifiedSha256 = String(c.stagedConsumerDisplay.contentSha256 || '').trim()
+              if (!Number.isFinite(verifiedByteSize) || verifiedByteSize <= 0 || !verifiedMimeType || !verifiedSha256) {
+                throw new Error(
+                  `IMAGE_METADATA_INVALID: Missing verified display image metadata (byteSize=${c.stagedConsumerDisplay.byteSize}, mimeType=${verifiedMimeType}, sha256=${verifiedSha256 ? 'present' : 'missing'}) for offer ${c.savedOfferId}.`
+                )
+              }
               const b = params.length
               params.push(
                 c.savedOfferId,
                 c.stagedConsumerDisplay.bucket,
                 c.stagedConsumerDisplay.objectPath,
                 c.safeDisplayUrl,
-                c.stagedConsumerDisplay.contentType || 'image/webp',
-                c.stagedConsumerDisplay.byteSize || 1024,
-                c.stagedConsumerDisplay.contentSha256,
+                verifiedMimeType,
+                verifiedByteSize,
+                verifiedSha256,
                 c.sourceKind,
                 c.sourceOfferId,
                 c.rightsBasis,
@@ -7163,16 +7642,26 @@ export class CatalogPublicationService {
       // 2e. Persist all WPR multi-product associations into public.offer_product_associations (023+)
       if (hasOfferAssocTable && pendingPostOfferWork.some((p) => p.wprAssociations.length > 0)) {
         const assocInsertRows: Array<{ savedOfferId: string; batchOfferKey: string; assoc: ResolvedWprAssociationEntry }> = []
-        for (const postItem of pendingPostOfferWork) {
-          if (postItem.wprAssociations.length === 0) continue
-          if (postItem.existingRow) {
-            const existingAssocRes = await client.query<Record<string, any>>(
-              `SELECT * FROM public.offer_product_associations WHERE offer_id = $1::uuid`,
-              [postItem.savedOfferId]
+        const replaceOfferIds = Array.from(
+          new Set(
+            pendingPostOfferWork
+              .filter((p) => p.wprAssociations.length > 0 && p.existingRow)
+              .map((p) => p.savedOfferId)
+          )
+        )
+        if (replaceOfferIds.length > 0) {
+          const existingAssocRes = await client.query<Record<string, any>>(
+            `SELECT * FROM public.offer_product_associations WHERE offer_id = ANY($1::uuid[])`,
+            [replaceOfferIds]
+          )
+          const oldAssocRows = existingAssocRes.rows || []
+          if (oldAssocRows.length > 0) {
+            await client.query(
+              `DELETE FROM public.offer_product_associations WHERE id = ANY($1::uuid[])`,
+              [oldAssocRows.map((r) => r.id)]
             )
-            for (const oldAssoc of existingAssocRes.rows || []) {
-              await client.query(`DELETE FROM public.offer_product_associations WHERE id = $1::uuid`, [oldAssoc.id])
-              if (hasJournalTables && publishOperationId) {
+            if (hasJournalTables && publishOperationId) {
+              for (const oldAssoc of oldAssocRows) {
                 journalQueue.push({
                   tableName: 'offer_product_associations',
                   recordPk: String(oldAssoc.id),
@@ -7181,13 +7670,16 @@ export class CatalogPublicationService {
                   postState: null,
                   metadata: {
                     reason: 'wpr_association_replace',
-                    offerId: postItem.savedOfferId,
+                    offerId: String(oldAssoc.offer_id),
                     productId: oldAssoc.product_id != null ? String(oldAssoc.product_id) : null
                   }
                 })
               }
             }
           }
+        }
+        for (const postItem of pendingPostOfferWork) {
+          if (postItem.wprAssociations.length === 0) continue
           for (const assoc of postItem.wprAssociations) {
             assocInsertRows.push({ savedOfferId: postItem.savedOfferId, batchOfferKey: postItem.offer.batchOfferKey, assoc })
           }
@@ -7576,33 +8068,19 @@ export class CatalogPublicationService {
             `SELECT * FROM public.products WHERE id::text = ANY($1::text[]) AND category_id IS NULL AND COALESCE(is_active, true) = true`,
             [targetProdIds]
           )
+          const bulkCatEntries: Array<{ prodId: string; prodRow: Record<string, any>; catId: string; reason: string }> = []
           for (const pRow of prodCatRes.rows || []) {
             const catId = missingCatByProdId.get(String(pRow.id))
             if (!catId) continue
-            await client.query('SAVEPOINT assign_existing_wpr_cat_sp')
-            try {
-              const updCatRes = await client.query<Record<string, any>>(
-                `UPDATE public.products SET category_id = $2::uuid, updated_at = now() WHERE id = $1 AND category_id IS NULL RETURNING *`,
-                [pRow.id, catId]
-              )
-              if (updCatRes.rows.length > 0) {
-                existingProdCatUpdatesCount++
-                if (hasJournalTables && publishOperationId) {
-                  journalQueue.push({
-                    tableName: 'products',
-                    recordPk: String(pRow.id),
-                    mutationType: 'update',
-                    preState: { ...pRow, category_id: null },
-                    postState: updCatRes.rows[0],
-                    reusedExisting: true,
-                    metadata: { reason: 'wpr_assign_missing_category_all', approvedCategoryId: catId }
-                  })
-                }
-              }
-              await client.query('RELEASE SAVEPOINT assign_existing_wpr_cat_sp')
-            } catch {
-              await client.query('ROLLBACK TO SAVEPOINT assign_existing_wpr_cat_sp').catch(() => undefined)
-            }
+            bulkCatEntries.push({
+              prodId: String(pRow.id),
+              prodRow: pRow,
+              catId: String(catId),
+              reason: 'wpr_assign_missing_category_all'
+            })
+          }
+          if (bulkCatEntries.length > 0) {
+            await flushPendingCatUpdates(bulkCatEntries, true)
           }
         }
       }

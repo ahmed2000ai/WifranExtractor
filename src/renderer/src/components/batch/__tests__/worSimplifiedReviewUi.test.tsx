@@ -215,7 +215,34 @@ describe('WOR v1.0 Simplified Step 3 / Step 4 UI & Exception Review', () => {
         measurementNote: 'Measured',
         updatedAt: '2026-12-10T00:01:00Z'
       } as any,
-      leaflets: [],
+      leaflets: [
+        {
+          leafletId: 'l1',
+          fileName: 'panda.pdf',
+          filePath: 'C:/tmp/panda.pdf',
+          fileSizeBytes: 1024,
+          fileFingerprint: 'fp-l1',
+          estimatedCostUsd: 0.45,
+          workspacePath: 'C:/tmp/ws-l1',
+          provenance: 'fresh',
+          status: 'completed',
+          extractionStatus: 'completed',
+          pageCount: 10,
+          pagesProcessed: 10,
+          failedPageNumbers: [],
+          offersCount: 4,
+          metadata: {
+            supermarketId: 'panda',
+            supermarketName: 'Panda',
+            locationScope: 'city',
+            cityId: 'jeddah',
+            regionId: 'makkah',
+            offerStartDate: '2026-12-09',
+            offerEndDate: '2026-12-15',
+            metadataStatus: 'auto_accepted'
+          }
+        }
+      ],
       supermarketsRepresented: ['Panda'],
       totalOffers: 4
     }
@@ -272,6 +299,67 @@ describe('WOR v1.0 Simplified Step 3 / Step 4 UI & Exception Review', () => {
           reconciliationSummary: { entries: [] },
           schemaReport: { projectRef: 'swratbmclahjyekouned' },
           totalOffersToPublish: 1
+        })
+      },
+      productResolution: {
+        getSession: vi.fn().mockResolvedValue({
+          schemaVersion: 'wifran.wpr_session/2.0',
+          extractionSessionId: 'ext-wor-ui-1',
+          batchId: 'b-wor',
+          databaseContext: 'PRODUCTION_UI',
+          resetGeneration: 3,
+          catalogEpochId: 'e1',
+          createdAt: '2026-12-10T00:00:00Z',
+          updatedAt: '2026-12-10T00:01:00Z',
+          totalExtractedOffers: 4,
+          totalEligibleOffers: 4,
+          excludedOffers: [],
+          batches: [
+            {
+              resBatchId: 'b-wor_wpr_b01',
+              extractionSessionId: 'ext-wor-ui-1',
+              parentBatchId: 'b-wor',
+              batchIndex: 1,
+              totalBatches: 1,
+              batchVersion: 1,
+              sourceLeaflets: [{ batch_id: 'b-wor', leaflet_id: 'l1' }],
+              inputArchiveSha256: 'abc123def4567890',
+              status: 'reconciled',
+              offerCount: 4,
+              expectedOfferIds: offers.map((o) => o.batchOfferKey),
+              uniqueIdByOfferKey: Object.fromEntries(offers.map((o) => [o.batchOfferKey, o.sourceOfferId])),
+              offerKeyByUniqueId: Object.fromEntries(offers.map((o) => [o.sourceOfferId, o.batchOfferKey])),
+              validationResult: { validatedOfferIds: offers.map((o) => o.batchOfferKey), productBearingCount: 1, nonItemPromotionsCount: 1, unidentifiedCount: 0, publicationReadyCount: 2, exceptionalReviewCount: 0, newProductsProposedCount: 0, warnings: [] }
+            }
+          ],
+          completenessGate: {
+            allBatchesValidated: true,
+            allBatchesReconciled: true,
+            idSetCoverageVerified: true,
+            reconciliationComplete: true,
+            outstandingBatchesCount: 0,
+            outstandingOffersCount: 0,
+            validatedOffersCount: 4,
+            totalEligibleOffers: 4,
+            missingOfferIds: [],
+            duplicateOfferIds: [],
+            extraUnexpectedIds: [],
+            canProceedToMatching: true,
+            blockingReasons: []
+          },
+          reconciliation: {
+            reconciledAt: '2026-12-10T00:01:00Z',
+            totalReconciledOffers: 4,
+            decisionsByOfferKey: Object.fromEntries(
+              offers.map((o) => [
+                o.batchOfferKey,
+                {
+                  batchOfferKey: o.batchOfferKey,
+                  resolutionStatus: o.sourceOfferId === 'p005_003' ? 'non_item' : 'mapped'
+                }
+              ])
+            )
+          }
         })
       },
       offerRecovery: {
@@ -339,14 +427,11 @@ describe('WOR v1.0 Simplified Step 3 / Step 4 UI & Exception Review', () => {
 
     render(<UnifiedBatchPreview batchId="b-wor" onBack={vi.fn()} />)
 
-    // Verify authoritative 7-card summary renders in Step 3
+    // Verify authoritative summary renders in Step 3
     const summaryStrip = await screen.findByTestId('step3-authoritative-summary')
-    expect(summaryStrip).toHaveTextContent('Total Extracted')
+    expect(summaryStrip).toHaveTextContent('Total Effective')
     expect(summaryStrip).toHaveTextContent('Ready')
-    expect(summaryStrip).toHaveTextContent('Recovery Pending')
     expect(summaryStrip).toHaveTextContent('Needs Review')
-    expect(summaryStrip).toHaveTextContent('Published')
-    expect(summaryStrip).toHaveTextContent('Deferred')
     expect(summaryStrip).toHaveTextContent('Excluded')
 
     // Cost diagnostics stay collapsed by default
@@ -382,8 +467,7 @@ describe('WOR v1.0 Simplified Step 3 / Step 4 UI & Exception Review', () => {
     cleanup()
     render(<ProductMatchingReview batchId="b-wor" offers={offers} onBack={vi.fn()} />)
     const step4Strip = await screen.findByTestId('step4-authoritative-summary')
-    expect(step4Strip).toHaveTextContent('Total Extracted')
-    expect(step4Strip).toHaveTextContent('Recovery Pending')
+    expect(step4Strip).toHaveTextContent('Total Effective')
     expect(step4Strip).toHaveTextContent('Excluded')
     const advMatching = screen.getByText(/Advanced: Matching Statistics/i).closest('details')
     expect(advMatching).not.toHaveAttribute('open')

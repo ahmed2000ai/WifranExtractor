@@ -78,6 +78,7 @@ export function registerProductResolutionIpcHandlers(): void {
       input: {
         batchId: string
         regenerate?: boolean
+        supplemental?: boolean
         excludeAlreadyPublished?: boolean
         databaseContext?: DatabaseContext
         allowOfflineEmptyCatalog?: boolean
@@ -86,6 +87,7 @@ export function registerProductResolutionIpcHandlers(): void {
       try {
         const ctx = resolveTargetDbContext(input.databaseContext)
         const batchDir = sharedBatchOrchestrationService.getBatchDir(input.batchId)
+        const batchManifest = await sharedBatchOrchestrationService.loadBatchManifest(input.batchId)
         const offers = await sharedBatchOrchestrationService.getUnifiedBatchOffers(input.batchId)
         const allowOfflineFallback =
           input.allowOfflineEmptyCatalog === true &&
@@ -100,10 +102,12 @@ export function registerProductResolutionIpcHandlers(): void {
           return await sharedWprBatchExportService.exportResolutionBatches({
             batchId: input.batchId,
             batchDir,
+            batchManifest,
             offers,
             databaseContext: ctx,
             catalogSnapshot,
             regenerate: Boolean(input.regenerate),
+            supplemental: Boolean(input.supplemental),
             excludeAlreadyPublished: input.excludeAlreadyPublished ?? true,
             allowOfflineEmptyCatalog: Boolean(input.allowOfflineEmptyCatalog && !client),
             pgClient: client

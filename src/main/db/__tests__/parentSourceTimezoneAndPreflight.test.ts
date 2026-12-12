@@ -515,12 +515,18 @@ describe('WPR-006B-R5 Parent Leaflet Timezone Date & Preflight Parity', () => {
       expect(pubRes.errors || []).toEqual([])
       expect(pubRes.success).toBe(true)
       const uploadedBuckets = Array.from(storage.storedObjects.keys())
-      // Full offer crops staged ONLY under offer-images/offers/, zero legacy product thumbs in offer-images/products/,
-      // zero unverified offer-display-images, while independently rights-cleared clearedProductPath is permitted
+      // Full offer crops staged under offer-images/offers/ AND published to offer-display-images
+      // as promotional_leaflet_crop / operator_verified_display_image (WPR-010B);
+      // zero legacy product thumbs in offer-images/products/, and product-images contains ONLY clearedProductPath.
       expect(uploadedBuckets.some((x) => x.startsWith('offer-images/offers/') || x.startsWith('offer-images:offers/'))).toBe(true)
       expect(uploadedBuckets.some((x) => x.includes('offer-images/products/') || x.includes('offer-images:products/'))).toBe(false)
-      expect(uploadedBuckets.some((x) => x.includes('offer-display-images'))).toBe(false)
+      expect(uploadedBuckets.some((x) => x.includes('offer-display-images'))).toBe(true)
       expect(uploadedBuckets.filter((x) => x.includes('product-images'))).toHaveLength(1)
+      const odiCheck = await client.query<{ source_kind: string; rights_basis: string; storage_object_path: string }>(
+        `SELECT source_kind, rights_basis, storage_object_path FROM public.offer_display_images ORDER BY created_at`
+      )
+      expect(odiCheck.rows.length).toBeGreaterThan(0)
+      expect(odiCheck.rows.every((r) => r.source_kind === 'promotional_leaflet_crop' && r.rights_basis === 'operator_verified_display_image')).toBe(true)
 
       // Existing approved rights-cleared product_images row preserved untouched
       const piRows = await client.query<{ storage_object_path: string; approval_status: string }>(

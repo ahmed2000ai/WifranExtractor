@@ -1,6 +1,8 @@
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { resolveOperationalRootDir, assertSafeOperationalWritePath } from '../config/operationalPaths';
+import { LEAFLET_AI_CAP_USD } from '../../shared/types/costAccounting';
 import type {
   BatchManifest,
   LeafletBatchItem,
@@ -62,7 +64,39 @@ import {
 } from './hybridV3BatchProcessor';
 import { sharedExtractionPreflightService } from '../pdf/extractionPreflightService';
 import { GeminiCostLedgerService, buildLedgerEntryFromProviderCall } from '../ocr/geminiCostLedgerService';
+import { globalGeminiApiQueue, normalizeGeminiConcurrency } from '../ocr/globalGeminiApiQueue';
 import { loadExtractionManifest, updateExtractionManifest } from '../extraction/extractionManifestService';
+
+let batchAtomicWriteCounter = 0;
+
+function writeJsonAtomicSync(filePath: string, payload: unknown): void {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++batchAtomicWriteCounter}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (attempt < 4 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        const until = Date.now() + 25 * (attempt + 1);
+        while (Date.now() < until) { /* brief Windows rename retry */ }
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore cleanup error
+  }
+  throw new Error(`ATOMIC_JSON_WRITE_FAILED: unable to atomically replace "${filePath}" after 5 attempts`);
+}
 import { getLeafletMetadataService } from '../metadata/leafletMetadataService';
 import { sanitizeCampaignTitle } from '../metadata/campaignTitleSanitizer';
 import {
@@ -135,6 +169,8 @@ export interface BatchExtractionOptions {
   hybridV3ExplicitAuthorization?: boolean;
   hybridV3FeatureEnabled?: boolean;
   hybridV3ExplicitLiveAuthorization?: boolean;
+  maxConcurrentPages?: number;
+  maxConcurrentLeaflets?: number;
   disablePageContextVerification?: boolean;
   skipPdfRenderIfPagesExist?: boolean;
   reauthorizeExpandedScope?: boolean;
@@ -154,9 +190,16 @@ export class BatchOrchestrationService {
   private runningBatches = new Set<string>();
   private scopedHistoryService: DocumentExtractionHistoryService | null = null;
 
-  constructor(private customBatchesBaseDir?: string) { }
+  constructor(private customBatchesBaseDir?: string) {
+    if (customBatchesBaseDir) {
+      assertSafeOperationalWritePath(customBatchesBaseDir, 'batches-dir');
+    }
+  }
 
   public setBatchesBaseDir(dir?: string): void {
+    if (dir) {
+      assertSafeOperationalWritePath(dir, 'batches-dir');
+    }
     this.customBatchesBaseDir = dir;
     this.scopedHistoryService = null;
   }
@@ -180,12 +223,7 @@ export class BatchOrchestrationService {
   public getBatchesBaseDir(): string {
     const fullPath =
       this.customBatchesBaseDir ||
-      path.join(
-        process.cwd(),
-        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
-          ? 'workspaces_uat/batches'
-          : 'Extracts/batches'
-      );
+      resolveOperationalRootDir('batches');
     if (!fs.existsSync(fullPath)) {
       fs.mkdirSync(fullPath, { recursive: true });
     }
@@ -259,7 +297,7 @@ export class BatchOrchestrationService {
             const metaObj = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
             metaObj.extractionStatus = nextStatus;
             metaObj.updatedAt = new Date().toISOString();
-            fs.writeFileSync(metaPath, JSON.stringify(metaObj, null, 2), 'utf8');
+            writeJsonAtomicSync(metaPath, metaObj);
           } catch {
             // Non-fatal metadata sync
           }
@@ -301,6 +339,39 @@ export class BatchOrchestrationService {
     throw lastErr;
   }
 
+  private syncRecoveredLeafletFailureState(
+    leaflet: LeafletBatchItem,
+    completedPages: Iterable<number>,
+    activeCheckpointFailedPages?: Set<number> | null
+  ): boolean {
+    const completedSet = new Set(completedPages);
+    let mutated = false;
+    const isRecovered = (pageNum: number): boolean =>
+      completedSet.has(pageNum) && !(activeCheckpointFailedPages && activeCheckpointFailedPages.has(pageNum));
+
+    if (Array.isArray(leaflet.failedPageNumbers)) {
+      const nextNums = leaflet.failedPageNumbers.filter((n) => !isRecovered(Number(n)));
+      if (nextNums.length !== leaflet.failedPageNumbers.length) {
+        leaflet.failedPageNumbers = nextNums.length > 0 ? nextNums : undefined;
+        mutated = true;
+      } else if (nextNums.length === 0 && leaflet.failedPageNumbers.length === 0) {
+        leaflet.failedPageNumbers = undefined;
+      }
+    }
+
+    if (Array.isArray(leaflet.failedPages)) {
+      const nextDetails = leaflet.failedPages.filter((d) => !isRecovered(Number(d?.pageNumber)));
+      if (nextDetails.length !== leaflet.failedPages.length) {
+        leaflet.failedPages = nextDetails.length > 0 ? nextDetails : undefined;
+        mutated = true;
+      } else if (nextDetails.length === 0 && leaflet.failedPages.length === 0) {
+        leaflet.failedPages = undefined;
+      }
+    }
+
+    return mutated;
+  }
+
   private async reconcileStalledManifestOnLoad(manifest: BatchManifest): Promise<boolean> {
     if (
       !manifest ||
@@ -312,7 +383,13 @@ export class BatchOrchestrationService {
 
     const needsRecoveryCheck =
       manifest.status === 'extracting' ||
-      (Array.isArray(manifest.leaflets) && manifest.leaflets.some((l) => l.status === 'processing'));
+      (Array.isArray(manifest.leaflets) &&
+        manifest.leaflets.some(
+          (l) =>
+            l.status === 'processing' ||
+            (l.failedPageNumbers?.length ?? 0) > 0 ||
+            (l.failedPages?.length ?? 0) > 0
+        ));
     if (!needsRecoveryCheck) {
       return false;
     }
@@ -329,7 +406,9 @@ export class BatchOrchestrationService {
 
     for (const leaflet of manifest.leaflets || []) {
       if (leaflet.transferStatus === 'transferred') continue;
-      if (leaflet.status !== 'processing' && leaflet.status !== 'queued') continue;
+      const hasStaleFailureLists =
+        (leaflet.failedPageNumbers?.length ?? 0) > 0 || (leaflet.failedPages?.length ?? 0) > 0;
+      if (leaflet.status !== 'processing' && leaflet.status !== 'queued' && !hasStaleFailureLists) continue;
 
       const draftPath = path.join(leaflet.workspacePath, 'staged-draft.json');
       const progressPath = path.join(leaflet.workspacePath, 'hybrid_v3_checkpoints', 'leaflet_v3_progress.json');
@@ -339,15 +418,28 @@ export class BatchOrchestrationService {
           : Array.from({ length: leaflet.pageCount || 1 }, (_, idx) => idx + 1);
 
       let completedPages: number[] = [];
+      const activeCheckpointFailedPages = new Set<number>();
       if (fs.existsSync(progressPath)) {
         try {
           const prog = JSON.parse(fs.readFileSync(progressPath, 'utf8'));
           if (Array.isArray(prog.completedPages)) {
             completedPages = prog.completedPages.filter((n: unknown) => typeof n === 'number' && Number.isFinite(n));
           }
+          if (prog.failedPages && typeof prog.failedPages === 'object') {
+            for (const pKey of Object.keys(prog.failedPages)) {
+              const pNum = Number(pKey);
+              if (Number.isFinite(pNum) && !completedPages.includes(pNum)) {
+                activeCheckpointFailedPages.add(pNum);
+              }
+            }
+          }
         } catch {
           // ignore malformed checkpoint
         }
+      }
+
+      if (this.syncRecoveredLeafletFailureState(leaflet, completedPages, activeCheckpointFailedPages)) {
+        changed = true;
       }
 
       const draft = fs.existsSync(draftPath)
@@ -404,6 +496,9 @@ export class BatchOrchestrationService {
           });
         }
         leaflet.status = 'completed';
+        leaflet.extractionStatus = 'completed';
+        leaflet.failedPageNumbers = undefined;
+        leaflet.failedPages = undefined;
         leaflet.completedAt = leaflet.completedAt || new Date().toISOString();
         leaflet.error = null;
         await this.syncWorkspaceManifestStatus(leaflet, 'completed');
@@ -733,20 +828,12 @@ export class BatchOrchestrationService {
 
     // Record write-ahead split intent before mutating filesystem
     try {
-      fs.writeFileSync(
-        intentPath,
-        JSON.stringify(
-          {
-            originalBatchId,
-            newBatchId,
-            selectedLeafletIds: input.selectedLeafletIds,
-            createdAt: nowIso
-          },
-          null,
-          2
-        ),
-        'utf8'
-      );
+      writeJsonAtomicSync(intentPath, {
+        originalBatchId,
+        newBatchId,
+        selectedLeafletIds: input.selectedLeafletIds,
+        createdAt: nowIso
+      });
     } catch {
       // Non-fatal intent logging
     }
@@ -786,9 +873,9 @@ export class BatchOrchestrationService {
         : (childTotalTargetPages + parentRemainingTargetPages > 0
             ? childTotalTargetPages / (childTotalTargetPages + parentRemainingTargetPages)
             : 0.5);
-    // Single permanent $2.50 per-leaflet AI spending policy governs each leaflet independently.
-    const childApprovedBudgetUsd = Number((validSelectedLeaflets.length * 2.5).toFixed(4));
-    const parentRemainingBudgetUsd = Number((remainingLeafletsForScope.length * 2.5).toFixed(4));
+    // Single permanent per-leaflet AI spending policy governs each leaflet independently.
+    const childApprovedBudgetUsd = Number((validSelectedLeaflets.length * LEAFLET_AI_CAP_USD).toFixed(4));
+    const parentRemainingBudgetUsd = Number((remainingLeafletsForScope.length * LEAFLET_AI_CAP_USD).toFixed(4));
 
     const childPagesByLeafletId: Record<string, number[]> = {};
     const parentPagesByLeafletId: Record<string, number[]> = {};
@@ -914,10 +1001,9 @@ export class BatchOrchestrationService {
               totalExtractedOffers: Object.keys(newProposals).length
             }
           };
-          fs.writeFileSync(
+          writeJsonAtomicSync(
             path.join(newMatchingDir, 'matching-proposals.json'),
-            JSON.stringify(newMatchingManifest, null, 2),
-            'utf8'
+            newMatchingManifest
           );
         }
       } catch {
@@ -957,11 +1043,11 @@ export class BatchOrchestrationService {
             totalCostUsd: transferredRecords.reduce((acc: number, r: any) => acc + (r.costUsd || 0), 0),
             records: transferredRecords
           };
-          fs.writeFileSync(path.join(newBatchDir, 'gemini-cost-ledger.json'), JSON.stringify(newLedger, null, 2), 'utf8');
+          writeJsonAtomicSync(path.join(newBatchDir, 'gemini-cost-ledger.json'), newLedger);
 
           rawParentLedger.records = remainingRecords;
           rawParentLedger.totalCostUsd = remainingRecords.reduce((acc: number, r: any) => acc + (r.costUsd || 0), 0);
-          fs.writeFileSync(parentLedgerFile, JSON.stringify(rawParentLedger, null, 2), 'utf8');
+          writeJsonAtomicSync(parentLedgerFile, rawParentLedger);
         } else {
           throw new Error('SPLIT_LEDGER_FORMAT_INVALID: Unrecognized parent gemini-cost-ledger format.');
         }
@@ -1133,11 +1219,7 @@ export class BatchOrchestrationService {
 
       const leafletId = `leaflet-${String(leafletIndex++).padStart(3, '0')}`;
       const nameWithoutExt = baseName.replace(/\.[^/.]+$/, '');
-      const workspaceFolder =
-        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
-          ? 'workspaces_uat'
-          : 'Extracts';
-      const defaultLegacyWorkspace = path.join(process.cwd(), workspaceFolder, nameWithoutExt);
+      const defaultLegacyWorkspace = path.join(resolveOperationalRootDir('extracts'), nameWithoutExt);
       // Workspace isolation: For Hybrid V3, newly created batches MUST ALWAYS use a unique batch-scoped workspace,
       // even when the incoming leaflet/file object contains an existing workspacePath.
       // This strictly prevents cross-batch contamination of drafts, ledgers, and checkpoints.
@@ -1146,6 +1228,7 @@ export class BatchOrchestrationService {
       const workspacePath = isLegacyRev1
         ? (f.workspacePath || defaultLegacyWorkspace)
         : path.join(batchDir, 'workspaces', `${leafletId}_${nameWithoutExt}`);
+      assertSafeOperationalWritePath(workspacePath, 'batch-workspace');
 
       // Fresh metadata safety: NEVER guess retailer, dates, or default locationScope='national' from filename.
       // Leave unverified fields null until discovered from leaflet pages and confirmed by the operator.
@@ -1496,34 +1579,46 @@ export class BatchOrchestrationService {
     });
 
     this.runningBatches.add(batchId);
+    const prevQueueConcurrency = globalGeminiApiQueue.getConcurrencyConfig().maxConcurrency;
+    const requestedPageConcurrency =
+      options?.maxConcurrentPages !== undefined
+        ? normalizeGeminiConcurrency(options.maxConcurrentPages, prevQueueConcurrency)
+        : prevQueueConcurrency;
+    if (options?.maxConcurrentPages !== undefined) {
+      globalGeminiApiQueue.setMaxConcurrency(requestedPageConcurrency);
+    }
+    const leafletWorkerCount = normalizeGeminiConcurrency(options?.maxConcurrentLeaflets ?? 1, 1);
+    let manifestWriteChain: Promise<void> = Promise.resolve();
+    const saveManifestSerialized = async (): Promise<void> => {
+      const next = manifestWriteChain.then(async () => {
+        this.recomputeTotals(manifest);
+        await this.saveBatchManifestAtomic(manifest);
+      });
+      manifestWriteChain = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
+    };
+
     try {
-    for (let i = 0; i < manifest.leaflets.length; i++) {
+      const processLeafletAtIndex = async (i: number): Promise<'ok' | 'cancelled' | 'break_capacity'> => {
       const leaflet = manifest.leaflets[i];
 
       // Check cancellation signal
       if (this.activeCancellations.get(batchId)) {
         logInfo(`Batch ${batchId} received cancellation signal.`);
-        // Mark remaining queued leaflets as cancelled
-        for (let j = i; j < manifest.leaflets.length; j++) {
-          if (manifest.leaflets[j].status === 'queued') {
-            manifest.leaflets[j].status = 'cancelled';
-          }
-        }
-        manifest.status = 'cancelled';
-        this.recomputeTotals(manifest);
-        await this.saveBatchManifestAtomic(manifest);
-        emit('batch_cancelled', `Batch ${batchId} was cancelled by operator.`, i, leaflet);
-        return manifest;
+        return 'cancelled';
       }
 
       // Skip transferred and already completed leaflets so transferred leaflets cannot re-run on parent
       if (leaflet.transferStatus === 'transferred' || leaflet.status === 'completed') {
-        continue;
+        return 'ok';
       }
 
       leaflet.status = 'processing';
       leaflet.startedAt = new Date().toISOString();
-      await this.saveBatchManifestAtomic(manifest);
+      await saveManifestSerialized();
       emit('rendering', `Processing leaflet ${i + 1}/${manifest.leaflets.length}: ${leaflet.fileName}`, i, leaflet);
 
       try {
@@ -1631,8 +1726,7 @@ export class BatchOrchestrationService {
             });
           }
           stages.crops = 'completed';
-          this.recomputeTotals(manifest);
-          await this.saveBatchManifestAtomic(manifest);
+          await saveManifestSerialized();
           sharedLiveActivityTraceService.record({
             batchId,
             leafletId: leaflet.leafletId,
@@ -1648,7 +1742,7 @@ export class BatchOrchestrationService {
             }
           });
           emit('leaflet_completed', `Reused cached extraction for ${leaflet.fileName} (${leaflet.offersCount} offers)`, i, leaflet);
-          continue;
+          return 'ok';
         }
 
         // Live extraction execution with Progressive Rendering & Sequential API Queue:
@@ -1675,8 +1769,9 @@ export class BatchOrchestrationService {
         let renderPromise: Promise<any> | null = null;
         const renderedPagesReady = new Set<number>();
         const pageReadyResolvers = new Map<number, () => void>();
-        let currentExtractionPage = pagesToExtract[0] || 1;
+        let completedExtractionCount = 0;
         let unpauseRenderer: (() => void) | null = null;
+        const renderLookaheadDepth = Math.max(2, requestedPageConcurrency + 2);
         const renderStartMs = Date.now();
 
         if (canReuseRenderedPages) {
@@ -1783,10 +1878,8 @@ export class BatchOrchestrationService {
                   pageReadyResolvers.delete(event.pageNumber);
                 }
 
-                // Bounded buffer backpressure: don't render more than 2 pages ahead of extraction
-                const extractionIdx = pagesToExtract.indexOf(currentExtractionPage);
-                const renderedIdx = pagesToExtract.indexOf(event.pageNumber);
-                if (extractionIdx !== -1 && renderedIdx !== -1 && renderedIdx - extractionIdx >= 2) {
+                // Bounded buffer backpressure scaled dynamically with worker concurrency (+2)
+                if (renderedPagesReady.size - completedExtractionCount >= renderLookaheadDepth) {
                   await new Promise<void>((resolve) => {
                     unpauseRenderer = resolve;
                   });
@@ -1855,6 +1948,7 @@ export class BatchOrchestrationService {
             thinkingLevel: manifest.b1ModelSelection?.thinkingLevel || 'MEDIUM',
             tier: manifest.executionMode || 'flex',
             renderDpi: leaflet.renderDpi || manifest.renderDpi || 400,
+            maxConcurrentPages: requestedPageConcurrency,
             executionContext:
               options?.hybridV3ExplicitAuthorization && options?.hybridV3FeatureEnabled
                 ? 'isolated_hybrid_workflow'
@@ -1870,21 +1964,28 @@ export class BatchOrchestrationService {
             waitForPageRender,
             isCancelled: () => Boolean(this.activeCancellations.get(batchId)),
             onPageProgress: (p) => {
-              currentExtractionPage = p.pageNumber;
-              if (unpauseRenderer) {
+              completedExtractionCount = Math.max(completedExtractionCount, p.completedPages);
+              if (unpauseRenderer && renderedPagesReady.size - completedExtractionCount < renderLookaheadDepth) {
                 unpauseRenderer();
                 unpauseRenderer = null;
               }
               leaflet.pagesProcessed = p.completedPages;
               leaflet.offersCount = p.offersSoFar;
               leaflet.estimatedCostUsd = p.costUsdSoFar;
-              this.recomputeTotals(manifest);
-              void this.saveBatchManifestAtomic(manifest);
+              if (typeof p.pageNumber === 'number' && Number.isFinite(p.pageNumber)) {
+                this.syncRecoveredLeafletFailureState(leaflet, [p.pageNumber]);
+              }
+              void saveManifestSerialized();
               emit('extracting', `[${leaflet.fileName}] ${p.message}`, i, leaflet);
             }
           });
 
           manifest.stageDurationsMs!.b1Extraction = (manifest.stageDurationsMs!.b1Extraction || 0) + (Date.now() - b1StartMs);
+          const pendingUnpause = unpauseRenderer as (() => void) | null;
+          if (pendingUnpause) {
+            pendingUnpause();
+            unpauseRenderer = null;
+          }
           if (renderPromise) {
             await renderPromise.catch(() => {});
           }
@@ -1893,40 +1994,31 @@ export class BatchOrchestrationService {
           leaflet.pagesProcessed = hybridRes.pagesProcessed;
           leaflet.offersCount = hybridRes.offersCount;
           leaflet.estimatedCostUsd = hybridRes.estimatedCostUsd;
-          leaflet.failedPageNumbers = hybridRes.failedPageNumbers;
-          leaflet.failedPages = hybridRes.failedPageDetails;
+          leaflet.failedPageNumbers = hybridRes.failedPageNumbers?.length ? hybridRes.failedPageNumbers : undefined;
+          leaflet.failedPages = hybridRes.failedPageDetails?.length ? hybridRes.failedPageDetails : undefined;
 
           if (hybridRes.cancelled) {
             leaflet.status = 'cancelled';
             leaflet.error = hybridRes.error || 'Cancelled by operator.';
-            for (let j = i + 1; j < manifest.leaflets.length; j++) {
-              if (manifest.leaflets[j].status === 'queued') {
-                manifest.leaflets[j].status = 'cancelled';
-              }
-            }
-            manifest.status = 'cancelled';
             await this.syncWorkspaceManifestStatus(leaflet, 'paused');
-            this.recomputeTotals(manifest);
-            await this.saveBatchManifestAtomic(manifest);
+            await saveManifestSerialized();
             emit('batch_cancelled', `Batch ${batchId} paused/cancelled cleanly during ${leaflet.fileName}.`, i, leaflet);
-            return manifest;
+            return 'cancelled';
           }
 
           const hasPartialExtractedPages =
             !hybridRes.ok && (hybridRes.completedPageNumbers.length > 0 || hybridRes.offersCount > 0);
 
           if (!hybridRes.ok && !hasPartialExtractedPages) {
-            this.recomputeTotals(manifest);
             if (hybridRes.error?.includes('LEAFLET_AI_CAP_EXCEEDED')) {
               leaflet.status = 'failed';
               leaflet.extractionStatus = (leaflet.pagesProcessed || 0) > 0 ? 'partially_extracted' : 'failed';
               leaflet.error = hybridRes.error;
               leaflet.completedAt = new Date().toISOString();
               await this.syncWorkspaceManifestStatus(leaflet, 'failed');
-              this.recomputeTotals(manifest);
-              await this.saveBatchManifestAtomic(manifest);
-              emit('leaflet_failed', `Per-leaflet $2.50 cap reached for ${leaflet.fileName}; continuing remaining leaflets.`, i, leaflet);
-              continue;
+              await saveManifestSerialized();
+              emit('leaflet_failed', `Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} cap reached for ${leaflet.fileName}; continuing remaining leaflets.`, i, leaflet);
+              return 'ok';
             }
             if (hybridRes.capacityUnavailable || hybridRes.recoverableTimeout) {
               leaflet.status = 'failed';
@@ -1935,10 +2027,9 @@ export class BatchOrchestrationService {
               leaflet.error = `${errPrefix}: ${hybridRes.error || (hybridRes.recoverableTimeout ? 'Gemini provider deadline exceeded.' : 'Gemini model capacity currently unavailable.')}`;
               leaflet.completedAt = new Date().toISOString();
               await this.syncWorkspaceManifestStatus(leaflet, 'failed');
-              this.recomputeTotals(manifest);
-              await this.saveBatchManifestAtomic(manifest);
+              await saveManifestSerialized();
               emit('leaflet_failed', `${errPrefix} for ${leaflet.fileName}: ${hybridRes.error}`, i, leaflet);
-              break;
+              return 'break_capacity';
             }
             throw new Error(hybridRes.error || 'Hybrid V3 extraction failed.');
           }
@@ -1952,10 +2043,9 @@ export class BatchOrchestrationService {
           stages.metadata = hasCompleteCoreLeafletMetadata(leaflet.metadata) ? 'completed' : 'pending';
           stages.crops = 'completed';
           manifest.processingStages = { ...stages };
-          this.recomputeTotals(manifest);
-          await this.saveBatchManifestAtomic(manifest);
+          await saveManifestSerialized();
 
-          // Automatic Exception Recovery pass (deterministic + Gemini 4 Hydrogen HIGH Flex)
+          // Automatic Exception Recovery pass (deterministic + Vertex AI)
           try {
             emit('extracting', `Running automatic exception recovery for ${leaflet.fileName}...`, i, leaflet);
             const recovStart = Date.now();
@@ -1997,14 +2087,13 @@ export class BatchOrchestrationService {
             leaflet.provenance = hybridRes.estimatedCostUsd === 0 ? 'cache' : 'fresh';
           }
 
-          this.recomputeTotals(manifest);
-          await this.saveBatchManifestAtomic(manifest);
+          await saveManifestSerialized();
           if (hasPartialExtractedPages) {
             emit('leaflet_failed', `Partial extraction completed for ${leaflet.fileName} (${leaflet.offersCount} offers; failed pages: ${(hybridRes.failedPageNumbers || []).join(', ')})`, i, leaflet);
           } else {
             emit('leaflet_completed', `Hybrid V3 extracted ${leaflet.offersCount} offers from ${leaflet.fileName}`, i, leaflet);
           }
-          continue;
+          return 'ok';
         }
 
         // Step 2: Run Legacy PageFirst pipeline with Gemini Flex
@@ -2065,20 +2154,56 @@ export class BatchOrchestrationService {
         leaflet.estimatedCostUsd = pipelineResult.estimatedCostUsd;
         leaflet.provenance = isCacheOnly ? 'cache' : 'fresh';
 
-        this.recomputeTotals(manifest);
-        await this.saveBatchManifestAtomic(manifest);
+        await saveManifestSerialized();
         emit('leaflet_completed', `Extracted ${leaflet.offersCount} offers from ${leaflet.fileName}`, i, leaflet);
+        return 'ok';
       } catch (leafErr: any) {
         logError(`Failed to process leaflet ${leaflet.fileName}: ${leafErr.message}`);
         leaflet.status = 'failed';
         leaflet.error = leafErr.message;
         leaflet.completedAt = new Date().toISOString();
         await this.syncWorkspaceManifestStatus(leaflet, 'failed');
-        this.recomputeTotals(manifest);
-        await this.saveBatchManifestAtomic(manifest);
+        await saveManifestSerialized();
         emit('leaflet_failed', `Extraction failed for ${leaflet.fileName}: ${leafErr.message}`, i, leaflet);
+        return 'ok';
       }
-    }
+    };
+
+      let nextLeafletCursor = 0;
+      let shouldStopBatchEarly = false;
+      let cancelledByOperator = false;
+      const leafletPoolSize = Math.min(leafletWorkerCount, Math.max(1, manifest.leaflets.length));
+
+      await Promise.all(
+        Array.from({ length: leafletPoolSize }, async () => {
+          while (!shouldStopBatchEarly) {
+            const idx = nextLeafletCursor++;
+            if (idx >= manifest.leaflets.length) return;
+            const res = await processLeafletAtIndex(idx);
+            if (res === 'cancelled') {
+              cancelledByOperator = true;
+              shouldStopBatchEarly = true;
+              return;
+            }
+            if (res === 'break_capacity') {
+              shouldStopBatchEarly = true;
+              return;
+            }
+          }
+        })
+      );
+
+      if (cancelledByOperator || this.activeCancellations.get(batchId)) {
+        for (const l of manifest.leaflets) {
+          if (l.status === 'queued') {
+            l.status = 'cancelled';
+          }
+        }
+        manifest.status = 'cancelled';
+        await saveManifestSerialized();
+        emit('batch_cancelled', `Batch ${batchId} paused/cancelled cleanly.`, Math.max(0, manifest.leaflets.length - 1));
+        return manifest;
+      }
 
     // Determine final batch status using active (non-transferred) leaflets only
     const activeLeafletsAfterRun = manifest.leaflets.filter((l) => l.transferStatus !== 'transferred');
@@ -2137,11 +2262,11 @@ export class BatchOrchestrationService {
         category: 'matching',
         eventType: 'matching_started',
         status: 'running',
-        message: 'Running cross-leaflet catalog matching...'
+        message: 'Running catalog matching & product normalization...'
       });
       emit(
         'matching',
-        'Running cross-leaflet product normalization & catalog matching...',
+        'Running catalog matching & product normalization...',
         manifest.leaflets.length
       );
 
@@ -2199,7 +2324,7 @@ export class BatchOrchestrationService {
           matchingManifest.status === 'completed_deterministic_only'
             ? `Deterministic matching complete (${matchingManifest.totals.unresolvedCount} item(s) remain unresolved without AI).`
             : matchingManifest.status === 'stopped_budget_cap'
-              ? `Matching paused at $2.50 per-leaflet cap (${matchingManifest.totals.unresolvedCount} item(s) unresolved).`
+              ? `Matching paused at $${LEAFLET_AI_CAP_USD.toFixed(2)} per-leaflet cap (${matchingManifest.totals.unresolvedCount} item(s) unresolved).`
               : null;
         if (matchingOutcomeNote) {
           emit('matching', matchingOutcomeNote, manifest.leaflets.length - 1, manifest.leaflets[manifest.leaflets.length - 1]);
@@ -2271,6 +2396,9 @@ export class BatchOrchestrationService {
 
     return manifest;
     } finally {
+      if (options?.maxConcurrentPages !== undefined) {
+        globalGeminiApiQueue.setMaxConcurrency(prevQueueConcurrency);
+      }
       this.runningBatches.delete(batchId);
     }
   }
@@ -2859,7 +2987,7 @@ export class BatchOrchestrationService {
           const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
           if (parsed?.pageResult && (!parsed.pageResult.retailer || parsed.pageResult.retailer === 'Unverified Retailer' || parsed.pageResult.retailer !== resolvedRetailer)) {
             parsed.pageResult.retailer = resolvedRetailer;
-            fs.writeFileSync(fullPath, JSON.stringify(parsed, null, 2), 'utf8');
+            writeJsonAtomicSync(fullPath, parsed);
           }
         } catch {
           // Non-fatal individual page result update
@@ -2925,7 +3053,7 @@ export class BatchOrchestrationService {
       };
       this.pruneObsoleteMetadataErrorsFromDraftItems(draft.items, meta);
       draft.updatedAt = new Date().toISOString();
-      fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+      writeJsonAtomicSync(draftPath, draft);
     } catch (err: any) {
       logWarn(`Failed syncing discovered metadata to staged-draft.json on ${leaflet.fileName}: ${err.message}`);
     }
@@ -3871,11 +3999,7 @@ export class BatchOrchestrationService {
           endDate: leaflet.metadata.offerEndDate || null
         }
       };
-      fs.writeFileSync(
-        path.join(metaDir, 'confirmed_metadata.json'),
-        JSON.stringify({ record: confirmedRecord }, null, 2),
-        'utf8'
-      );
+      writeJsonAtomicSync(path.join(metaDir, 'confirmed_metadata.json'), { record: confirmedRecord });
       if (
         isVerified &&
         leaflet.fileFingerprint &&
@@ -3949,7 +4073,7 @@ export class BatchOrchestrationService {
         }
         this.pruneObsoleteMetadataErrorsFromDraftItems(draft.items, leaflet.metadata);
         draft.updatedAt = nowIso;
-        fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+        writeJsonAtomicSync(draftPath, draft);
       } catch (err: any) {
         logWarn(`Failed propagating metadata to staged-draft.json: ${err.message}`);
       }
@@ -4153,7 +4277,7 @@ export class BatchOrchestrationService {
     item.operatorEditedBy = input.operatorId || 'operator';
     draft.updatedAt = nowIso;
 
-    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+    writeJsonAtomicSync(draftPath, draft);
 
     const refreshed = await this.getUnifiedBatchOffers(input.batchId, { leafletId });
     const match = refreshed.find((o) => o.batchOfferKey === input.batchOfferKey);
@@ -4291,7 +4415,7 @@ export class BatchOrchestrationService {
       previousAssortmentStatus: item.originalOcr?.originalAssortmentStatus || 'unknown'
     };
 
-    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+    writeJsonAtomicSync(draftPath, draft);
 
     // Delegate to updateBatchOfferFields to run complete authoritative revalidation & catalog rematching
     return await this.updateBatchOfferFields({
@@ -4384,7 +4508,7 @@ export class BatchOrchestrationService {
     item.approvedConsumerImageRightsBasis = 'operator_replaced_image';
     item.imageSubjectScope = item.assortment_status === 'unsplit_assortment' ? 'representative_assortment' : 'product_package';
     draft.updatedAt = new Date().toISOString();
-    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+    writeJsonAtomicSync(draftPath, draft);
 
     // Update matching manifest
     const orchestrator = new CatalogMatchingOrchestrator(undefined, undefined, undefined, undefined, this.getBatchesBaseDir());
@@ -4456,7 +4580,7 @@ export class BatchOrchestrationService {
       item.approvedConsumerImageRightsBasis = null;
     }
     draft.updatedAt = new Date().toISOString();
-    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+    writeJsonAtomicSync(draftPath, draft);
 
     // Update matching manifest
     const orchestrator = new CatalogMatchingOrchestrator(undefined, undefined, undefined, undefined, this.getBatchesBaseDir());
@@ -4651,7 +4775,7 @@ export class BatchOrchestrationService {
 
       item.publicationState.imageUrl = stagedImg.publicUrl;
       item.publicationState.needsUpdateReview = false;
-      fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+      writeJsonAtomicSync(draftPath, draft);
 
       return { success: true, newImageUrl: stagedImg.publicUrl };
     } finally {
@@ -4888,7 +5012,7 @@ export class BatchOrchestrationService {
         fileFingerprint: leaflet.fileFingerprint ?? null
       });
       if (currentLeafletBudget.exhausted) {
-        logWarn(`Per-leaflet $2.50 AI cap reached for ${leaflet.fileName}; stopping further recovery calls.`);
+        logWarn(`Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} AI cap reached for ${leaflet.fileName}; stopping further recovery calls.`);
         break;
       }
 
@@ -4936,7 +5060,7 @@ export class BatchOrchestrationService {
         : { allowed: true as const, reservationId: undefined };
 
       if (!mockAuxReserve.allowed) {
-        logWarn(`${mockAuxReserve.reason || 'Per-leaflet $2.50 cap reached'} — stopping further Hydrogen High recovery; unresolved conflicts preserved.`);
+        logWarn(`${mockAuxReserve.reason || `Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} cap reached`} — stopping further Hydrogen High recovery; unresolved conflicts preserved.`);
         break;
       }
 
@@ -4951,13 +5075,13 @@ export class BatchOrchestrationService {
             documentId: leafletDocId,
             fileFingerprint: leaflet.fileFingerprint ?? null,
             explicitLedgerPath: ledgerSvc.resolveLedgerPath(manifest.batchId),
-            allowVertexStandardFallback: true,
+            allowVertexStandardFallback: false,
             skipPrimaryOnCircuitOpen: consecutiveTransient503Count >= CIRCUIT_BREAKER_503_THRESHOLD
           });
         }
 
         if (aiResult.budgetPrevented || /LEAFLET_AI_CAP_EXCEEDED/i.test(aiResult.error || '')) {
-          logWarn(`${aiResult.error || 'Per-leaflet $2.50 cap reached'} — stopping further Hydrogen High recovery without stamping false attempt markers.`);
+          logWarn(`${aiResult.error || `Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} cap reached`} — stopping further Hydrogen High recovery without stamping false attempt markers.`);
           break;
         }
 
@@ -5000,7 +5124,7 @@ export class BatchOrchestrationService {
                 stageCategory: 'b2_selective_crop',
                 requestPurpose: 'hydrogen_high_conflict_resolution',
                 modelId: aiResult.modelUsed || 'gemini-4-hydrogen',
-                apiProvider: aiResult.providerUsed || (options?.mockAiRecoveryResult ? 'mock' : 'gemini_developer'),
+                apiProvider: aiResult.providerUsed || (options?.mockAiRecoveryResult ? 'mock' : 'vertex_ai'),
                 requestedTier: 'flex',
                 actualTier: aiResult.actualTier ?? null,
                 startedAt: startedAtIso,
@@ -5064,7 +5188,7 @@ export class BatchOrchestrationService {
     }
 
     // Save updated draft
-    fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+    writeJsonAtomicSync(draftPath, draft);
 
     // Update leaflet cost
     leaflet.estimatedCostUsd = (leaflet.estimatedCostUsd || 0) + totalAiCostUsd;
@@ -5181,6 +5305,303 @@ export class BatchOrchestrationService {
     return await this.startBatchExtraction(batchId, options, onProgress);
   }
 
+  public async retryFailedPages(
+    batchId: string,
+    options?: BatchExtractionOptions & { leafletId?: string },
+    onProgress?: (event: BatchProgressEvent) => void
+  ): Promise<BatchManifest> {
+    const manifest = await this.loadBatchManifest(batchId);
+    if (!manifest) {
+      throw new Error(`Batch not found: ${batchId}`);
+    }
+    if (manifest.extractionPipelineMode !== 'hybrid_v3') {
+      return await this.resumeBatch(batchId, options, onProgress);
+    }
+    if (!options?.hybridV3ExplicitAuthorization || !options?.hybridV3FeatureEnabled) {
+      throw new Error(
+        'HYBRID_V3_RETRY_AUTHORIZATION_REQUIRED: Retrying failed Hybrid V3 pages requires explicit operator authorization.'
+      );
+    }
+
+    this.activeCancellations.set(batchId, false);
+    const effectiveRenderDpi: 200 | 400 = manifest.renderDpi === 200 ? 200 : 400;
+    const sessionRunId = `retry_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      this.getCostLedgerService().setLatestRunId(batchId, sessionRunId);
+    } catch {
+      // Non-fatal ledger session init
+    }
+
+    const stages: BatchProcessingStages = {
+      ...(manifest.processingStages || {
+        extraction: 'running',
+        metadata: 'completed',
+        crops: 'completed',
+        matching: 'pending'
+      }),
+      extraction: 'running'
+    };
+    manifest.status = 'extracting';
+    manifest.processingStages = { ...stages };
+    await this.saveBatchManifestAtomic(manifest);
+
+    const emit = (
+      stage: BatchProgressEvent['stage'],
+      message: string,
+      currentLeafletIndex: number,
+      currentLeaflet?: LeafletBatchItem
+    ) => {
+      if (onProgress) {
+        onProgress({
+          batchId,
+          currentLeafletIndex,
+          totalLeaflets: manifest.leaflets.length,
+          currentLeaflet,
+          stage,
+          message,
+          totals: manifest.totals,
+          processingStages: { ...stages }
+        });
+      }
+    };
+
+    for (let i = 0; i < manifest.leaflets.length; i++) {
+      const leaflet = manifest.leaflets[i];
+      if (leaflet.transferStatus === 'transferred') continue;
+      if (options?.leafletId && leaflet.leafletId !== options.leafletId) continue;
+
+      const targetPages =
+        leaflet.pagesToProcess && leaflet.pagesToProcess.length > 0
+          ? leaflet.pagesToProcess
+          : Array.from({ length: leaflet.pageCount || 1 }, (_, idx) => idx + 1);
+
+      let checkpointCompleted: number[] = [];
+      try {
+        const checkpointPath = path.join(
+          leaflet.workspacePath,
+          'hybrid_v3_checkpoints',
+          'leaflet_v3_progress.json'
+        );
+        if (fs.existsSync(checkpointPath)) {
+          const parsed = JSON.parse(fs.readFileSync(checkpointPath, 'utf8'));
+          if (Array.isArray(parsed?.completedPages)) {
+            checkpointCompleted = parsed.completedPages.filter((n: any) => typeof n === 'number');
+          }
+        }
+      } catch {
+        // Fallback to failedPageNumbers below
+      }
+
+      const explicitFailed = Array.isArray(leaflet.failedPageNumbers) ? leaflet.failedPageNumbers : [];
+      const completedSet = new Set(checkpointCompleted);
+      const pagesToRetry = Array.from(
+        new Set(
+          targetPages.filter(
+            (p) => explicitFailed.includes(p) || (checkpointCompleted.length > 0 && !completedSet.has(p))
+          )
+        )
+      ).sort((a, b) => a - b);
+
+      if (pagesToRetry.length === 0) {
+        if (leaflet.status !== 'completed' && (leaflet.pagesProcessed || 0) >= targetPages.length) {
+          leaflet.status = 'completed';
+          leaflet.extractionStatus = 'completed';
+          leaflet.failedPageNumbers = undefined;
+          leaflet.failedPages = undefined;
+          leaflet.error = null;
+          await this.syncWorkspaceManifestStatus(leaflet, 'completed');
+        }
+        continue;
+      }
+
+      if (this.activeCancellations.get(batchId)) {
+        leaflet.status = 'cancelled';
+        manifest.status = 'cancelled';
+        await this.syncWorkspaceManifestStatus(leaflet, 'paused');
+        this.recomputeTotals(manifest);
+        await this.saveBatchManifestAtomic(manifest);
+        return manifest;
+      }
+
+      leaflet.status = 'processing';
+      leaflet.extractionStatus = 'in_progress';
+      leaflet.error = null;
+      this.recomputeTotals(manifest);
+      await this.saveBatchManifestAtomic(manifest);
+
+      const missingPngPages = pagesToRetry.filter(
+        (p) => !fs.existsSync(path.join(leaflet.workspacePath, 'pages', `page.${p}.png`))
+      );
+      if (missingPngPages.length > 0) {
+        emit(
+          'rendering',
+          `Rendering missing failed page(s) [${missingPngPages.join(', ')}] for ${leaflet.fileName}...`,
+          i,
+          leaflet
+        );
+        await renderPdfPagesStreaming({
+          pdfPath: leaflet.filePath,
+          originalFileName: leaflet.fileName,
+          workspacePath: leaflet.workspacePath,
+          dpi: effectiveRenderDpi,
+          pageCount: leaflet.pageCount,
+          selectionMode: 'specific',
+          selectedPages: missingPngPages,
+          metadata: {
+            supermarketId: leaflet.metadata.supermarketId,
+            location: leaflet.metadata.locationScope
+              ? {
+                  locationScope: leaflet.metadata.locationScope,
+                  cityId: leaflet.metadata.cityId || null,
+                  regionId: leaflet.metadata.regionId || null,
+                  label: leaflet.metadata.locationLabel || 'Coverage',
+                  coverageLabel: leaflet.metadata.locationLabel || 'Coverage',
+                  locationSlug: leaflet.metadata.locationSlug || 'coverage'
+                }
+              : null,
+            offerDates: {
+              offerStartDate: leaflet.metadata.offerStartDate || '',
+              offerEndDate: leaflet.metadata.offerEndDate || ''
+            }
+          }
+        });
+      }
+
+      emit(
+        'extracting',
+        `Retrying failed page(s) [${pagesToRetry.join(', ')}] for ${leaflet.fileName}...`,
+        i,
+        leaflet
+      );
+
+      let retrySaveChain: Promise<void> = Promise.resolve();
+      const saveManifestSerializedRetry = () => {
+        retrySaveChain = retrySaveChain
+          .then(() => this.saveBatchManifestAtomic(manifest))
+          .catch(() => {});
+        return retrySaveChain;
+      };
+
+      const hybridRes = await runHybridV3LeafletExtraction({
+        batchId,
+        ledgerSessionRunId: sessionRunId,
+        onLedgerEntry: (entry) => {
+          try {
+            this.getCostLedgerService().recordEntry(entry);
+          } catch {
+            // Non-fatal ledger write safeguard
+          }
+        },
+        leafletId: leaflet.leafletId,
+        fileName: leaflet.fileName,
+        filePath: leaflet.filePath,
+        fileFingerprint: leaflet.fileFingerprint,
+        workspacePath: leaflet.workspacePath,
+        pageCount: leaflet.pageCount,
+        pagesToProcess: leaflet.pagesToProcess,
+        onlyPageNumbers: pagesToRetry,
+        forceReextract: false,
+        metadata: leaflet.metadata,
+        model: manifest.b1ModelSelection?.model || manifest.model,
+        thinkingLevel: manifest.b1ModelSelection?.thinkingLevel || 'MEDIUM',
+        tier: manifest.executionMode,
+        renderDpi: effectiveRenderDpi,
+        executionContext:
+          options?.hybridV3ExplicitAuthorization && options?.hybridV3FeatureEnabled
+            ? 'isolated_hybrid_workflow'
+            : 'normal_app',
+        explicitAuthorization: options?.hybridV3ExplicitAuthorization === true,
+        featureEnabled: options?.hybridV3FeatureEnabled === true,
+        explicitLiveAuthorization: options?.hybridV3ExplicitLiveAuthorization === true,
+        disablePageContextVerification: options?.disablePageContextVerification ?? true,
+        preflightVerified: manifest.preflightVerified ?? true,
+        historyService: this.getHistoryService(),
+        provider: options?.hybridV3Provider,
+        approvedMaxBudgetUsd: options?.approvedMaxBudgetUsd ?? manifest.approvedScope?.approvedMaxBudgetUsd ?? null,
+        isCancelled: () => Boolean(this.activeCancellations.get(batchId)),
+        onPageProgress: (p) => {
+          leaflet.pagesProcessed = p.completedPages;
+          leaflet.offersCount = p.offersSoFar;
+          leaflet.estimatedCostUsd = p.costUsdSoFar;
+          if (typeof p.pageNumber === 'number' && Number.isFinite(p.pageNumber)) {
+            this.syncRecoveredLeafletFailureState(leaflet, [p.pageNumber]);
+          }
+          this.recomputeTotals(manifest);
+          void saveManifestSerializedRetry();
+          emit('extracting', `[${leaflet.fileName}] ${p.message}`, i, leaflet);
+        }
+      });
+      await retrySaveChain;
+
+      leaflet.pagesProcessed = hybridRes.pagesProcessed;
+      leaflet.offersCount = hybridRes.offersCount;
+      leaflet.estimatedCostUsd = hybridRes.estimatedCostUsd;
+      leaflet.failedPageNumbers = hybridRes.failedPageNumbers;
+      leaflet.failedPages = hybridRes.failedPageDetails;
+
+      if (hybridRes.cancelled) {
+        leaflet.status = 'cancelled';
+        leaflet.error = hybridRes.error || 'Cancelled by operator.';
+        manifest.status = 'cancelled';
+        await this.syncWorkspaceManifestStatus(leaflet, 'paused');
+        this.recomputeTotals(manifest);
+        await this.saveBatchManifestAtomic(manifest);
+        return manifest;
+      }
+
+      if (hybridRes.ok && (hybridRes.failedPageNumbers?.length ?? 0) === 0) {
+        leaflet.status = 'completed';
+        leaflet.extractionStatus = 'completed';
+        leaflet.failedPageNumbers = undefined;
+        leaflet.failedPages = undefined;
+        leaflet.error = null;
+        leaflet.completedAt = new Date().toISOString();
+        await this.syncWorkspaceManifestStatus(leaflet, 'completed');
+      } else {
+        leaflet.status = 'failed';
+        leaflet.extractionStatus = (leaflet.pagesProcessed || 0) > 0 ? 'partially_extracted' : 'failed';
+        leaflet.error =
+          hybridRes.error ||
+          `Failed page(s) remain: [${(hybridRes.failedPageNumbers || pagesToRetry).join(', ')}]`;
+        leaflet.completedAt = new Date().toISOString();
+        await this.syncWorkspaceManifestStatus(leaflet, 'failed');
+      }
+
+      this.recomputeTotals(manifest);
+      await this.saveBatchManifestAtomic(manifest);
+    }
+
+    const activeLeafletsAfter = manifest.leaflets.filter((l) => l.transferStatus !== 'transferred');
+    const allCompleted =
+      activeLeafletsAfter.length > 0 &&
+      activeLeafletsAfter.every(
+        (l) => l.status === 'completed' && (l.failedPageNumbers?.length ?? 0) === 0
+      );
+    const anyPartial = activeLeafletsAfter.some(
+      (l) => (l.pagesProcessed || 0) > 0 || (l.offersCount || 0) > 0
+    );
+
+    if (allCompleted) {
+      manifest.status = 'completed';
+      stages.extraction = 'completed';
+    } else if (anyPartial) {
+      manifest.status = 'completed_with_errors';
+      stages.extraction = 'completed';
+    } else {
+      manifest.status = 'failed';
+      stages.extraction = 'failed';
+    }
+    manifest.processingStages = { ...stages };
+    this.recomputeTotals(manifest);
+    await this.saveBatchManifestAtomic(manifest);
+    emit(
+      'batch_completed',
+      `Failed page recovery finished with status: ${manifest.status}`,
+      manifest.leaflets.length
+    );
+    return manifest;
+  }
+
   public async syncConsumerImageApprovalToStagedDraft(params: {
     batchId: string;
     batchOfferKey: string;
@@ -5208,7 +5629,7 @@ export class BatchOrchestrationService {
       item.approvedConsumerImageRightsBasis = app?.rightsBasis ?? null;
       item.existingCatalogProductImageUrl = app?.existingCatalogImageUrl ?? null;
       draft.updatedAt = new Date().toISOString();
-      fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+      writeJsonAtomicSync(draftPath, draft);
     } catch {
       // Non-fatal sync if draft is unavailable
     }
@@ -6362,7 +6783,7 @@ export class BatchOrchestrationService {
         }
         if (mutated) {
           draft.updatedAt = nowIso;
-          fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+          writeJsonAtomicSync(draftPath, draft);
         }
       } catch (err: any) {
         logWarn(`Failed persisting per-offer publicationState in ${draftPath}: ${err.message}`);
@@ -6447,7 +6868,7 @@ export class BatchOrchestrationService {
         }
         if (mutated) {
           draft.updatedAt = nowIso;
-          fs.writeFileSync(draftPath, JSON.stringify(draft, null, 2), 'utf8');
+          writeJsonAtomicSync(draftPath, draft);
         }
       } catch (err: any) {
         logWarn(`Failed reconciling undo publicationState in ${draftPath}: ${err.message}`);
@@ -6793,9 +7214,7 @@ export class BatchOrchestrationService {
 
       if (!dryRun && draftMutated) {
         draft.updatedAt = new Date().toISOString();
-        const tmpPath = `${draftPath}.${process.pid}.${Date.now()}.tmp`;
-        fs.writeFileSync(tmpPath, JSON.stringify(draft, null, 2), 'utf8');
-        fs.renameSync(tmpPath, draftPath);
+        writeJsonAtomicSync(draftPath, draft);
       }
       if (!dryRun) {
         leaflet.offersCount = draft.items.length;

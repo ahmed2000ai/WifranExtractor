@@ -8,7 +8,9 @@ import { ExceptionReviewQueue } from './ExceptionReviewQueue';
 import { BatchWorkflowStepper } from './BatchWorkflowStepper';
 import { AuthoritativeBatchSummary } from './AuthoritativeBatchSummary';
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard';
-import type { WorRecoveryOverlayState } from '../../../../shared/types/offerRecoveryV1';
+import type { WorRecoveryOverlayState, WorRecoverySessionState } from '../../../../shared/types/offerRecoveryV1';
+import { computeBatchWorkflowState } from '../../../../shared/utils/batchWorkflowState';
+import type { BatchManifest } from '../../../../shared/types/batchExtraction';
 import {
   isLeafletMetadataAccepted,
   summarizeBatchReviewTriage
@@ -65,8 +67,10 @@ export function UnifiedBatchPreview({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<UnifiedBatchSummary | null>(null);
+  const [batchManifest, setBatchManifest] = useState<BatchManifest | null>(null);
   const [matchingManifest, setMatchingManifest] = useState<MatchingRunManifest | null>(null);
   const [wprSession, setWprSession] = useState<WprResolutionSessionState | null>(null);
+  const [worSession, setWorSession] = useState<WorRecoverySessionState | null>(null);
   const [offers, setOffers] = useState<UnifiedBatchOffer[]>([]);
   const [selectedOffer, setSelectedOffer] = useState<UnifiedBatchOffer | null>(null);
   const [viewMode, setViewMode] = useState<'offers' | 'matching'>(initialStep === 4 ? 'matching' : 'offers');
@@ -753,8 +757,9 @@ export function UnifiedBatchPreview({
     setLoading(true);
     setError(null);
     try {
-      const [sum, items, mManifest, wSession] = await Promise.all([
+      const [sum, bManifest, items, mManifest, wSession, rSession] = await Promise.all([
         window.wifranExtractor.batch.getSummary(batchId),
+        window.wifranExtractor.batch.getManifest?.(batchId).catch(() => null) ?? Promise.resolve(null),
         window.wifranExtractor.batch.getUnifiedOffers({
           batchId,
           filters: {}
@@ -764,12 +769,17 @@ export function UnifiedBatchPreview({
           : Promise.resolve(null),
         window.wifranExtractor.productResolution?.getSession
           ? window.wifranExtractor.productResolution.getSession(batchId)
+          : Promise.resolve(null),
+        window.wifranExtractor.offerRecovery?.getSession
+          ? window.wifranExtractor.offerRecovery.getSession(batchId).catch(() => null)
           : Promise.resolve(null)
       ]);
       setSummary(sum);
+      setBatchManifest(bManifest);
       setOffers(items);
       setMatchingManifest(mManifest);
       setWprSession(wSession);
+      setWorSession(rSession);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -813,6 +823,20 @@ export function UnifiedBatchPreview({
         targetDatabaseContext
       }),
     [offers, matchingManifest, targetDatabaseContext]
+  );
+
+  const workflowState = useMemo(
+    () =>
+      computeBatchWorkflowState({
+        batchManifest,
+        wprSession,
+        worSession,
+        worOverlay,
+        matchingManifest,
+        triageSummary,
+        currentOffers: offers
+      }),
+    [batchManifest, wprSession, worSession, worOverlay, matchingManifest, triageSummary, offers]
   );
 
   const groupedView = useMemo(
@@ -987,14 +1011,8 @@ export function UnifiedBatchPreview({
     );
   }
 
-  const wprGateBlocked = Boolean(
-    window.wifranExtractor?.productResolution &&
-      (!wprSession || !wprSession.completenessGate.canContinueToPublication) &&
-      !matchingManifest
-  ) || Boolean(wprSession && !wprSession.completenessGate.canContinueToPublication);
-
   const handleAuthorizeStep3Publish = () => {
-    if (wprGateBlocked) return;
+    if (!workflowState.publication.canEnterStep4) return;
     const readyOfferKeys = offers
       .filter((o) => {
         const tri = triageSummary.byOfferKey[o.batchOfferKey];
@@ -1032,11 +1050,23 @@ export function UnifiedBatchPreview({
     <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl space-y-6">
       <BatchWorkflowStepper
         currentStep={3}
+        disabledSteps={workflowState.publication.canEnterStep4 ? [] : [4]}
         onStepClick={(step) => {
           if (step <= 2) onBack();
-          if (step >= 4 && !wprGateBlocked) handleSwitchToMatching();
+          if (step >= 4 && workflowState.publication.canEnterStep4) handleSwitchToMatching();
         }}
       />
+
+      {workflowState.extraction.hasIncompleteExtractionWarning && (
+        <div className="p-3 bg-amber-950/50 border border-amber-700/80 rounded-lg text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong>⚠ Incomplete Extraction Notice:</strong>{' '}
+            {workflowState.extraction.failedPagesCount} page(s) across{' '}
+            {workflowState.extraction.incompleteLeafletsCount} leaflet(s) failed or were skipped during extraction.
+            Preserved WPR data remains inspectable; review or resume extraction in Step 2 if missing pages are needed.
+          </span>
+        </div>
+      )}
 
       {/* Header & Back Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1064,10 +1094,10 @@ export function UnifiedBatchPreview({
                 <button
                   type="button"
                   onClick={handleAuthorizeStep3Publish}
-                  disabled={triageSummary.readyToPublishCount === 0 || wprGateBlocked}
+                  disabled={triageSummary.readyToPublishCount === 0 || !workflowState.publication.canEnterStep4}
                   title={
-                    wprGateBlocked
-                      ? 'Complete all Product Resolver v2.0 batch imports & reconciliation before publishing.'
+                    !workflowState.publication.canEnterStep4
+                      ? `Blocked until upstream stages complete: ${workflowState.publication.blockingReasons.join(', ')}`
                       : 'Authorizes preflight and publication for the displayed Ready offers on this target. Newly detected invalid offers are automatically excluded and retained.'
                   }
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold rounded-lg shadow transition-all flex items-center gap-1.5"
@@ -1509,7 +1539,11 @@ export function UnifiedBatchPreview({
 
       {/* Authoritative Single Batch Summary */}
       {summary && (
-        <AuthoritativeBatchSummary summary={triageSummary} testId="step3-authoritative-summary" />
+        <AuthoritativeBatchSummary
+          summary={triageSummary}
+          wprComplete={workflowState.wpr.isComplete}
+          testId="step3-authoritative-summary"
+        />
       )}
 
       {/* Collapsed Advanced Costs & Technical Metrics */}
@@ -1540,6 +1574,12 @@ export function UnifiedBatchPreview({
           targetDatabaseContext={targetDatabaseContext}
           externalSession={wprSession}
           hasLegacyManifest={Boolean(matchingManifest && !(matchingManifest as any)?.wprSessionId)}
+          canGenerateExport={workflowState.extraction.canExportWpr}
+          canExportSupplemental={workflowState.extraction.canExportSupplementalWpr}
+          unexportedOffersCount={workflowState.wpr.unexportedOffersCount}
+          exportBlockedReason={workflowState.extraction.blockingReasons.join(', ')}
+          canContinueToStep4={workflowState.publication.canEnterStep4}
+          step4BlockedReason={workflowState.publication.blockingReasons.join(', ')}
           onSessionUpdated={setWprSession}
           onManifestUpdated={setMatchingManifest}
           onBatchUpdated={loadData}
@@ -1547,12 +1587,16 @@ export function UnifiedBatchPreview({
         />
       )}
 
-      {/* Step 3B.5 — Wifran Offer Recovery v1.0 (WOR) Export / Import */}
+      {/* Step 3B.5 — Wifran Offer Recovery (WOR v1.1) Export / Import */}
       <OfferRecoveryWorkspace
         batchId={batchId}
-        recoveryPendingCount={triageSummary.recoveryPendingCount}
+        recoveryPendingCount={workflowState.wor.candidateCount ?? 0}
         excludedCount={triageSummary.excludedCount}
         targetDatabaseContext={targetDatabaseContext}
+        wprComplete={workflowState.wpr.isComplete}
+        worStageStatus={workflowState.wor.stageStatus}
+        worStatusMessage={workflowState.wor.statusMessage}
+        hasStaleWorExport={workflowState.wor.hasStaleExport}
         onOverlayUpdated={setWorOverlay}
         onBatchUpdated={loadData}
       />
@@ -2227,8 +2271,8 @@ export function UnifiedBatchPreview({
               </button>
             </div>
 
-            {/* Images: Original Full Page, Offer-Square Crop & Product-Only Crop */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Images: Original Full Page & Full-Offer Crop Evidence (FO-07: product-only crop retired) */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 text-center">
                 <span className="text-xs font-semibold text-slate-400 block mb-2">
                   Original Leaflet Page (p.{selectedOffer.sourcePage})
@@ -2251,7 +2295,7 @@ export function UnifiedBatchPreview({
 
               <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 text-center">
                 <span className="text-xs font-semibold text-slate-400 block mb-2">
-                  Offer-Card Crop (Private Evidence Only)
+                  Offer-Card Crop (Private Evidence &amp; Offer Display)
                 </span>
                 <div className="h-52 flex items-center justify-center overflow-hidden bg-black/40 rounded">
                   {getLocalImageUrl(selectedOffer.offerCardCropPath) ? (
@@ -2265,27 +2309,7 @@ export function UnifiedBatchPreview({
                   )}
                 </div>
                 <span className="text-[10px] text-amber-400/90 mt-1 block font-mono truncate">
-                  offer_card_crop.webp • Private (`offer-images` only)
-                </span>
-              </div>
-
-              <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 text-center">
-                <span className="text-xs font-semibold text-slate-400 block mb-2">
-                  Product-Only Crop ({selectedOffer.imageSubjectScope || 'unverified'})
-                </span>
-                <div className="h-52 flex items-center justify-center overflow-hidden bg-black/40 rounded">
-                  {getLocalImageUrl(selectedOffer.productThumbCropPath) ? (
-                    <img
-                      src={getLocalImageUrl(selectedOffer.productThumbCropPath)!}
-                      alt="Product Only"
-                      className="max-h-full max-w-full object-contain"
-                    />
-                  ) : (
-                    <span className="text-xs text-slate-600 italic">Product crop unavailable</span>
-                  )}
-                </div>
-                <span className="text-[10px] text-slate-500 mt-1 block font-mono truncate">
-                  product_thumb_crop.webp
+                  offer_card_crop.webp
                 </span>
               </div>
             </div>
@@ -2391,10 +2415,6 @@ export function UnifiedBatchPreview({
                           <span className="text-[10px] text-emerald-300/90 font-mono">
                             Rights: {selectedOffer.approvedConsumerImageRightsBasis}
                           </span>
-                        ) : localCropPath ? (
-                          <span className="text-[10px] text-emerald-300/90 font-mono">
-                            Auto-Selected Product Crop
-                          </span>
                         ) : null}
                       </div>
                     </div>
@@ -2427,19 +2447,9 @@ export function UnifiedBatchPreview({
                         Use Catalog Image
                       </button>
                     )}
-                    {approvalStatus === 'reuse_existing_catalog_image' && localCropPath && (
-                      <button
-                        type="button"
-                        disabled={savingConsumerImage}
-                        onClick={() => handleConsumerImageDecision(selectedOffer, 'approve_generated_crop')}
-                        className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white rounded font-semibold text-xs"
-                      >
-                        Use Product Crop
-                      </button>
-                    )}
-                    {localCropPath && (
+                    {isCustom && (
                       <span className="px-2.5 py-1 bg-emerald-950/70 border border-emerald-700/70 text-emerald-300 rounded font-semibold text-[11px]">
-                        ✓ {isCustom ? 'Custom Product Image Selected' : 'Product-Only Crop Auto-Selected (Default)'}
+                        ✓ Custom Product Image Selected
                       </span>
                     )}
                   </div>

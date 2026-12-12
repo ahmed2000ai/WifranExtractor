@@ -30,7 +30,7 @@ describe('B1 Model Selection & Asia/Riyadh Schedule', () => {
     expect(opt.thinkingLevel).toBe('MEDIUM');
     expect(opt.tier).toBe('flex');
     expect(opt.provider).toBe('vertex_ai');
-    expect(opt.fallbackProvider).toBe('gemini_developer');
+    expect(opt.fallbackProvider).toBeUndefined();
   });
 
   it('selects Gemini 4 Hydrogen Medium on or after 2027-01-01 in Asia/Riyadh', () => {
@@ -42,7 +42,8 @@ describe('B1 Model Selection & Asia/Riyadh Schedule', () => {
     expect(opt.model).toBe('gemini-4-hydrogen');
     expect(opt.thinkingLevel).toBe('MEDIUM');
     expect(opt.tier).toBe('flex');
-    expect(opt.provider).toBe('gemini_developer');
+    expect(opt.provider).toBe('vertex_ai');
+    expect(opt.fallbackProvider).toBeUndefined();
   });
 
   it('honors explicit user selection regardless of the date', () => {

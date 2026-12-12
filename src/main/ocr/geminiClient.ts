@@ -17,8 +17,6 @@ for (const p of envPaths) {
   loadDotenv({ path: p });
 }
 
-let cachedDeveloperClient: GoogleGenAI | null = null;
-let cachedDeveloperClientKey: string | null = null;
 let cachedVertexClient: GoogleGenAI | null = null;
 let cachedVertexClientMode: string | null = null;
 
@@ -55,16 +53,14 @@ export function isVertexAiConfigured(): boolean {
  * Checks whether Gemini Developer API is configured with a non-placeholder API key.
  */
 export function isGeminiDeveloperConfigured(): boolean {
-  const key = getGeminiApiKey();
-  return Boolean(key && !key.includes('your_actual_gemini_api_key_here'));
+  return false;
 }
 
 /**
- * Checks whether any Gemini provider (Developer API or Vertex AI) is operational.
+ * Checks whether Vertex AI (the sole operational Gemini backend) is configured.
  */
 export function isGeminiConfigured(): boolean {
-  if (isVertexAiConfigured()) return true;
-  return isGeminiDeveloperConfigured();
+  return isVertexAiConfigured();
 }
 
 /**
@@ -108,42 +104,22 @@ export function getVertexAiClient(options?: { projectId?: string; location?: str
 }
 
 /**
- * Returns a configured GoogleGenAI instance bound to Gemini Developer API.
+ * @deprecated Gemini Developer API is retired under FO-04 (Vertex AI only).
  */
-export function getGeminiDeveloperClient(customApiKey?: string): GoogleGenAI {
-  if (process.env.WIFRAN_OFFLINE_UAT === '1') {
-    throw new Error('OFFLINE_UAT_GUARD: Live Gemini API network calls are strictly blocked in Offline UAT Mode.');
-  }
-
-  const apiKey = customApiKey || getGeminiApiKey();
-  if (!apiKey || apiKey.includes('your_actual_gemini_api_key_here')) {
-    throw new Error(
-      'MISSING_GEMINI_DEVELOPER_API_KEY: Gemini Developer API key is required. Please configure GEMINI_DEVELOPER_API_KEY in .env.local or .env.'
-    );
-  }
-
-  const cacheKey = `dev_${apiKey}`;
-  if (cachedDeveloperClient && cachedDeveloperClientKey === cacheKey) {
-    return cachedDeveloperClient;
-  }
-
-  cachedDeveloperClient = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      timeout: 900000, // 15-minute queue timeout for Flex tier
-      retryOptions: { attempts: 1 } // Coordinated single Wifran retry policy
-    } as any
-  });
-  cachedDeveloperClientKey = cacheKey;
-  return cachedDeveloperClient;
+export function getGeminiDeveloperClient(_customApiKey?: string): GoogleGenAI {
+  throw new Error(
+    'DEVELOPER_API_RETIRED: Gemini Developer API has been retired. Configure Vertex AI (GCP_PROJECT_ID and GOOGLE_APPLICATION_CREDENTIALS).'
+  );
 }
 
 /**
- * Unified provider-aware client resolver.
+ * Unified provider-aware client resolver (Vertex AI only).
  */
 export function getGeminiClient(providerOrApiKey?: string): GoogleGenAI {
-  if (providerOrApiKey === 'vertex_ai' || (process.env.GEMINI_API_BACKEND === 'vertex' && isVertexAiConfigured())) {
-    return getVertexAiClient();
+  if (providerOrApiKey === 'gemini_developer') {
+    throw new Error(
+      'DEVELOPER_API_RETIRED: Gemini Developer API has been retired. Configure Vertex AI (GCP_PROJECT_ID and GOOGLE_APPLICATION_CREDENTIALS).'
+    );
   }
-  return getGeminiDeveloperClient(providerOrApiKey);
+  return getVertexAiClient();
 }

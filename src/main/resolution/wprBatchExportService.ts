@@ -1,7 +1,8 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { UnifiedBatchOffer } from '../../shared/types/batchExtraction'
+import type { BatchManifest, UnifiedBatchOffer } from '../../shared/types/batchExtraction'
+import { computeBatchWorkflowState, countUnexportedWprOffers } from '../../shared/utils/batchWorkflowState'
 import {
   WPR_INPUT_SCHEMA_VERSION,
   WPR_MAX_OFFERS_PER_BATCH,
@@ -591,10 +592,12 @@ export class WprBatchExportService {
   public async exportResolutionBatches(params: {
     batchId: string
     batchDir: string
+    batchManifest?: BatchManifest | null
     offers: UnifiedBatchOffer[]
     databaseContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
     catalogSnapshot: WprCatalogSnapshotData
     regenerate?: boolean
+    supplemental?: boolean
     excludeAlreadyPublished?: boolean
     maxOffersPerBatch?: number
     allowOfflineEmptyCatalog?: boolean
@@ -608,6 +611,7 @@ export class WprBatchExportService {
       databaseContext,
       catalogSnapshot,
       regenerate = false,
+      supplemental = false,
       excludeAlreadyPublished = true,
       maxOffersPerBatch = WPR_MAX_OFFERS_PER_BATCH,
       allowOfflineEmptyCatalog = false,
@@ -639,6 +643,34 @@ export class WprBatchExportService {
     const catalogBrandCount = Array.isArray(catalogSnapshot?.brands) ? catalogSnapshot.brands.length : 0
 
     const existing = this.loadSession(batchDir)
+    let effectiveBatchManifest: BatchManifest | null = params.batchManifest ?? null
+    if (!effectiveBatchManifest) {
+      const manifestPath = path.join(batchDir, 'batch-manifest.json')
+      if (fs.existsSync(manifestPath)) {
+        try {
+          effectiveBatchManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as BatchManifest
+        } catch {
+          effectiveBatchManifest = null
+        }
+      }
+    }
+    if (effectiveBatchManifest) {
+      const wfState = computeBatchWorkflowState({
+        batchManifest: effectiveBatchManifest,
+        wprSession: existing
+      })
+      if (wfState.extraction.isRunning) {
+        throw new Error(
+          `WPR_PREMATURE_EXPORT_EXTRACTION_RUNNING: Cannot generate WPR ZIP packages while extraction or post-processing is still running.`
+        )
+      }
+      const hasExistingBatches = Boolean(existing?.batches?.some((b) => b.status !== 'superseded'))
+      if (!wfState.extraction.isComplete && (!hasExistingBatches || regenerate || supplemental)) {
+        throw new Error(
+          `WPR_PREMATURE_EXPORT_INCOMPLETE_EXTRACTION: Extraction must finish cleanly without failed or skipped pages before generating WPR ZIP packages (${wfState.extraction.blockingReasons.join(', ')}).`
+        )
+      }
+    }
     const runtimeEpoch = await loadSystemRuntimeState(params.pgClient, {
       allowPre024LegacyFallback: Boolean((!params.pgClient && allowOfflineEmptyCatalog) || allowIsolatedTestDb)
     })
@@ -650,7 +682,26 @@ export class WprBatchExportService {
           existing.resetGeneration !== runtimeEpoch.resetGeneration ||
           (existing.catalogEpochId && existing.catalogEpochId !== runtimeEpoch.catalogEpochId))
     )
-    if (existing && !regenerate && !existingEpochStale && existing.batches.some((b) => b.status !== 'superseded')) {
+    const hasActiveExistingBatches = Boolean(existing?.batches?.some((b) => b.status !== 'superseded'))
+    const unexportedNewOffersCount =
+      existing && hasActiveExistingBatches && !regenerate && !existingEpochStale
+        ? countUnexportedWprOffers({ currentOffers: offers, wprSession: existing })
+        : 0
+    const isSupplementalMode = Boolean(
+      (supplemental || unexportedNewOffersCount > 0) &&
+        existing &&
+        !regenerate &&
+        !existingEpochStale &&
+        hasActiveExistingBatches
+    )
+    if (
+      existing &&
+      !regenerate &&
+      !supplemental &&
+      !existingEpochStale &&
+      hasActiveExistingBatches &&
+      unexportedNewOffersCount === 0
+    ) {
       // Idempotent return of existing persisted session & immutable archives
       return existing
     }
@@ -665,7 +716,9 @@ export class WprBatchExportService {
 
     const nowIso = new Date().toISOString()
     const nextVersion = existing
-      ? Math.max(...existing.batches.map((b) => b.batchVersion), 0) + 1
+      ? isSupplementalMode
+        ? Math.max(...existing.batches.filter((b) => b.status !== 'superseded').map((b) => b.batchVersion), 1)
+        : Math.max(...existing.batches.map((b) => b.batchVersion), 0) + 1
       : 1
 
     const eligibleItems: Array<{
@@ -788,26 +841,56 @@ export class WprBatchExportService {
 
     this.saveIdentityMapAtomic(batchDir, idMap)
 
-    const priorSuperseded = existing
-      ? existing.batches.map((b) => ({ ...b, status: 'superseded' as const }))
+    const existingActiveBatches = isSupplementalMode
+      ? existing!.batches.filter((b) => b.status !== 'superseded')
       : []
+    const existingSupersededBatches = isSupplementalMode
+      ? existing!.batches.filter((b) => b.status === 'superseded')
+      : existing
+        ? existing.batches.map((b) => ({ ...b, status: 'superseded' as const }))
+        : []
 
+    const coveredOfferKeys = new Set<string>()
+    for (const b of existingActiveBatches) {
+      for (const k of Object.keys(b.uniqueIdByOfferKey || {})) coveredOfferKeys.add(k)
+      for (const k of Object.values(b.offerKeyByUniqueId || {})) {
+        if (k) coveredOfferKeys.add(k)
+      }
+    }
+    const itemsToPackage = isSupplementalMode
+      ? eligibleItems.filter((it) => !coveredOfferKeys.has(it.offer.batchOfferKey))
+      : eligibleItems
+
+    if (isSupplementalMode && itemsToPackage.length === 0) {
+      return existing!
+    }
+
+    const batchNumOffset = isSupplementalMode ? existingActiveBatches.length : 0
     const newBatches: WprResolutionBatchRecord[] = []
-    if (eligibleItems.length > 0) {
-      const chunks: Array<typeof eligibleItems> = []
-      for (let i = 0; i < eligibleItems.length; i += maxOffersPerBatch) {
-        chunks.push(eligibleItems.slice(i, i + maxOffersPerBatch))
+    if (itemsToPackage.length > 0) {
+      const chunks: Array<typeof itemsToPackage> = []
+      for (let i = 0; i < itemsToPackage.length; i += maxOffersPerBatch) {
+        chunks.push(itemsToPackage.slice(i, i + maxOffersPerBatch))
       }
 
-      const totalBatches = chunks.length
-      for (let idx = 0; idx < totalBatches; idx++) {
+      const totalBatches = batchNumOffset + chunks.length
+      for (let idx = 0; idx < chunks.length; idx++) {
         const chunk = chunks[idx]
-        const batchNumStr = String(idx + 1).padStart(2, '0')
+        const batchNumber = batchNumOffset + idx + 1
+        const batchNumStr = String(batchNumber).padStart(2, '0')
         const resBatchId =
           nextVersion === 1
             ? `${batchId}_wpr_b${batchNumStr}`
             : `${batchId}_wpr_v${nextVersion}_b${batchNumStr}`
-        const resDir = path.join(this.getWprDir(batchDir), 'batches', resBatchId)
+        let uniqueResBatchId = resBatchId
+        if (existing?.batches.some((b) => b.resBatchId === uniqueResBatchId)) {
+          let seq = existing.batches.length + idx + 1
+          while (existing.batches.some((b) => b.resBatchId === `${batchId}_wpr_sup_${String(seq).padStart(2, '0')}`)) {
+            seq++
+          }
+          uniqueResBatchId = `${batchId}_wpr_sup_${String(seq).padStart(2, '0')}`
+        }
+        const resDir = path.join(this.getWprDir(batchDir), 'batches', uniqueResBatchId)
         fs.mkdirSync(resDir, { recursive: true })
 
         const expectedOfferIds: string[] = []
@@ -843,7 +926,7 @@ export class WprBatchExportService {
         const sourceLeafletsList = Array.from(leafletCounts.values())
         const manifestObj: WprInputManifest = {
           schema_version: WPR_INPUT_SCHEMA_VERSION,
-          batch_id: resBatchId,
+          batch_id: uniqueResBatchId,
           extraction_session_id: idMap.extractionSessionId,
           batch_version: nextVersion,
           generated_at: nowIso,
@@ -880,7 +963,7 @@ export class WprBatchExportService {
         ])
 
         const inputArchiveSha = sha256Hex(zipBuf)
-        const zipFileName = `${resBatchId}.zip`
+        const zipFileName = `${uniqueResBatchId}.zip`
         const zipPath = path.join(resDir, zipFileName)
         fs.writeFileSync(zipPath, zipBuf)
 
@@ -895,7 +978,7 @@ export class WprBatchExportService {
                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'exported')
                ON CONFLICT (batch_id) DO NOTHING`,
               [
-                resBatchId,
+                uniqueResBatchId,
                 idMap.extractionSessionId,
                 nextVersion,
                 WPR_INPUT_SCHEMA_VERSION,
@@ -925,7 +1008,7 @@ export class WprBatchExportService {
                      updated_at = now()
                  WHERE batch_id = $1`,
                 [
-                  resBatchId,
+                  uniqueResBatchId,
                   catalogSourceMode,
                   catalogProductCount,
                   catalogBrandCount,
@@ -939,10 +1022,10 @@ export class WprBatchExportService {
         }
 
         newBatches.push({
-          resBatchId,
+          resBatchId: uniqueResBatchId,
           extractionSessionId: idMap.extractionSessionId,
           parentBatchId: batchId,
-          batchIndex: idx + 1,
+          batchIndex: batchNumber,
           totalBatches,
           batchVersion: nextVersion,
           zipFileName,
@@ -972,6 +1055,7 @@ export class WprBatchExportService {
       }
     }
 
+    const mergedBatches = [...existingSupersededBatches, ...existingActiveBatches, ...newBatches]
     const eligibleOfferIds = eligibleItems.map((i) => i.offerUniqueId)
     const nextState: WprResolutionSessionState = {
       schemaVersion: 'wifran.wpr_session/2.0',
@@ -991,7 +1075,7 @@ export class WprBatchExportService {
       totalExtractedOffers: offers.length,
       totalEligibleOffers: eligibleItems.length,
       excludedOffers,
-      batches: [...priorSuperseded, ...newBatches],
+      batches: mergedBatches,
       imports: existing?.imports || [],
       reconciliation: null,
       completenessGate: computeWprSessionCompletenessGate({
@@ -999,7 +1083,7 @@ export class WprBatchExportService {
         totalEligibleOffers: eligibleItems.length,
         excludedOffers,
         eligibleOfferIds,
-        batches: [...priorSuperseded, ...newBatches],
+        batches: mergedBatches,
         reconciliation: null
       })
     }

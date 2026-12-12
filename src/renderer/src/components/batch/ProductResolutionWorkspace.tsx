@@ -9,6 +9,12 @@ export interface ProductResolutionWorkspaceProps {
   targetDatabaseContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
   externalSession?: WprResolutionSessionState | null
   hasLegacyManifest?: boolean
+  canGenerateExport?: boolean
+  canExportSupplemental?: boolean
+  unexportedOffersCount?: number
+  exportBlockedReason?: string | null
+  canContinueToStep4?: boolean
+  step4BlockedReason?: string | null
   onSessionUpdated?: (session: WprResolutionSessionState | null) => void
   onManifestUpdated?: (manifest: MatchingRunManifest | null) => void
   onBatchUpdated?: () => Promise<void> | void
@@ -37,6 +43,12 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
   targetDatabaseContext,
   externalSession,
   hasLegacyManifest = false,
+  canGenerateExport = true,
+  canExportSupplemental = false,
+  unexportedOffersCount = 0,
+  exportBlockedReason = null,
+  canContinueToStep4,
+  step4BlockedReason = null,
   onSessionUpdated,
   onManifestUpdated,
   onBatchUpdated,
@@ -55,7 +67,6 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
   const [actionBanner, setActionBanner] = useState<string | null>(null)
   const [importResults, setImportResults] = useState<ImportFeedbackItem[]>([])
   const fileInputRef = useRef<HTMLInputElement | null>(null)
-  const autoExportAttemptedForBatchRef = useRef<string | null>(null)
 
   const api = window.wifranExtractor?.productResolution
 
@@ -83,29 +94,6 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
         if (cancelled) return
         if (loaded) {
           syncSession(loaded)
-          return
-        }
-        if (
-          !hasLegacyManifest &&
-          offers.length > 0 &&
-          autoExportAttemptedForBatchRef.current !== batchId &&
-          api.exportBatches
-        ) {
-          autoExportAttemptedForBatchRef.current = batchId
-          setExporting(true)
-          try {
-            const exported = await api.exportBatches({
-              batchId,
-              regenerate: false,
-              excludeAlreadyPublished: true,
-              databaseContext: targetDatabaseContext
-            })
-            if (!cancelled) {
-              syncSession(exported)
-            }
-          } finally {
-            if (!cancelled) setExporting(false)
-          }
         }
       } catch (err: any) {
         if (!cancelled) {
@@ -143,8 +131,20 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
     }
   }, [api, batchId, targetDatabaseContext, syncSession, onManifestUpdated, onBatchUpdated])
 
-  const handleExport = async (regenerate = false, allowOfflineEmptyCatalog = false) => {
+  const handleExport = async (
+    regenerate = false,
+    allowOfflineEmptyCatalog = false,
+    supplemental = false
+  ) => {
     if (!api?.exportBatches) return
+    if (!canGenerateExport && !(supplemental && canExportSupplemental)) {
+      setError(
+        exportBlockedReason
+          ? `WPR export is blocked until extraction completes: ${exportBlockedReason}`
+          : 'WPR export is blocked until extraction completes.'
+      )
+      return
+    }
     setExporting(true)
     setError(null)
     setActionBanner(null)
@@ -152,6 +152,7 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
       const next = await api.exportBatches({
         batchId,
         regenerate,
+        supplemental,
         excludeAlreadyPublished: true,
         databaseContext: targetDatabaseContext,
         ...(allowOfflineEmptyCatalog ? { allowOfflineEmptyCatalog: true } : {})
@@ -159,7 +160,7 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
       syncSession(next)
       const activeCount = next.batches.filter((b) => b.status !== 'superseded').length
       setActionBanner(
-        `${allowOfflineEmptyCatalog ? 'Exported Isolated Offline Test ' : regenerate ? 'Regenerated' : 'Exported'}${activeCount} resolution batch ZIP(s) covering ${next.completenessGate.totalExportedOffers} eligible offers.`
+        `${allowOfflineEmptyCatalog ? 'Exported Isolated Offline Test ' : supplemental ? 'Exported Supplemental ' : regenerate ? 'Regenerated ' : 'Exported '}${activeCount} resolution batch ZIP(s) covering ${next.completenessGate.totalExportedOffers} eligible offers.`
       )
     } catch (err: any) {
       setError(err?.message || 'Failed to export Product Resolver v2.0 input ZIP(s).')
@@ -296,7 +297,7 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
   const uniqueLeafletsCount = useMemo(() => {
     const ids = new Set<string>()
     for (const b of activeBatches) {
-      for (const l of b.sourceLeaflets) {
+      for (const l of b.sourceLeaflets || []) {
         ids.add(`${l.batch_id}:${l.leaflet_id}`)
       }
     }
@@ -348,9 +349,22 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {canExportSupplemental && (
+            <button
+              type="button"
+              disabled={exporting || loadingSession || offers.length === 0}
+              onClick={() => void handleExport(false, false, true)}
+              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold rounded-lg"
+            >
+              {exporting
+                ? '⏳ Exporting Supplemental ZIP...'
+                : `📦 Export Supplemental WPR (${unexportedOffersCount} new)`}
+            </button>
+          )}
           <button
             type="button"
-            disabled={exporting || loadingSession || offers.length === 0}
+            disabled={exporting || loadingSession || offers.length === 0 || !canGenerateExport}
+            title={!canGenerateExport ? exportBlockedReason || 'WPR export locked until extraction completes' : undefined}
             onClick={() => void handleExport(false)}
             className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-semibold rounded-lg"
           >
@@ -364,10 +378,14 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
           {targetDatabaseContext === 'DEVELOPMENT_TEST' && (
             <button
               type="button"
-              disabled={exporting || loadingSession || offers.length === 0}
+              disabled={exporting || loadingSession || offers.length === 0 || !canGenerateExport}
+              title={
+                !canGenerateExport
+                  ? exportBlockedReason || 'WPR export locked until extraction completes'
+                  : 'DEV-only explicit isolated offline test export using synthetic/empty catalog (blocked from live publication)'
+              }
               onClick={() => void handleExport(true, true)}
               className="px-3 py-1.5 bg-rose-950 hover:bg-rose-900 disabled:opacity-40 text-rose-100 border border-rose-700 text-xs font-semibold rounded-lg"
-              title="DEV-only explicit isolated offline test export using synthetic/empty catalog (blocked from live publication)"
             >
               🧪 Isolated Offline Test Export
             </button>
@@ -377,10 +395,14 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
             <>
               <button
                 type="button"
-                disabled={exporting}
+                disabled={exporting || !canGenerateExport}
+                title={
+                  !canGenerateExport
+                    ? exportBlockedReason || 'WPR regeneration locked until extraction completes'
+                    : 'Explicitly creates a new versioned batch partition (e.g. after metadata/crop fixes)'
+                }
                 onClick={() => void handleExport(true)}
                 className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-amber-200 border border-amber-800/70 text-xs font-semibold rounded-lg"
-                title="Explicitly creates a new versioned batch partition (e.g. after metadata/crop fixes)"
               >
                 ↻ Regenerate New Version
               </button>
@@ -535,10 +557,10 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
                   <td className="p-2.5 text-slate-300">
                     {b.batchIndex}/{b.totalBatches} (v{b.batchVersion})
                   </td>
-                  <td className="p-2.5 text-slate-300">{b.sourceLeaflets.length}</td>
+                  <td className="p-2.5 text-slate-300">{(b.sourceLeaflets || []).length}</td>
                   <td className="p-2.5 font-semibold text-white">{b.offerCount}</td>
-                  <td className="p-2.5 font-mono text-[11px] text-slate-400" title={b.inputArchiveSha256}>
-                    {b.inputArchiveSha256.slice(0, 12)}…
+                  <td className="p-2.5 font-mono text-[11px] text-slate-400" title={b.inputArchiveSha256 || ''}>
+                    {(b.inputArchiveSha256 || '').slice(0, 12)}…
                   </td>
                   <td className="p-2.5">
                     <span
@@ -669,12 +691,20 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
       {/* Reconciliation Summary & Publication Gate Controls */}
       {session && gate && (
         <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-3 space-y-2.5">
+          {!canGenerateExport && (
+            <div className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-800/60 rounded p-2">
+              ⚠ WPR ZIP export/regeneration is locked until extraction completes cleanly
+              {exportBlockedReason ? `: ${exportBlockedReason}` : '.'}
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5">
               <div className="text-xs font-bold text-white">
-                {gate.canContinueToPublication
+                {gate.canContinueToPublication && (canContinueToStep4 ?? true)
                   ? '✅ All Product Resolution batches validated & reconciled'
-                  : '⛔ Publication Blocked Until All Resolution Batches Complete'}
+                  : gate.canContinueToPublication && canContinueToStep4 === false
+                    ? '⏳ Complete Wifran Offer Recovery (WOR) below before Step 4 Publication'
+                    : '⛔ Publication Blocked Until All Resolution Batches Complete'}
               </div>
               {session.reconciliation ? (
                 <div className="text-[11px] text-slate-300">
@@ -712,7 +742,8 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
               {onContinueToPublication && (
                 <button
                   type="button"
-                  disabled={!gate.canContinueToPublication}
+                  disabled={!gate.canContinueToPublication || canContinueToStep4 === false}
+                  title={canContinueToStep4 === false ? step4BlockedReason || 'Complete WOR before Step 4' : undefined}
                   onClick={onContinueToPublication}
                   className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold rounded-lg"
                 >
@@ -722,9 +753,11 @@ export const ProductResolutionWorkspace: React.FC<ProductResolutionWorkspaceProp
             </div>
           </div>
 
-          {!gate.canContinueToPublication && gate.blockingReasons.length > 0 && (
+          {((!gate.canContinueToPublication && gate.blockingReasons.length > 0) ||
+            (canContinueToStep4 === false && step4BlockedReason)) && (
             <div className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-800/60 rounded p-2">
-              Blocking reasons: {gate.blockingReasons.join(' | ')}
+              Blocking reasons:{' '}
+              {[...gate.blockingReasons, ...(canContinueToStep4 === false && step4BlockedReason ? [step4BlockedReason] : [])].join(' | ')}
             </div>
           )}
         </div>

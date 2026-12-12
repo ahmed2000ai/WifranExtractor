@@ -1,6 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, copyFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
-import { tmpdir } from 'os';
 import type {
   BatchExtractionCostSummary,
   GeminiBudgetCategory,
@@ -21,6 +20,7 @@ import {
 import type { BatchManifest } from '../../shared/types/batchExtraction';
 import { calculateGeminiCost, getModelPricing, type GeminiTokenUsageInput } from '../../shared/utils/geminiPricingAndCostEstimator';
 import { computeDocumentIdFromFingerprint } from '../../shared/utils/sourceIdentityAndDuplicateUtils';
+import { resolveOperationalRootDir, assertSafeOperationalWritePath } from '../config/operationalPaths';
 
 export { LEAFLET_AI_CAP_USD };
 
@@ -658,20 +658,32 @@ function round8(value: number): number {
   return Number(value.toFixed(8));
 }
 
+let ledgerAtomicWriteSeq = 0;
+
 function writeJsonAtomic(filePath: string, payload: unknown): void {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++ledgerAtomicWriteSeq}.tmp`;
   writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
-  try {
-    renameSync(tmpPath, filePath);
-  } catch {
-    copyFileSync(tmpPath, filePath);
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      unlinkSync(tmpPath);
-    } catch {
-      // ignore temp cleanup errors
+      renameSync(tmpPath, filePath);
+      return;
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (attempt < 3 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        const until = Date.now() + 20 * (attempt + 1);
+        while (Date.now() < until) { /* brief Windows rename retry */ }
+        continue;
+      }
+      break;
     }
+  }
+  copyFileSync(tmpPath, filePath);
+  try {
+    unlinkSync(tmpPath);
+  } catch {
+    // ignore temp cleanup errors
   }
 }
 
@@ -923,20 +935,20 @@ export class GeminiCostLedgerService {
     { reason: string; activatedAt: string; failedRequestIds?: string[] }
   >();
 
-  constructor(private readonly batchesBaseDir?: string) {}
+  constructor(private readonly batchesBaseDir?: string) {
+    if (batchesBaseDir) {
+      assertSafeOperationalWritePath(batchesBaseDir, 'cost-ledger-dir');
+    }
+  }
 
   public resolveLedgerPath(batchId: string, explicitLedgerPath?: string): string {
-    if (explicitLedgerPath) return explicitLedgerPath;
+    if (explicitLedgerPath) {
+      assertSafeOperationalWritePath(explicitLedgerPath, 'cost-ledger-file');
+      return explicitLedgerPath;
+    }
     const base =
       this.batchesBaseDir ||
-      (process.env.VITEST === 'true'
-        ? join(tmpdir(), `wifran-vitest-${process.pid}`, 'batches')
-        : join(
-            process.cwd(),
-            process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
-              ? 'workspaces_uat/batches'
-              : 'Extracts/batches'
-          ));
+      resolveOperationalRootDir('batches');
     return join(base, batchId, 'gemini-cost-ledger.json');
   }
 
@@ -1073,6 +1085,9 @@ export class GeminiCostLedgerService {
               : {}),
             ...(Array.isArray(parsed.budgetAdjustments)
               ? { budgetAdjustments: parsed.budgetAdjustments }
+              : {}),
+            ...(typeof (parsed as any).releasedReservationsUsd === 'number'
+              ? { releasedReservationsUsd: (parsed as any).releasedReservationsUsd }
               : {}),
             entries: parsed.entries
           };
@@ -1638,6 +1653,22 @@ export class GeminiCostLedgerService {
    * across restarts, batch splits, re-imports, page changes, and provider changes.
    * Deduplicates physical requests and never double-counts reservations vs settled entries.
    */
+  private resolveEffectiveCapUsd(ledger: PersistedGeminiCostLedgerFile): number {
+    const explicitCap = Number((ledger as any)?.authorizedCapUsd);
+    if (Number.isFinite(explicitCap) && explicitCap > 0) {
+      return explicitCap;
+    }
+    if (
+      Array.isArray(ledger.entries) &&
+      ledger.entries.length > 0 &&
+      typeof ledger.lastCapStopReason === 'string' &&
+      ledger.lastCapStopReason.includes('$2.50')
+    ) {
+      return 2.5;
+    }
+    return LEAFLET_AI_CAP_USD;
+  }
+
   public getLeafletBudgetStatus(params: {
     batchId: string;
     leafletId?: string | null;
@@ -1714,11 +1745,18 @@ export class GeminiCostLedgerService {
     }
 
     let measuredUsd = 0;
+    let measuredSuccessfulUsd = 0;
+    let measuredFailedUsd = 0;
     let uncertainExposureUsd = 0;
     for (const e of physicalEntries) {
       if (e.cacheHit) continue;
       if (typeof e.measuredCostUsd === 'number') {
         measuredUsd += e.measuredCostUsd;
+        if (e.outcome === 'success' || e.outcome === 'truncated_max_tokens') {
+          measuredSuccessfulUsd += e.measuredCostUsd;
+        } else {
+          measuredFailedUsd += e.measuredCostUsd;
+        }
       } else if (e.usageStatus === 'unavailable_unknown' || e.measuredCostUsd == null) {
         uncertainExposureUsd += estimateUncertainEntryExposureUsd(e);
       }
@@ -1730,17 +1768,24 @@ export class GeminiCostLedgerService {
     }
 
     measuredUsd = round8(measuredUsd);
+    measuredSuccessfulUsd = round8(measuredSuccessfulUsd);
+    measuredFailedUsd = round8(measuredFailedUsd);
+    const releasedReservationsUsd = round8(Number((ledger as any).releasedReservationsUsd || 0));
     uncertainExposureUsd = round8(uncertainExposureUsd);
     reservedUsd = round8(reservedUsd);
+    const effectiveCapUsd = this.resolveEffectiveCapUsd(ledger);
     const totalExposureUsd = round8(measuredUsd + reservedUsd + uncertainExposureUsd);
-    const remainingUsd = ledgerIntegrityValid ? Math.max(0, round8(LEAFLET_AI_CAP_USD - totalExposureUsd)) : 0;
+    const remainingUsd = ledgerIntegrityValid ? Math.max(0, round8(effectiveCapUsd - totalExposureUsd)) : 0;
 
     return {
       leafletId: params.leafletId ?? null,
       documentId: resolved.documentId,
       fileFingerprint: resolved.fileFingerprint,
-      capUsd: LEAFLET_AI_CAP_USD,
+      capUsd: effectiveCapUsd,
       measuredUsd,
+      measuredSuccessfulUsd,
+      measuredFailedUsd,
+      releasedReservationsUsd,
       reservedUsd,
       uncertainExposureUsd,
       totalExposureUsd,
@@ -1803,7 +1848,7 @@ export class GeminiCostLedgerService {
 
     if (est > status.remainingUsd + 1e-9 || status.exhausted) {
       const targetLabel = params.leafletId || status.documentId || 'leaflet';
-      const reason = `LEAFLET_AI_CAP_EXCEEDED: Per-leaflet AI spending limit ($${LEAFLET_AI_CAP_USD.toFixed(2)}) reached for ${targetLabel} (measured $${status.measuredUsd.toFixed(4)}, reserved/uncertain $${(status.reservedUsd + status.uncertainExposureUsd).toFixed(4)}, remaining $${status.remainingUsd.toFixed(4)}, est $${est.toFixed(4)} for ${params.operationName}).`;
+      const reason = `LEAFLET_AI_CAP_EXCEEDED: Per-leaflet AI spending limit ($${status.capUsd.toFixed(2)}) reached for ${targetLabel} (measured $${status.measuredUsd.toFixed(4)}, reserved/uncertain $${(status.reservedUsd + status.uncertainExposureUsd).toFixed(4)}, remaining $${status.remainingUsd.toFixed(4)}, est $${est.toFixed(4)} for ${params.operationName}).`;
       const ledger = this.loadLedger(params.batchId, params.explicitLedgerPath);
       ledger.overallPreventedRequestsCount = (ledger.overallPreventedRequestsCount ?? 0) + 1;
       ledger.lastCapStopReason = reason;
@@ -2037,8 +2082,11 @@ export class GeminiCostLedgerService {
     const ledger = this.loadLedger(batchId, explicitLedgerPath);
     if (ledger.ledgerIntegrityValid === false) return;
     const prevLen = (ledger.pendingReservations || []).length;
+    const removedRes = (ledger.pendingReservations || []).filter((r) => validIds.has(r.reservationId));
     ledger.pendingReservations = (ledger.pendingReservations || []).filter((r) => !validIds.has(r.reservationId));
     if (ledger.pendingReservations.length !== prevLen) {
+      const releasedDelta = removedRes.reduce((s, r) => s + (r.estimatedCostUsd || 0), 0);
+      (ledger as any).releasedReservationsUsd = round8(Number((ledger as any).releasedReservationsUsd || 0) + releasedDelta);
       ledger.updatedAt = new Date().toISOString();
       writeJsonAtomic(this.resolveLedgerPath(batchId, explicitLedgerPath), ledger);
     }
@@ -2278,8 +2326,11 @@ export class GeminiCostLedgerService {
     const ledger = this.loadLedger(batchId, explicitLedgerPath);
     if (ledger.ledgerIntegrityValid === false) return;
     const prevLen = (ledger.pendingReservations || []).length;
+    const removedRes = (ledger.pendingReservations || []).filter((r) => r.reservationId === reservationId);
     ledger.pendingReservations = (ledger.pendingReservations || []).filter((r) => r.reservationId !== reservationId);
     if (ledger.pendingReservations.length !== prevLen) {
+      const releasedDelta = removedRes.reduce((s, r) => s + (r.estimatedCostUsd || 0), 0);
+      (ledger as any).releasedReservationsUsd = round8(Number((ledger as any).releasedReservationsUsd || 0) + releasedDelta);
       ledger.updatedAt = new Date().toISOString();
       writeJsonAtomic(this.resolveLedgerPath(batchId, explicitLedgerPath), ledger);
     }
@@ -3341,7 +3392,7 @@ export class GeminiCostLedgerService {
         explicitLedgerPath: params.explicitLedgerPath,
         manifestMap: manifestMetaMap
       });
-      l.capUsd = LEAFLET_AI_CAP_USD;
+      l.capUsd = st.capUsd;
       l.documentId = st.documentId;
       l.fileFingerprint = st.fileFingerprint;
       l.reservedUsd = st.reservedUsd;
@@ -3352,12 +3403,16 @@ export class GeminiCostLedgerService {
       return st;
     });
 
+    const effectiveBatchCapUsd =
+      perLeafletBudgets[0]?.capUsd ??
+      this.resolveEffectiveCapUsd(this.loadLedger(params.batchId, params.explicitLedgerPath));
+
     return {
       schemaVersion: 'wifran.gemini_cost_summary/1.0',
       batchId: params.batchId,
       latestRunId,
       totalMeasuredCostUsd,
-      leafletCapUsd: LEAFLET_AI_CAP_USD,
+      leafletCapUsd: effectiveBatchCapUsd,
       perLeafletBudgets,
       categoryBreakdown,
       failedAndRetriedInformational: {

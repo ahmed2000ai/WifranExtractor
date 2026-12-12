@@ -1628,16 +1628,7 @@ function OfferCard({
             </button>
           </div>
 
-          {item.productThumbLocalPath && item.selectedImageSource !== 'product_thumb' && (
-            <button
-              className="btn btn-secondary"
-              style={{ fontSize: '0.68rem', padding: '4px', width: '100%' }}
-              onClick={() => onImageSwap('product_thumb')}
-              title="Use local product thumbnail crop"
-            >
-              📦 Use Local Thumbnail
-            </button>
-          )}
+          {/* Product-only crop swap removed under FO-07 */}
 
           {/* Quick Toggle Between Existing DB & Candidate (if both exist) */}
           {item.existingDbImageUrl && item.candidateImageLocalPath && !item.postCorrectionDbMatch && (

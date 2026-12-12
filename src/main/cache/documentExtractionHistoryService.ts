@@ -22,6 +22,7 @@ import {
   type BatchApiCostEstimate
 } from '../../shared/utils/geminiPricingAndCostEstimator'
 import type { ExtractionPipelineMode, LeafletMetadataScope } from '../../shared/types/batchExtraction'
+import { resolveOperationalRootDir, assertSafeOperationalWritePath } from '../config/operationalPaths'
 
 export interface IndexedPageArtifactRecord {
   documentId: string
@@ -138,13 +139,13 @@ export class DocumentExtractionHistoryService {
   constructor(options?: { baseDir?: string; indexFilePath?: string; autoBackfill?: boolean }) {
     this.autoBackfill = options?.autoBackfill ?? true
     if (options?.indexFilePath) {
+      assertSafeOperationalWritePath(options.indexFilePath, 'history-index')
       this.indexFilePath = options.indexFilePath
     } else {
-      const workspaceFolder =
-        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
-          ? 'workspaces_uat'
-          : 'Extracts'
-      const baseDir = options?.baseDir || path.join(process.cwd(), workspaceFolder)
+      if (options?.baseDir) {
+        assertSafeOperationalWritePath(options.baseDir, 'history-dir')
+      }
+      const baseDir = options?.baseDir || resolveOperationalRootDir('extracts')
       this.indexFilePath = path.join(baseDir, '.wifran-document-history.json')
     }
   }

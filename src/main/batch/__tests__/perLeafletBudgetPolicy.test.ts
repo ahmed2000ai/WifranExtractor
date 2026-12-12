@@ -113,8 +113,8 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     }
   })
 
-  it('1. Enforces single LEAFLET_AI_CAP_USD = $2.50 across ALL AI stages and ignores obsolete $0.10 / $0.50 / overall caps', () => {
-    expect(LEAFLET_AI_CAP_USD).toBe(2.5)
+  it('1. Enforces single LEAFLET_AI_CAP_USD = $4.85 across ALL AI stages and ignores obsolete $0.10 / $0.50 / overall caps', () => {
+    expect(LEAFLET_AI_CAP_USD).toBe(4.85)
     const ledgerSvc = new GeminiCostLedgerService(batchesDir)
     const batchId = 'batch-single-pool'
 
@@ -155,9 +155,9 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     ])
 
     const status = ledgerSvc.getLeafletBudgetStatus({ batchId, leafletId: 'l1' })
-    expect(status.capUsd).toBe(2.5)
+    expect(status.capUsd).toBe(LEAFLET_AI_CAP_USD)
     expect(status.measuredUsd).toBeCloseTo(2.25, 6)
-    expect(status.remainingUsd).toBeCloseTo(0.25, 6)
+    expect(status.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD - 2.25, 6)
     expect(status.exhausted).toBe(false)
 
     // Obsolete overallCapUsd=0.50 / $0.10 aux / $0.50 matching DO NOT block an affordable $0.20 request
@@ -171,12 +171,12 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     })
     expect(auxRes.allowed).toBe(true)
 
-    // Exceeding the true $0.05 remaining under $2.50 blocks cleanly
+    // Exceeding the remaining allowance under LEAFLET_AI_CAP_USD blocks cleanly
     const blockedRes = ledgerSvc.reserveLeafletBudget({
       batchId,
       leafletId: 'l1',
-      estimatedCostUsd: 0.10,
-      operationName: 'over_250_pool'
+      estimatedCostUsd: Number((LEAFLET_AI_CAP_USD - 2.40).toFixed(2)),
+      operationName: 'over_cap_pool'
     })
     expect(blockedRes.allowed).toBe(false)
     expect(blockedRes.blockedBy).toBe('leaflet_cap')
@@ -203,7 +203,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
         requestId: 'l1_exhaust',
         batchId,
         leafletId: 'leaflet-001',
-        measuredCostUsd: 2.5
+        measuredCostUsd: LEAFLET_AI_CAP_USD
       })
     )
 
@@ -212,7 +212,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     expect(l1.exhausted).toBe(true)
     expect(l1.remainingUsd).toBe(0)
     expect(l2.exhausted).toBe(false)
-    expect(l2.remainingUsd).toBeCloseTo(2.5, 6)
+    expect(l2.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD, 6)
 
     expect(
       ledgerSvc.reserveLeafletBudget({
@@ -294,19 +294,19 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
       fileFingerprint: shaPdfA
     })
     expect(statusAfterReimport.measuredUsd).toBeCloseTo(1.80, 6)
-    expect(statusAfterReimport.remainingUsd).toBeCloseTo(0.70, 6)
+    expect(statusAfterReimport.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD - 1.80, 6)
 
-    // Even trying to spend $0.80 under gemini_developer on the re-imported batch is blocked cleanly!
+    // Even trying to exceed remaining allowance on the re-imported batch is blocked cleanly!
     const overLimit = ledgerSvcRestarted.reserveLeafletBudget({
       batchId: 'batch-reimport-2',
       leafletId: 'leaflet-099',
       documentId: 'doc_other_wrapper',
       fileFingerprint: shaPdfA,
-      estimatedCostUsd: 0.80,
+      estimatedCostUsd: Number((LEAFLET_AI_CAP_USD - 1.70).toFixed(2)),
       operationName: 'reimport_gemini_dev_over'
     })
     expect(overLimit.allowed).toBe(false)
-    expect(overLimit.status?.remainingUsd).toBeCloseTo(0.70, 6)
+    expect(overLimit.status?.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD - 1.80, 6)
   })
 
   it('4. Allocates shared multi-leaflet matching costs proportionally by represented offer count and excludes unaffordable participants cleanly', async () => {
@@ -346,7 +346,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
           pageCount: 1,
           pagesProcessed: 1,
           offersCount: 1,
-          estimatedCostUsd: 2.50,
+          estimatedCostUsd: LEAFLET_AI_CAP_USD,
           status: 'completed',
           workspacePath: path.join(batchDir, 'ws-a'),
           metadata: { supermarketId: 'sm-1', supermarketName: 'Market A' }
@@ -376,7 +376,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
         totalPages: 2,
         pagesProcessed: 2,
         totalOffers: 3,
-        totalCostUsd: 2.50
+        totalCostUsd: LEAFLET_AI_CAP_USD
       }
     }
     fs.writeFileSync(path.join(batchDir, 'batch-manifest.json'), JSON.stringify(manifest, null, 2))
@@ -389,7 +389,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
         leafletId: 'leaflet-A',
         documentId: 'doc-A',
         fileFingerprint: 'fp-A',
-        measuredCostUsd: 2.50
+        measuredCostUsd: LEAFLET_AI_CAP_USD
       })
     )
 
@@ -500,21 +500,23 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     // Verify leaflet-A stayed at exact $2.50 (never overcharged) while leaflet-B paid its $0.015
     const afterA = ledgerSvc.getLeafletBudgetStatus({ batchId, leafletId: 'leaflet-A', documentId: 'doc-A', fileFingerprint: 'fp-A' })
     const afterB = ledgerSvc.getLeafletBudgetStatus({ batchId, leafletId: 'leaflet-B', documentId: 'doc-B', fileFingerprint: 'fp-B' })
-    expect(afterA.measuredUsd).toBeCloseTo(2.50, 6)
+    expect(afterA.measuredUsd).toBeCloseTo(LEAFLET_AI_CAP_USD, 6)
     expect(afterB.measuredUsd).toBeCloseTo(0.015, 6)
   })
 
-  it('5. Enforces strict atomic concurrency guard so parallel reservations cannot exceed $2.50', async () => {
+  it('5. Enforces strict atomic concurrency guard so parallel reservations cannot exceed LEAFLET_AI_CAP_USD', async () => {
     const ledgerSvc = new GeminiCostLedgerService(batchesDir)
     const batchId = 'batch-concurrent'
+    const stepUsd = 0.40
+    const expectedAllowed = Math.floor((LEAFLET_AI_CAP_USD + 1e-9) / stepUsd)
 
     const attempts = await Promise.all(
-      Array.from({ length: 10 }, (_, idx) =>
+      Array.from({ length: expectedAllowed + 4 }, (_, idx) =>
         Promise.resolve().then(() =>
           ledgerSvc.reserveLeafletBudget({
             batchId,
             leafletId: 'l1',
-            estimatedCostUsd: 0.40,
+            estimatedCostUsd: stepUsd,
             operationName: `concurrent_${idx}`
           })
         )
@@ -522,11 +524,10 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     )
 
     const allowedCount = attempts.filter((a) => a.allowed).length
-    // 6 * $0.40 = $2.40 <= $2.50; 7th ($2.80) MUST fail!
-    expect(allowedCount).toBe(6)
+    expect(allowedCount).toBe(expectedAllowed)
     const st = ledgerSvc.getLeafletBudgetStatus({ batchId, leafletId: 'l1' })
-    expect(st.reservedUsd).toBeCloseTo(2.40, 6)
-    expect(st.remainingUsd).toBeCloseTo(0.10, 6)
+    expect(st.reservedUsd).toBeCloseTo(expectedAllowed * stepUsd, 6)
+    expect(st.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD - expectedAllowed * stepUsd, 6)
   })
 
   it('6. Allows zero-cost deterministic recovery & review on a leaflet exhausted at $2.50', async () => {
@@ -579,7 +580,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
           pageCount: 1,
           pagesProcessed: 1,
           offersCount: 1,
-          estimatedCostUsd: 2.50,
+          estimatedCostUsd: LEAFLET_AI_CAP_USD,
           status: 'completed',
           workspacePath: wsDir,
           metadata: {
@@ -599,7 +600,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
         totalPages: 1,
         pagesProcessed: 1,
         totalOffers: 1,
-        totalCostUsd: 2.50
+        totalCostUsd: LEAFLET_AI_CAP_USD
       }
     })
 
@@ -610,7 +611,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
         batchId,
         leafletId: 'leaflet-001',
         fileFingerprint: 'fp-exhausted',
-        measuredCostUsd: 2.50
+        measuredCostUsd: LEAFLET_AI_CAP_USD
       })
     )
 
@@ -910,7 +911,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     expect(reimportStatus.reservedUsd).toBeCloseTo(0.25, 6)
     expect(reimportStatus.uncertainExposureUsd).toBeCloseTo(0.20, 6)
     expect(reimportStatus.totalExposureUsd).toBeCloseTo(1.30, 6)
-    expect(reimportStatus.remainingUsd).toBeCloseTo(1.20, 6)
+    expect(reimportStatus.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD - 1.30, 6)
 
     // 4) DEV workspace with its own batchesBaseDir stays completely isolated
     const devLedgerSvc = new GeminiCostLedgerService(devBatchesDir)
@@ -920,7 +921,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
       fileFingerprint: sharedFp
     })
     expect(devStatus.measuredUsd).toBe(0)
-    expect(devStatus.remainingUsd).toBeCloseTo(2.50, 6)
+    expect(devStatus.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD, 6)
   })
 
   it('9. Discovers un-migrated historical batch expenditure automatically when an old PDF is reimported (even if an index already exists for other batches)', () => {
@@ -1001,7 +1002,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     })
     expect(status.ledgerIntegrityValid).toBe(true)
     expect(status.measuredUsd).toBeCloseTo(1.40, 6)
-    expect(status.remainingUsd).toBeCloseTo(1.10, 6)
+    expect(status.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD - 1.40, 6)
   })
 
   it('10. Reconstructs corrupted document spending index deterministically from historical ledgers, and fails closed if reconstruction or sync fails', () => {
@@ -1043,7 +1044,7 @@ describe('WIFRAN — Simplified Per-Leaflet $2.50 AI Spending Policy', () => {
     })
     expect(recoveredStatus.ledgerIntegrityValid).toBe(true)
     expect(recoveredStatus.measuredUsd).toBeCloseTo(0.90, 6)
-    expect(recoveredStatus.remainingUsd).toBeCloseTo(1.60, 6)
+    expect(recoveredStatus.remainingUsd).toBeCloseTo(LEAFLET_AI_CAP_USD - 0.90, 6)
 
     // Case B: Index corrupted AND a batch ledger is corrupted -> blocks paid operations fail-closed!
     fs.writeFileSync(idxPath, '{corrupted_json', 'utf8')

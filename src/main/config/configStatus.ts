@@ -2,6 +2,7 @@ import { loadEnvConfig } from './env'
 import { SafeConfigStatus, ConfigKeyStatus } from '../../shared/types/config'
 import { DatabaseEnvironmentStatus } from '../../shared/types/app'
 import { resolveDatabaseConfig, PRODUCTION_PROJECT_REF } from '../db/databaseEnvironmentResolver'
+import { isVertexAiConfigured } from '../ocr/geminiClient'
 
 function isValidUrl(urlStr: string): boolean {
   if (!urlStr) return false
@@ -75,13 +76,9 @@ export function getSafeConfigStatus(): SafeConfigStatus {
 
   if (!effectiveSupabase.anonKey) warnings.push('SUPABASE_ANON_KEY is missing (optional)')
 
-  const hasGeminiDevKey = Boolean(
-    process.env.GEMINI_DEVELOPER_API_KEY ||
-    process.env.GEMINI_API_KEY ||
-    config.gemini?.apiKey
-  );
-  if (!hasGeminiDevKey && !config.mistral.apiKey) {
-    errors.push('GEMINI_DEVELOPER_API_KEY or GEMINI_API_KEY is missing');
+  const hasVertex = isVertexAiConfigured();
+  if (!hasVertex && !config.mistral.apiKey) {
+    errors.push('VERTEX_AI_NOT_CONFIGURED: Configure GCP_PROJECT_ID and GOOGLE_APPLICATION_CREDENTIALS');
   }
 
   // Check numeric ranges
@@ -111,9 +108,9 @@ export function getSafeConfigStatus(): SafeConfigStatus {
       storageBucket: checkKey(effectiveSupabase.storageBucket, true)
     },
     mistral: {
-      apiKey: checkKey(config.gemini.apiKey || config.mistral.apiKey, true),
+      apiKey: checkKey(hasVertex ? (config.gemini.gcpProjectId || process.env.GCP_PROJECT_ID || 'vertex-ai') : config.mistral.apiKey, true),
       ocrModel: checkKey(config.gemini.model || config.mistral.ocrModel, true),
-      ocrEndpoint: checkKey(config.gemini.apiKey ? 'https://generativelanguage.googleapis.com' : config.mistral.ocrEndpoint, true)
+      ocrEndpoint: checkKey(hasVertex ? 'https://aiplatform.googleapis.com' : config.mistral.ocrEndpoint, true)
     },
     ocr: {
       chunkSize: config.ocr.chunkSize,

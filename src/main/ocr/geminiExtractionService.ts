@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 import { readFileSync } from 'fs';
-import { getGeminiClient, isGeminiConfigured } from './geminiClient';
+import { getVertexAiClient, isGeminiConfigured } from './geminiClient';
 import {
   buildRev1PageExtractionSystemPrompt,
   buildRev1DiagnosticRetryPrompt
@@ -204,7 +204,7 @@ export class GeminiExtractionService {
 
     if (!isGeminiConfigured() && !this.customClient && !options.mockResponse) {
       throw new Error(
-        'GEMINI_NOT_CONFIGURED: Please configure GOOGLE_APPLICATION_CREDENTIALS and GCP_PROJECT_ID (or GEMINI_API_KEY) in your .env.local file to run live extractions.'
+        'VERTEX_AI_NOT_CONFIGURED: Please configure GOOGLE_APPLICATION_CREDENTIALS and GCP_PROJECT_ID in your .env.local file to run live extractions.'
       );
     }
 
@@ -259,15 +259,11 @@ export class GeminiExtractionService {
     const thinkingConfig = { thinkingLevel };
     const imageSettings = { format: 'jpeg' as const, quality: 92 };
 
-    const client = this.customClient || (isGeminiConfigured() ? getGeminiClient() : null);
-    const isVertex = client ? Boolean((client as any).vertexai) : true;
-    const backendContext = isVertex
-      ? {
-          backend: 'vertex_ai',
-          projectId: process.env.GOOGLE_CLOUD_PROJECT || process.env.GCP_PROJECT_ID || 'default-project',
-          location: process.env.GOOGLE_CLOUD_LOCATION || 'global'
-        }
-      : { backend: 'gemini_developer_api' };
+    const backendContext = {
+      backend: 'vertex_ai',
+      projectId: process.env.GOOGLE_CLOUD_PROJECT || process.env.GCP_PROJECT_ID || 'default-project',
+      location: process.env.GOOGLE_CLOUD_LOCATION || 'global'
+    };
 
     // 3. Compute deterministic local cache fingerprint
     const { fingerprint, fingerprintHash } = this.cacheService.computeFingerprint({
@@ -398,7 +394,7 @@ export class GeminiExtractionService {
         allowLiveCreation: false // Safe offline posture in OPT-004B
       });
 
-      const activeClient = client || getGeminiClient();
+      const activeClient = this.customClient || getVertexAiClient();
 
       // Configure timeout: Flex queue timeout is 10-15 minutes; Standard is 2 minutes
       const flexTimeout =

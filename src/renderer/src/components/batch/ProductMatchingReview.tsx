@@ -14,8 +14,11 @@ import {
   buildCrossRetailerGroups,
   type CrossRetailerProductGroup
 } from '../../../../shared/utils/crossRetailerGrouping'
-import type { UnifiedBatchOffer } from '../../../../shared/types/batchExtraction'
+import type { BatchManifest, UnifiedBatchOffer } from '../../../../shared/types/batchExtraction'
 import type { BatchExtractionCostSummary } from '../../../../shared/types/costAccounting'
+import type { WorRecoveryOverlayState, WorRecoverySessionState } from '../../../../shared/types/offerRecoveryV1'
+import type { WprResolutionSessionState } from '../../../../shared/types/productResolutionV2'
+import { computeBatchWorkflowState } from '../../../../shared/utils/batchWorkflowState'
 import { BatchWorkflowStepper } from './BatchWorkflowStepper'
 import { AuthoritativeBatchSummary } from './AuthoritativeBatchSummary'
 import { ExtractionCostSummaryCard } from './ExtractionCostSummaryCard'
@@ -124,6 +127,10 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
   onAutoPublishConsumed
 }) => {
   const [manifest, setManifest] = useState<MatchingRunManifest | null>(null)
+  const [batchManifest, setBatchManifest] = useState<BatchManifest | null>(null)
+  const [wprSession, setWprSession] = useState<WprResolutionSessionState | null>(null)
+  const [worSession, setWorSession] = useState<WorRecoverySessionState | null>(null)
+  const [worOverlay, setWorOverlay] = useState<WorRecoveryOverlayState | null>(null)
   const [batchCostSummary, setBatchCostSummary] = useState<BatchExtractionCostSummary | null>(
     propCostSummary ?? null
   )
@@ -264,12 +271,20 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     const loadData = async () => {
       setIsLoading(true)
       try {
-        const [currentManifest, currentBatchSummary] = await Promise.all([
+        const [currentManifest, currentBatchSummary, bManifest, wSess, rSess, rOv] = await Promise.all([
           window.wifranExtractor.matching.getStatus(batchId),
-          window.wifranExtractor.batch?.getSummary?.(batchId).catch(() => null) ?? Promise.resolve(null)
+          window.wifranExtractor.batch?.getSummary?.(batchId).catch(() => null) ?? Promise.resolve(null),
+          window.wifranExtractor.batch?.getManifest?.(batchId).catch(() => null) ?? Promise.resolve(null),
+          window.wifranExtractor.productResolution?.getSession?.(batchId).catch(() => null) ?? Promise.resolve(null),
+          window.wifranExtractor.offerRecovery?.getSession?.(batchId).catch(() => null) ?? Promise.resolve(null),
+          window.wifranExtractor.offerRecovery?.getOverlay?.(batchId).catch(() => null) ?? Promise.resolve(null)
         ])
         if (!unmounted) {
           setManifest(currentManifest)
+          setBatchManifest(bManifest)
+          setWprSession(wSess)
+          setWorSession(rSess)
+          setWorOverlay(rOv)
           if (currentBatchSummary) {
             if (currentBatchSummary.costSummary) setBatchCostSummary(currentBatchSummary.costSummary)
             setBatchStatus(currentBatchSummary.status)
@@ -574,12 +589,45 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     manifest && ((manifest as any).wprSessionId || manifest.model === 'product_resolver_v2.0')
   )
 
+  const publicationTriage = useMemo(
+    () =>
+      summarizeBatchReviewTriage({
+        offers,
+        manifest,
+        targetDatabaseContext: publishTarget
+      }),
+    [offers, manifest, publishTarget]
+  )
+
+  const workflowState = useMemo(
+    () =>
+      computeBatchWorkflowState({
+        batchManifest,
+        wprSession,
+        worSession,
+        worOverlay,
+        matchingManifest: manifest,
+        triageSummary: publicationTriage,
+        currentOffers: offers
+      }),
+    [batchManifest, wprSession, worSession, worOverlay, manifest, publicationTriage, offers]
+  )
+  const step4UpstreamBlocked = Boolean(
+    window.wifranExtractor?.productResolution && !workflowState.publication.canEnterStep4
+  )
+
   const runPreflightAndMaybePublish = async (opts?: {
     isStep3SingleAction?: boolean
     preflightOnlyView?: boolean
     targetContextOverride?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
     authorizedOfferKeysOverride?: string[]
   }) => {
+    if (step4UpstreamBlocked) {
+      setError(
+        `Publication blocked: upstream workflow stages incomplete (${workflowState.publication.blockingReasons.join(', ')}).`
+      )
+      return
+    }
     if (publishInFlightRef.current || isPreflightingPublish || isPublishing) return
     const targetCtx = opts?.targetContextOverride || publishTarget
     const scopedKeys = opts?.authorizedOfferKeysOverride || selectedReadyOfferKeys
@@ -961,16 +1009,6 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     )
   }
 
-  const publicationTriage = useMemo(
-    () =>
-      summarizeBatchReviewTriage({
-        offers,
-        manifest,
-        targetDatabaseContext: publishTarget
-      }),
-    [offers, manifest, publishTarget]
-  )
-
   const hasUnverifiedLeafletMetadata = offers.some((o) => !isOfferMetadataAccepted(o))
 
   const initialPreflightRequestedRef = useRef<boolean>(false)
@@ -1005,18 +1043,20 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
       return
     }
     lastAttemptedPreflightScopeRef.current = currentSelectionScopeFingerprint
+    if (step4UpstreamBlocked) return
     void runPreflightAndMaybePublish({
       isStep3SingleAction: !isWprSessionManifest,
       preflightOnlyView: isWprSessionManifest,
       targetContextOverride: autoPublishAuthorization.targetContext,
       authorizedOfferKeysOverride: scopedAuthorizedKeys
     })
-  }, [autoPublishAuthorization, isLoading, manifest, hasUnverifiedLeafletMetadata, eligibleReadyOffers])
+  }, [autoPublishAuthorization, isLoading, manifest, hasUnverifiedLeafletMetadata, eligibleReadyOffers, step4UpstreamBlocked])
 
   // Also run read-only preflight automatically when entering Step 4 directly via stepper,
   // and refresh read-only preflight automatically for WPR sessions whenever selection, approvals, or target DB change.
   useEffect(() => {
     if (
+      step4UpstreamBlocked ||
       autoPublishAuthorization ||
       isLoading ||
       !manifest ||
@@ -1058,7 +1098,8 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
     pendingPublishConfirmation,
     currentSelectionScopeFingerprint,
     publishTarget,
-    selectedReadyOfferKeys
+    selectedReadyOfferKeys,
+    step4UpstreamBlocked
   ])
 
   if (isLoading) {
@@ -1131,6 +1172,25 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
           </button>
         </div>
       </div>
+
+      {step4UpstreamBlocked && (
+        <div
+          data-testid="step4-upstream-blocked-banner"
+          className="p-3 bg-rose-950/60 border border-rose-700 rounded-lg text-rose-200 text-xs flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>
+            <strong>⛔ Step 4 Publication Blocked:</strong> Complete upstream WPR/WOR workflow stages before publishing (
+            {workflowState.publication.blockingReasons.join(', ')}).
+          </span>
+          <button
+            type="button"
+            onClick={onBack}
+            className="px-3 py-1 bg-rose-700 hover:bg-rose-600 text-white rounded text-[11px] font-semibold"
+          >
+            Return to Step 3
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="p-3 bg-rose-950/60 border border-rose-800 rounded-lg text-rose-200 text-xs">
@@ -1375,6 +1435,7 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                     type="button"
                     onClick={() => void handleInitiatePublish()}
                     disabled={
+                      step4UpstreamBlocked ||
                       isPreflightingPublish ||
                       isPublishing ||
                       hasUnverifiedLeafletMetadata ||
@@ -1425,7 +1486,8 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                   </button>
                 </div>
               </div>
-              <div className="max-h-36 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-1.5">
+              <div className="text-slate-400">Ctrl+F to find a title, page, or exact source offer ID in this list.</div>
+              <div data-wifran-find-scope="ready-subset" className="max-h-72 overflow-y-auto grid grid-cols-1 md:grid-cols-2 gap-1.5">
                 {eligibleReadyOffers.map((off) => {
                   const checked = !deselectedReadyOfferKeys[off.batchOfferKey]
                   return (
@@ -1443,8 +1505,10 @@ export const ProductMatchingReview: React.FC<ProductMatchingReviewProps> = ({
                           }))
                         }
                       />
-                      <span className="truncate text-slate-200">
-                        {off.titleEn || off.titleAr || off.sourceOfferId} ({off.promoPrice ?? 'N/A'} SAR)
+                      <span className="min-w-0 flex-1 text-slate-200 break-words">
+                        <span className="block">{off.titleEn || off.titleAr || off.sourceOfferId} ({off.promoPrice ?? 'N/A'} SAR)</span>
+                        {off.titleEn && off.titleAr && <span className="block text-slate-400" dir="rtl">{off.titleAr}</span>}
+                        <span className="block text-[10px] text-cyan-300">Page {off.sourcePage} · <span className="font-mono">{off.sourceOfferId}</span></span>
                       </span>
                     </label>
                   )

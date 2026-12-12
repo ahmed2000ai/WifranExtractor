@@ -622,8 +622,8 @@ ${serializedItems.join('\n')}`
     }
 
     const ai = getGeminiClient()
-    const isVertex = Boolean((ai as any).vertexai)
-    const apiProvider: 'vertex_ai' | 'gemini_developer' = isVertex ? 'vertex_ai' : 'gemini_developer'
+    const isVertex = true
+    const apiProvider: 'vertex_ai' = 'vertex_ai'
     const model = options?.model || process.env.GEMINI_MATCHING_MODEL || 'gemini-4-hydrogen'
 
     usageMeta.modelId = model

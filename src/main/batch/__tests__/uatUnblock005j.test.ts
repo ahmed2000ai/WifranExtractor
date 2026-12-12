@@ -749,6 +749,143 @@ describe('WIFRAN-EXTRACTOR-IDENTITY-005J-FIX — UAT Unblocking Regression Suite
     expect(grouped.unresolvedRows[0].proposal.batchOfferKey).toBe('k_danube_ambig');
   });
 
+  it('Selective publication source ID collisions respect the authorized subset', async () => {
+    const pubService = new CatalogPublicationService(new VerifiedMatchCacheService(tempRoot, 'development'));
+    const offer1 = makeBatchOffer({
+      batchOfferKey: 'k1',
+      leafletId: 'leaflet-001',
+      sourceOfferId: 'doc_aaa:p002:i001',
+      sourceFileFingerprint: 'aaa'.repeat(21) + 'a'
+    });
+    const duplicateOffer2 = makeBatchOffer({
+      batchOfferKey: 'k2',
+      leafletId: 'leaflet-002',
+      sourceOfferId: 'doc_aaa:p002:i001',
+      sourceFileFingerprint: 'aaa'.repeat(21) + 'a',
+      titleEn: 'Almarai Low Fat Milk 1L',
+      titleAr: 'حليب المراعي قليل الدسم 1 لتر',
+      variantOrFlavor: 'Low Fat',
+      promoPrice: 12.5
+    });
+
+    const prodMatchedManifest: MatchingRunManifest = {
+      schemaVersion: '1.0',
+      batchId: 'subset_collision_' + path.basename(tempRoot),
+      runId: 'r1',
+      createdAt: '2026-11-10T00:00:00Z',
+      updatedAt: '2026-11-10T00:00:00Z',
+      status: 'completed',
+      matchingDatabaseContext: 'PRODUCTION_UI',
+      model: 'gemini-3.8-flash',
+      thinkingLevel: 'MEDIUM',
+      executionMode: 'flex',
+      brandSummaries: {},
+      totals: {
+        totalExtractedOffers: 2,
+        uniqueIdentitiesCount: 1,
+        cacheMatchesCount: 0,
+        deterministicMatchesCount: 1,
+        geminiEvaluatedCount: 0,
+        proposedExistingCount: 1,
+        proposedTemporaryCount: 0,
+        unresolvedCount: 0,
+        validationWarningsCount: 0,
+        actualCostUsd: 0,
+        estimatedCostUsd: 0,
+        geminiRequestsCount: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0
+      },
+      proposals: {
+        k1: {
+          batchOfferKey: 'k1',
+          sourceOfferId: offer1.sourceOfferId,
+          sourcePage: 2,
+          leafletId: 'leaflet-001',
+          supermarketName: 'Panda',
+          decision: 'existing',
+          matchedProductId: '42',
+          matchedDatabaseContext: 'PRODUCTION_UI',
+          matchedProduct: {
+            id: '42',
+            nameEn: 'Almarai Fresh Milk 1L',
+            nameAr: 'حليب المراعي 1 لتر',
+            brand: 'Almarai',
+            variant: 'Full Fat',
+            sizeValue: 1,
+            sizeUnit: 'L',
+            packCount: 1
+          },
+          temporaryId: null,
+          confidence: 'high',
+          matchMethod: 'deterministic',
+          validationIssues: [],
+          operatorDecision: 'approved',
+          updatedAt: '2026-11-10T00:00:00Z'
+        }
+      },
+      temporaryProducts: {}
+    };
+
+    const createDb = vi.spyOn(dbResolver, 'createGuardedPgClient').mockImplementation(() => {
+      throw new Error('Unexpected database access in offline subset regression');
+    });
+    const firstProposal = { ...prodMatchedManifest.proposals.k1, matchedDatabaseContext: 'DEVELOPMENT_TEST' as const };
+    const manifest: MatchingRunManifest = {
+      ...prodMatchedManifest,
+      matchingDatabaseContext: 'DEVELOPMENT_TEST',
+      proposals: {
+        k1: firstProposal,
+        k2: {
+          ...firstProposal,
+          batchOfferKey: 'k2',
+          leafletId: duplicateOffer2.leafletId,
+          sourceOfferId: duplicateOffer2.sourceOfferId,
+          matchedProductId: '43',
+          matchedProduct: {
+            ...firstProposal.matchedProduct!,
+            id: '43',
+            nameEn: 'Almarai Low Fat Milk 1L',
+            nameAr: 'حليب المراعي قليل الدسم 1 لتر',
+            variant: 'Low Fat'
+          }
+        }
+      }
+    };
+    const common = {
+      manifest,
+      context: 'DEVELOPMENT_TEST' as const,
+      referenceDateIso: '2026-11-15',
+      runDatabaseReconciliation: false,
+      allowIsolatedTestDb: true,
+      attemptJournalPath: path.join(tempRoot, 'publication-attempts.json')
+    };
+    expect(computeStableSourceOfferId(offer1)).toBe(computeStableSourceOfferId(duplicateOffer2));
+    const hasCollision = (result: Awaited<ReturnType<CatalogPublicationService['assessPublicationPreflight']>>) =>
+      result.blockingReasons.some((r) => r.includes('DUPLICATE_SOURCE_OFFER_ID'));
+    for (const offers of [[offer1, duplicateOffer2], [duplicateOffer2, offer1]]) {
+      const full = await pubService.assessPublicationPreflight({ ...common, offers });
+      expect(hasCollision(full)).toBe(true);
+      expect(full.ready).toBe(false);
+      const both = await pubService.assessPublicationPreflight({ ...common, offers, selectedOfferKeys: ['k1', 'k2'] });
+      expect(hasCollision(both)).toBe(true);
+      expect(both.ready).toBe(false);
+      for (const key of ['k1', 'k2']) {
+        const single = await pubService.assessPublicationPreflight({ ...common, offers, selectedOfferKeys: [key] });
+        expect(hasCollision(single)).toBe(false);
+        expect(single.eligibleOfferKeys).toEqual([key]);
+        expect(single.deferredOfferKeys).toContain(key === 'k1' ? 'k2' : 'k1');
+        expect(single.ready).toBe(true);
+      }
+      const none = await pubService.assessPublicationPreflight({ ...common, offers, selectedOfferKeys: [] });
+      expect(hasCollision(none)).toBe(false);
+      expect(none.eligibleOfferKeys).toEqual([]);
+      expect(none.deferredOfferKeys).toEqual(expect.arrayContaining(['k1', 'k2']));
+    }
+    expect(createDb).not.toHaveBeenCalled();
+  });
+
   it('Req 9 & 10: preflight and publication block duplicate source_offer_id, cross-DB PROD->DEV IDs, and DEV numeric ID collisions', async () => {
     const pubService = new CatalogPublicationService(new VerifiedMatchCacheService(tempRoot, 'development'));
     const offer1 = makeBatchOffer({

@@ -877,7 +877,7 @@ export async function reconcileOffersAgainstDatabase(params: {
   const sourceIds = Array.from(new Set(params.candidates.map((c) => c.sourceOfferId).filter(Boolean)))
   const existingBySourceRes = await params.client.query<Record<string, any>>(
     `SELECT o.*,
-            ${!hasOfferProdId && useAssocJoin ? 'opa_pri.product_id AS primary_assoc_product_id,' : ''}
+            ${!hasOfferProdId && useAssocJoin ? 'opa_pri.product_id, opa_pri.product_id AS primary_assoc_product_id,' : ''}
             ${effSupermarketExpr} AS supermarket_id,
             ${effScopeExpr} AS location_scope,
             ${effCityExpr} AS city_id,
@@ -951,15 +951,54 @@ export async function reconcileOffersAgainstDatabase(params: {
         )
       : { rows: [] }
 
-  // Aggregate candidate pool of existing published rows
+  // Aggregate candidate pool of existing published rows & index by (supermarket, docScope, page)
+  // so pairwise matching only evaluates physically plausible rows while preserving exact pool order.
+  const extractDocScopeKey = (docId?: string | null, sourceId?: string | null): string | null => {
+    const m = (sourceId || '').match(/^([^:]+):p\d+:/)
+    if (m) return m[1]
+    return docId || null
+  }
+  const extractPageNumKey = (page?: number | null, sourceId?: string | null): number | null => {
+    const m = (sourceId || '').match(/:p(\d+):/)
+    if (m) return Number(m[1])
+    return page != null ? Number(page) : null
+  }
+
   const candidatePool: Record<string, any>[] = []
   const seenExistingIds = new Set<string>()
+  const poolIndex = new Map<string, Map<string, Map<string, number[]>>>()
+
+  const addToPoolIndex = (rowIdx: number, row: Record<string, any>) => {
+    const supKey = row.supermarket_id ? String(row.supermarket_id) : '*'
+    const docKey = extractDocScopeKey(row.source_document_id, row.source_offer_id) || '*'
+    const pageNum = extractPageNumKey(row.source_page_number, row.source_offer_id)
+    const pageKey = pageNum !== null ? String(pageNum) : '*'
+
+    let docMap = poolIndex.get(supKey)
+    if (!docMap) {
+      docMap = new Map()
+      poolIndex.set(supKey, docMap)
+    }
+    let pageMap = docMap.get(docKey)
+    if (!pageMap) {
+      pageMap = new Map()
+      docMap.set(docKey, pageMap)
+    }
+    let list = pageMap.get(pageKey)
+    if (!list) {
+      list = []
+      pageMap.set(pageKey, list)
+    }
+    list.push(rowIdx)
+  }
 
   const addRowToPool = (row: Record<string, any>) => {
     const idStr = String(row.id || row.source_offer_id)
     if (!seenExistingIds.has(idStr)) {
       seenExistingIds.add(idStr)
+      const rowIdx = candidatePool.length
       candidatePool.push(row)
+      addToPoolIndex(rowIdx, row)
     }
   }
 
@@ -968,6 +1007,34 @@ export async function reconcileOffersAgainstDatabase(params: {
   }
   for (const row of secondaryRes.rows) {
     addRowToPool(row)
+  }
+
+  const collectMatchingPoolIndices = (cand: CandidateOfferSnapshot): number[] => {
+    if (candidatePool.length === 0) return []
+    const candSup = cand.supermarketId ? String(cand.supermarketId) : null
+    const candDoc = extractDocScopeKey(cand.sourceDocumentId, cand.sourceOfferId)
+    const candPage = extractPageNumKey(cand.sourcePage, cand.sourceOfferId)
+
+    const matched: number[] = []
+    const supKeys = candSup ? [candSup, '*'] : Array.from(poolIndex.keys())
+    for (const sKey of supKeys) {
+      const docMap = poolIndex.get(sKey)
+      if (!docMap) continue
+      const docKeys = candDoc ? [candDoc, '*'] : Array.from(docMap.keys())
+      for (const dKey of docKeys) {
+        const pageMap = docMap.get(dKey)
+        if (!pageMap) continue
+        const pageKeys = candPage !== null ? [String(candPage), '*'] : Array.from(pageMap.keys())
+        for (const pKey of pageKeys) {
+          const list = pageMap.get(pKey)
+          if (list) {
+            for (let i = 0; i < list.length; i++) matched.push(list[i])
+          }
+        }
+      }
+    }
+    if (matched.length > 1) matched.sort((a, b) => a - b)
+    return matched
   }
 
   // 1. Evaluate all pairwise candidate matches
@@ -983,7 +1050,9 @@ export async function reconcileOffersAgainstDatabase(params: {
 
   for (let cIdx = 0; cIdx < params.candidates.length; cIdx++) {
     const cand = params.candidates[cIdx]
-    for (const existRow of candidatePool) {
+    const matchedIndices = collectMatchingPoolIndices(cand)
+    for (let mIdx = 0; mIdx < matchedIndices.length; mIdx++) {
+      const existRow = candidatePool[matchedIndices[mIdx]]
       const evalRes = evaluateOfferPairwiseMatch(cand, existRow)
       if (evalRes.isPositionalCollision) {
         positionalCollisionCandidateIndices.add(cIdx)
@@ -1073,7 +1142,95 @@ export async function reconcileOffersAgainstDatabase(params: {
   let updateCandidateCount = 0
   let duplicateConflictCount = 0
 
-  const acceptedIntraBatchRows: Record<string, any>[] = [...(params.intraBatchExistingRows || [])]
+  const createSecondaryBucketIndex = (initialRows: Record<string, any>[]) => {
+    type IndexedRow = { orderIdx: number; row: Record<string, any> }
+    const byProduct = new Map<string, IndexedRow[]>()
+    const byTitleAll = new Map<string, IndexedRow[]>()
+    const byTitleUnlinked = new Map<string, IndexedRow[]>()
+    let nextOrderIdx = 0
+
+    const scopeOf = (sup?: string | null, loc?: string | null, city?: string | null, region?: string | null) =>
+      `${sup || ''}\x00${loc || ''}\x00${city || ''}\x00${region || ''}`
+
+    const add = (row: Record<string, any>) => {
+      const entry: IndexedRow = { orderIdx: nextOrderIdx++, row }
+      const scope = scopeOf(row.supermarket_id, row.location_scope, row.city_id, row.region_id)
+      const hasProdId = row.product_id != null
+      if (hasProdId) {
+        const pKey = `${scope}\x00${Number(row.product_id)}`
+        let list = byProduct.get(pKey)
+        if (!list) {
+          list = []
+          byProduct.set(pKey, list)
+        }
+        list.push(entry)
+      }
+      const titleNorm = normalizeTextForAnchor(row.title_en || row.title_ar)
+      if (titleNorm.length >= 4) {
+        const tKey = `${scope}\x00${titleNorm}`
+        let listAll = byTitleAll.get(tKey)
+        if (!listAll) {
+          listAll = []
+          byTitleAll.set(tKey, listAll)
+        }
+        listAll.push(entry)
+        if (!hasProdId) {
+          let listUnlinked = byTitleUnlinked.get(tKey)
+          if (!listUnlinked) {
+            listUnlinked = []
+            byTitleUnlinked.set(tKey, listUnlinked)
+          }
+          listUnlinked.push(entry)
+        }
+      }
+    }
+
+    for (const r of initialRows) add(r)
+
+    const findFirstConflict = (candidate: CandidateOfferSnapshot): Record<string, any> | undefined => {
+      const scope = scopeOf(candidate.supermarketId, candidate.locationScope, candidate.cityId, candidate.regionId)
+      const candTitleNorm = normalizeTextForAnchor(candidate.titleEn || candidate.titleAr)
+      if (candidate.productId != null) {
+        const pList = byProduct.get(`${scope}\x00${Number(candidate.productId)}`)
+        const tList = candTitleNorm.length >= 4 ? byTitleUnlinked.get(`${scope}\x00${candTitleNorm}`) : undefined
+        let best: IndexedRow | undefined
+        if (pList) {
+          for (let i = 0; i < pList.length; i++) {
+            const item = pList[i]
+            if (hasSecondaryLogicalConflict(candidate, item.row)) {
+              best = item
+              break
+            }
+          }
+        }
+        if (tList) {
+          for (let i = 0; i < tList.length; i++) {
+            const item = tList[i]
+            if (best && item.orderIdx >= best.orderIdx) break
+            if (hasSecondaryLogicalConflict(candidate, item.row)) {
+              best = item
+              break
+            }
+          }
+        }
+        return best?.row
+      }
+      if (candTitleNorm.length < 4) return undefined
+      const tList = byTitleAll.get(`${scope}\x00${candTitleNorm}`)
+      if (!tList) return undefined
+      for (let i = 0; i < tList.length; i++) {
+        if (hasSecondaryLogicalConflict(candidate, tList[i].row)) {
+          return tList[i].row
+        }
+      }
+      return undefined
+    }
+
+    return { add, findFirstConflict }
+  }
+
+  const secondaryDbIndex = createSecondaryBucketIndex(secondaryRes.rows)
+  const intraBatchIndex = createSecondaryBucketIndex(params.intraBatchExistingRows || [])
 
   for (let cIdx = 0; cIdx < params.candidates.length; cIdx++) {
     const candidate = params.candidates[cIdx]
@@ -1118,7 +1275,7 @@ export async function reconcileOffersAgainstDatabase(params: {
         updateCandidateCount++
         entries.push(entry)
         byBatchOfferKey[candidate.batchOfferKey] = entry
-        acceptedIntraBatchRows.push(candidateSnapshotToExistingRowLike(candidate))
+        intraBatchIndex.add(candidateSnapshotToExistingRowLike(candidate))
       }
       continue
     }
@@ -1148,8 +1305,8 @@ export async function reconcileOffersAgainstDatabase(params: {
 
     // 3. Tier 3: Secondary Logical Conflict check (cross-document DB + intra-batch symmetry)
     const logicalConflict =
-      secondaryRes.rows.find((row) => hasSecondaryLogicalConflict(candidate, row)) ||
-      acceptedIntraBatchRows.find((row) => hasSecondaryLogicalConflict(candidate, row))
+      secondaryDbIndex.findFirstConflict(candidate) ||
+      intraBatchIndex.findFirstConflict(candidate)
 
     if (logicalConflict) {
       const isIntraBatch = String(logicalConflict.id || '').startsWith('batch_cand:')
@@ -1191,7 +1348,7 @@ export async function reconcileOffersAgainstDatabase(params: {
     newCount++
     entries.push(entry)
     byBatchOfferKey[candidate.batchOfferKey] = entry
-    acceptedIntraBatchRows.push(candidateSnapshotToExistingRowLike(candidate))
+    intraBatchIndex.add(candidateSnapshotToExistingRowLike(candidate))
   }
 
   return {

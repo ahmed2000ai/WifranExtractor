@@ -2,10 +2,9 @@
  * WIFRAN-EXTRACTOR — User-Selectable B1 Model Architecture & Automatic Transition
  *
  * Provides:
- * 1. Three verified B1 extraction options:
- *    - Gemini 3.8 Flash — High (thinking: HIGH, flex, Developer API)
- *    - Gemini 4 Hydrogen — Medium (thinking: MEDIUM, flex, Developer API)
- *    - Gemini 4 Hydrogen — High (thinking: HIGH, flex, Developer API)
+ * 1. Three verified B1 extraction options (Vertex AI Flex ONLY):
+ *    - Gemini 3.8 Flash — Medium / High (vertex_ai, flex)
+ *    - Gemini 4 Hydrogen — Medium / High (vertex_ai, flex)
  * 2. Automatic default based on Asia/Riyadh timezone:
  *    - < 2027-01-01: Gemini 3.8 Flash — High
  *    - >= 2027-01-01: Gemini 4 Hydrogen — Medium
@@ -38,9 +37,8 @@ export const B1_MODEL_OPTIONS: Record<B1ModelOptionKey, B1ModelConfig> = {
     thinkingLevel: 'MEDIUM',
     tier: 'flex',
     provider: 'vertex_ai',
-    fallbackProvider: 'gemini_developer',
     label: 'Gemini 3.8 Flash — Medium',
-    description: 'Fast and economical with verified high extraction accuracy. Dual-provider: Vertex AI Flex Primary with Developer API Flex Fallback. Recommended default through 2026-12-31.',
+    description: 'Fast and economical with verified high extraction accuracy via Vertex AI Flex. Recommended default through 2026-12-31.',
     recommendedUntil: '2026-12-31'
   },
   'gemini-3.8-flash:HIGH': {
@@ -49,9 +47,8 @@ export const B1_MODEL_OPTIONS: Record<B1ModelOptionKey, B1ModelConfig> = {
     thinkingLevel: 'HIGH',
     tier: 'flex',
     provider: 'vertex_ai',
-    fallbackProvider: 'gemini_developer',
     label: 'Gemini 3.8 Flash — High',
-    description: 'Fast and economical with deep reasoning. Dual-provider: Vertex AI Flex Primary with Developer API Flex Fallback. Manual option for complex dense layouts.',
+    description: 'Fast and economical with deep reasoning via Vertex AI Flex. Manual option for complex dense layouts.',
     recommendedUntil: '2026-12-31'
   },
   'gemini-4-hydrogen:MEDIUM': {
@@ -59,9 +56,9 @@ export const B1_MODEL_OPTIONS: Record<B1ModelOptionKey, B1ModelConfig> = {
     model: 'gemini-4-hydrogen',
     thinkingLevel: 'MEDIUM',
     tier: 'flex',
-    provider: 'gemini_developer',
+    provider: 'vertex_ai',
     label: 'Gemini 4 Hydrogen — Medium',
-    description: 'State-of-the-art vision and layout fidelity. Recommended default from 2027-01-01 onwards.',
+    description: 'State-of-the-art vision and layout fidelity via Vertex AI Flex. Recommended default from 2027-01-01 onwards.',
     recommendedFrom: '2027-01-01'
   },
   'gemini-4-hydrogen:HIGH': {
@@ -69,9 +66,9 @@ export const B1_MODEL_OPTIONS: Record<B1ModelOptionKey, B1ModelConfig> = {
     model: 'gemini-4-hydrogen',
     thinkingLevel: 'HIGH',
     tier: 'flex',
-    provider: 'gemini_developer',
+    provider: 'vertex_ai',
     label: 'Gemini 4 Hydrogen — High',
-    description: 'Maximum reasoning depth for dense multipacks, micro-print, and complex promotional exceptions.'
+    description: 'Maximum reasoning depth for dense multipacks, micro-print, and complex promotional exceptions via Vertex AI Flex.'
   }
 };
 

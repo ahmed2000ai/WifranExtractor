@@ -18,6 +18,7 @@ export interface StorageLifecycleAdapter {
   bucketExists?: (bucket: string) => Promise<boolean>
   getBucketVisibility?: (bucket: string) => Promise<boolean | null>
   objectExists: (bucket: string, objectPath: string) => Promise<boolean>
+  downloadObject?: (bucket: string, objectPath: string) => Promise<Buffer>
   uploadObject: (params: {
     bucket: string
     objectPath: string
@@ -68,6 +69,15 @@ export function createGuardedStorageAdapter(context: DatabaseContext): StorageLi
       }
       if (!Array.isArray(data)) return false
       return data.some((entry) => entry.name === fileName)
+    },
+    downloadObject: async (bucket: string, objectPath: string) => {
+      const clean = objectPath.replace(/^\/+/, '')
+      const { data, error } = await supabase.storage.from(bucket).download(clean)
+      if (error || !data) {
+        throw new Error(error?.message || `Failed to download ${bucket}/${clean}`)
+      }
+      const ab = await data.arrayBuffer()
+      return Buffer.from(ab)
     },
     uploadObject: async ({ bucket, objectPath, buffer, contentType }) => {
       const clean = objectPath.replace(/^\/+/, '')
@@ -125,6 +135,13 @@ export function createInMemoryStorageAdapter(
     },
     objectExists: async (bucket, objectPath) =>
       storedObjects.has(`${bucket}/${objectPath.replace(/^\/+/, '')}`),
+    downloadObject: async (bucket, objectPath) => {
+      const entry = storedObjects.get(`${bucket}/${objectPath.replace(/^\/+/, '')}`)
+      if (!entry) {
+        throw new Error(`Object not found in memory storage: ${bucket}/${objectPath}`)
+      }
+      return Buffer.from(entry.buffer)
+    },
     uploadObject: async ({ bucket, objectPath, buffer, contentType }) => {
       const key = `${bucket}/${objectPath.replace(/^\/+/, '')}`
       if (storedObjects.has(key)) {
@@ -243,7 +260,9 @@ export async function stageContentAddressedUpload(params: {
   extension?: string
   contentType?: string
   precomputedSha256?: string
+  knownExistingPaths?: Set<string>
   skipObjectExistsCheck?: boolean
+  verifyExistingContent?: boolean
   retryOptions?: StorageRetryOptions
 }): Promise<StagedUploadOutcome | null> {
   let buf: Buffer | null = params.buffer || null
@@ -253,8 +272,13 @@ export async function stageContentAddressedUpload(params: {
   }
   if (!buf || buf.length === 0) return null
 
-  const contentSha256 =
-    params.precomputedSha256 || crypto.createHash('sha256').update(buf).digest('hex')
+  const actualSha256 = crypto.createHash('sha256').update(buf).digest('hex')
+  if (params.precomputedSha256 && params.precomputedSha256 !== actualSha256) {
+    throw new Error(
+      `STORAGE_SOURCE_SHA256_MISMATCH: expected ${params.precomputedSha256}, computed ${actualSha256} for ${params.localFilePath || 'buffer'}.`
+    )
+  }
+  const contentSha256 = params.precomputedSha256 || actualSha256
   const ext = params.extension || (params.localFilePath?.split('.').pop() || 'webp')
   const objectPath = buildContentAddressedStoragePath({
     scopePrefix: params.scopePrefix,
@@ -269,24 +293,57 @@ export async function stageContentAddressedUpload(params: {
         ? 'image/jpeg'
         : 'image/webp')
 
-  const makeReusedOutcome = (): StagedUploadOutcome => ({
-    bucket: params.bucket,
-    objectPath,
-    contentSha256,
-    publicUrl: params.adapter.getPublicUrl(params.bucket, objectPath),
-    ownershipMode: 'reused_existing',
-    storageState: 'staged',
-    byteSize: buf!.length,
-    contentType
-  })
+  const makeReusedOutcome = async (): Promise<StagedUploadOutcome> => {
+    if (params.verifyExistingContent !== false && params.adapter.downloadObject) {
+      const existingBuf = await withStorageTransientRetry(
+        () => params.adapter.downloadObject!(params.bucket, objectPath),
+        params.retryOptions
+      )
+      if (!existingBuf || existingBuf.length === 0) {
+        throw new Error(
+          `EXISTING_STORAGE_OBJECT_UNREADABLE: "${params.bucket}/${objectPath}" returned empty content during integrity verification.`
+        )
+      }
+      const existingSha = crypto.createHash('sha256').update(existingBuf).digest('hex')
+      if (existingSha !== contentSha256) {
+        throw new Error(
+          `EXISTING_STORAGE_OBJECT_HASH_MISMATCH: "${params.bucket}/${objectPath}" expected sha256=${contentSha256}, got sha256=${existingSha}.`
+        )
+      }
+      return {
+        bucket: params.bucket,
+        objectPath,
+        contentSha256,
+        publicUrl: params.adapter.getPublicUrl(params.bucket, objectPath),
+        ownershipMode: 'reused_existing',
+        storageState: 'staged',
+        byteSize: existingBuf.length,
+        contentType
+      }
+    }
+    return {
+      bucket: params.bucket,
+      objectPath,
+      contentSha256,
+      publicUrl: params.adapter.getPublicUrl(params.bucket, objectPath),
+      ownershipMode: 'reused_existing',
+      storageState: 'staged',
+      byteSize: buf!.length,
+      contentType
+    }
+  }
 
-  if (!params.skipObjectExistsCheck) {
+  if (params.knownExistingPaths) {
+    if (params.knownExistingPaths.has(`${params.bucket}/${objectPath}`)) {
+      return await makeReusedOutcome()
+    }
+  } else if (!params.skipObjectExistsCheck) {
     const alreadyExists = await withStorageTransientRetry(
       () => params.adapter.objectExists(params.bucket, objectPath),
       params.retryOptions
     )
     if (alreadyExists) {
-      return makeReusedOutcome()
+      return await makeReusedOutcome()
     }
   }
 
@@ -308,7 +365,7 @@ export async function stageContentAddressedUpload(params: {
       })
       if (!uploadRes.error) {
         if (uploadRes.alreadyExists) {
-          return makeReusedOutcome()
+          return await makeReusedOutcome()
         }
         return {
           bucket: params.bucket,
@@ -323,7 +380,7 @@ export async function stageContentAddressedUpload(params: {
       }
       errMsg = uploadRes.error
       if (/already exists|resource already exists|duplicate|409/i.test(errMsg)) {
-        return makeReusedOutcome()
+        return await makeReusedOutcome()
       }
     } catch (uploadErr: unknown) {
       errMsg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr)
@@ -339,13 +396,13 @@ export async function stageContentAddressedUpload(params: {
       await sleep(delayMs)
     }
 
-    // Safely verify object existence before retrying an uncertain upload
+    // Safely verify object existence and integrity before retrying an uncertain upload
     const existsAfterFailure = await withStorageTransientRetry(
       () => params.adapter.objectExists(params.bucket, objectPath),
       params.retryOptions
     )
     if (existsAfterFailure) {
-      return makeReusedOutcome()
+      return await makeReusedOutcome()
     }
   }
 
@@ -383,78 +440,171 @@ export async function cleanupExclusiveStorageForUndoneOperation(params: {
     [params.publishOperationId]
   )
 
+  if (opsRes.rows.length === 0) {
+    return { deletedCount: 0, skippedReferencedCount: 0, failedCount: 0, errors: [] }
+  }
+
   let deletedCount = 0
   let skippedReferencedCount = 0
   let failedCount = 0
   const errors: string[] = []
 
-  for (const row of opsRes.rows) {
-    // Safety verification: never delete if still referenced anywhere active
-    const refCheck = await params.client.query<{ ref_count: string }>(
-      `SELECT (
-         (SELECT count(*) FROM public.publication_storage_operations pso
-          JOIN public.publication_operations po ON po.publish_operation_id = pso.publish_operation_id
-          WHERE pso.bucket = $1 AND pso.object_path = $2
-            AND pso.publish_operation_id <> $3
-            AND pso.storage_state = 'committed'
-            AND po.status = 'completed') +
-         (SELECT count(*) FROM public.offer_display_images odi
-          WHERE odi.storage_object_path = $2 AND odi.approval_status = 'approved') +
-         (SELECT count(*) FROM public.product_images pi
-          WHERE pi.storage_object_path = $2 AND pi.approval_status = 'approved')
-       )::text AS ref_count`,
-      [row.bucket, row.object_path, params.publishOperationId]
+  // Bulk reference check across all candidate exclusive objects (1 query instead of N*3 queries)
+  const referencedIds = new Set<string>()
+  let bulkRefOk = false
+  try {
+    const bulkRef = await params.client.query<{ id: string; is_referenced: boolean }>(
+      `WITH candidates AS (
+         SELECT id, bucket, object_path
+         FROM unnest($1::uuid[], $2::text[], $3::text[]) AS c(id, bucket, object_path)
+       )
+       SELECT c.id::text AS id,
+              (
+                EXISTS (
+                  SELECT 1 FROM public.publication_storage_operations pso
+                  JOIN public.publication_operations po ON po.publish_operation_id = pso.publish_operation_id
+                  WHERE pso.bucket = c.bucket AND pso.object_path = c.object_path
+                    AND pso.publish_operation_id <> $4
+                    AND pso.storage_state = 'committed'
+                    AND po.status = 'completed'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM public.offer_display_images odi
+                  WHERE odi.storage_object_path = c.object_path AND odi.approval_status = 'approved'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM public.product_images pi
+                  WHERE pi.storage_object_path = c.object_path AND pi.approval_status = 'approved'
+                )
+              ) AS is_referenced
+       FROM candidates c`,
+      [
+        opsRes.rows.map((r) => r.id),
+        opsRes.rows.map((r) => r.bucket),
+        opsRes.rows.map((r) => r.object_path),
+        params.publishOperationId
+      ]
     )
-
-    const refCount = parseInt(refCheck.rows[0]?.ref_count || '0', 10)
-    if (refCount > 0) {
-      await params.client.query(
-        `UPDATE public.publication_storage_operations
-         SET storage_state = 'cleanup_skipped_referenced',
-             updated_at = now()
-         WHERE id = $1`,
-        [row.id]
-      )
-      skippedReferencedCount++
-      continue
+    for (const r of bulkRef.rows || []) {
+      if (r?.is_referenced) referencedIds.add(String(r.id))
     }
+    bulkRefOk = true
+  } catch {
+    bulkRefOk = false
+  }
 
-    if (!params.adapter) {
-      await params.client.query(
-        `UPDATE public.publication_storage_operations
-         SET storage_state = 'cleanup_pending',
-             cleanup_error = 'Storage adapter unavailable for cleanup.',
-             updated_at = now()
-         WHERE id = $1`,
-        [row.id]
+  if (!bulkRefOk) {
+    for (const row of opsRes.rows) {
+      const refCheck = await params.client.query<{ ref_count: string }>(
+        `SELECT (
+           (SELECT count(*) FROM public.publication_storage_operations pso
+            JOIN public.publication_operations po ON po.publish_operation_id = pso.publish_operation_id
+            WHERE pso.bucket = $1 AND pso.object_path = $2
+              AND pso.publish_operation_id <> $3
+              AND pso.storage_state = 'committed'
+              AND po.status = 'completed') +
+           (SELECT count(*) FROM public.offer_display_images odi
+            WHERE odi.storage_object_path = $2 AND odi.approval_status = 'approved') +
+           (SELECT count(*) FROM public.product_images pi
+            WHERE pi.storage_object_path = $2 AND pi.approval_status = 'approved')
+         )::text AS ref_count`,
+        [row.bucket, row.object_path, params.publishOperationId]
       )
-      failedCount++
-      errors.push(`Storage adapter missing for ${row.bucket}/${row.object_path}`)
-      continue
+      if (parseInt(refCheck.rows[0]?.ref_count || '0', 10) > 0) {
+        referencedIds.add(String(row.id))
+      }
     }
+  }
 
-    const delRes = await params.adapter.deleteObjects(row.bucket, [row.object_path])
-    if (delRes.error) {
+  const skippedRows = opsRes.rows.filter((r) => referencedIds.has(String(r.id)))
+  const deleteRows = opsRes.rows.filter((r) => !referencedIds.has(String(r.id)))
+
+  if (skippedRows.length > 0) {
+    await params.client.query(
+      `UPDATE public.publication_storage_operations
+       SET storage_state = 'cleanup_skipped_referenced',
+           updated_at = now()
+       WHERE id = ANY($1::uuid[])`,
+      [skippedRows.map((r) => r.id)]
+    )
+    skippedReferencedCount += skippedRows.length
+  }
+
+  if (deleteRows.length === 0) {
+    return { deletedCount, skippedReferencedCount, failedCount, errors }
+  }
+
+  if (!params.adapter) {
+    await params.client.query(
+      `UPDATE public.publication_storage_operations
+       SET storage_state = 'cleanup_pending',
+           cleanup_error = 'Storage adapter unavailable for cleanup.',
+           updated_at = now()
+       WHERE id = ANY($1::uuid[])`,
+      [deleteRows.map((r) => r.id)]
+    )
+    failedCount += deleteRows.length
+    for (const r of deleteRows) {
+      errors.push(`Storage adapter missing for ${r.bucket}/${r.object_path}`)
+    }
+    return { deletedCount, skippedReferencedCount, failedCount, errors }
+  }
+
+  const rowsByBucket = new Map<string, typeof deleteRows>()
+  for (const r of deleteRows) {
+    let arr = rowsByBucket.get(r.bucket)
+    if (!arr) {
+      arr = []
+      rowsByBucket.set(r.bucket, arr)
+    }
+    arr.push(r)
+  }
+
+  const cleanedIds: string[] = []
+  const failedUpdates: Array<{ id: string; err: string }> = []
+  const DELETE_CHUNK = 100
+  for (const [bucket, bucketRows] of rowsByBucket.entries()) {
+    for (let i = 0; i < bucketRows.length; i += DELETE_CHUNK) {
+      const chunk = bucketRows.slice(i, i + DELETE_CHUNK)
+      const delRes = await params.adapter.deleteObjects(
+        bucket,
+        chunk.map((r) => r.object_path)
+      )
+      if (delRes.error) {
+        failedCount += chunk.length
+        for (const r of chunk) {
+          failedUpdates.push({ id: r.id, err: delRes.error })
+          errors.push(`${r.bucket}/${r.object_path}: ${delRes.error}`)
+        }
+      } else {
+        deletedCount += chunk.length
+        for (const r of chunk) {
+          cleanedIds.push(r.id)
+        }
+      }
+    }
+  }
+
+  if (cleanedIds.length > 0) {
+    await params.client.query(
+      `UPDATE public.publication_storage_operations
+       SET storage_state = 'cleaned_up',
+           cleanup_error = NULL,
+           updated_at = now()
+       WHERE id = ANY($1::uuid[])`,
+      [cleanedIds]
+    )
+  }
+  if (failedUpdates.length > 0) {
+    for (const f of failedUpdates) {
       await params.client.query(
         `UPDATE public.publication_storage_operations
          SET storage_state = 'cleanup_failed',
              cleanup_error = $2,
              updated_at = now()
          WHERE id = $1`,
-        [row.id, delRes.error]
+        [f.id, f.err]
       )
-      failedCount++
-      errors.push(`${row.bucket}/${row.object_path}: ${delRes.error}`)
-    } else {
-      await params.client.query(
-        `UPDATE public.publication_storage_operations
-         SET storage_state = 'cleaned_up',
-             cleanup_error = NULL,
-             updated_at = now()
-         WHERE id = $1`,
-        [row.id]
-      )
-      deletedCount++
     }
   }
 

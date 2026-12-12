@@ -1199,9 +1199,40 @@ export function assessOfferPublicationOutcome(params: {
       rawAttrs.assortment_status ??
       offer.matchingEvidence?.assortment_status ??
       null
+  const wprResForAssort = (proposal as any)?.wprResolution as
+    | {
+        status?: string
+        scope?: string
+        coverage?: string
+        memberLinks?: Array<{ existingProductId?: string | null; reconciledTemporaryKey?: string | null }>
+      }
+    | undefined
+  const rawKnownOptionsList = Array.isArray((offer as any).known_options)
+    ? (offer as any).known_options
+    : Array.isArray((offer as any).knownOptions)
+      ? (offer as any).knownOptions
+      : []
+  const wprConfirmedSingleSku = Boolean(
+    wprResForAssort &&
+      wprResForAssort.status !== 'non_item' &&
+      wprResForAssort.status !== 'unidentified' &&
+      wprResForAssort.scope === 'single' &&
+      wprResForAssort.coverage === 'complete' &&
+      (proposal?.decision === 'existing' || proposal?.decision === 'temporary') &&
+      (!Array.isArray(wprResForAssort.memberLinks) || wprResForAssort.memberLinks.length === 1) &&
+      rawKnownOptionsList.length === 0
+  )
+  const worConfirmedSingleSku = Boolean(
+    (offer.recoveryOverlayAction === 'correct' ||
+      offer.recoveryOverlayAction === 'split' ||
+      offer.recoveryOverlayAction === 'keep') &&
+      rawAssortmentStatus === 'single_sku'
+  )
   const operatorConfirmedSingleSku = offer.matchingEvidence?.assortment_status === 'single_sku'
   const isExplicitAssortment =
     !operatorConfirmedSingleSku &&
+    !wprConfirmedSingleSku &&
+    !worConfirmedSingleSku &&
     (rawAssortmentStatus === 'multiple_variants' ||
       rawAssortmentStatus === 'ambiguous_alternatives' ||
       rawAssortmentStatus === 'explicit_assortment' ||
@@ -1215,20 +1246,28 @@ export function assessOfferPublicationOutcome(params: {
       (offer as any).brandStatus === 'multi_brand' ||
       canonical?.product_facts?.brand_assertion?.state === 'multi_brand')
 
-  const assortmentStatus: OfferPublicationAssessment['assortmentStatus'] =
-    rawAssortmentStatus === 'ambiguous_alternatives'
-      ? 'ambiguous_alternatives'
-      : isExplicitAssortment
-      ? 'multiple_variants'
-      : rawAssortmentStatus === 'single_sku' || rawAssortmentStatus === 'single_product'
-      ? 'single_sku'
-      : 'unknown_composition'
-
   const isHeterogeneousBundle =
     Boolean((offer as any).is_heterogeneous_bundle) ||
     Boolean(canonical?.price_terms?.is_heterogeneous_bundle) ||
     Boolean(canonical?.quantity_semantics?.is_heterogeneous_bundle) ||
     (Boolean(offer.free_units_text) && (canonical?.reconciled_v3?.sub_items?.length ?? 0) >= 2)
+
+  const assortmentStatus: OfferPublicationAssessment['assortmentStatus'] =
+    rawAssortmentStatus === 'ambiguous_alternatives'
+      ? 'ambiguous_alternatives'
+      : isExplicitAssortment
+      ? 'multiple_variants'
+      : wprConfirmedSingleSku && !isHeterogeneousBundle
+      ? 'single_sku'
+      : worConfirmedSingleSku && !isHeterogeneousBundle
+      ? 'single_sku'
+      : rawAssortmentStatus === 'single_sku' ||
+          rawAssortmentStatus === 'single_product' ||
+          rawAssortmentStatus === 'confirmed_single_sku' ||
+          v3RetentionMode === 'reconciled_single_sku' ||
+          v3RetentionMode === 'unsplit_single_sku'
+      ? 'single_sku'
+      : 'unknown_composition'
 
   const perUnitPricing = resolvePerUnitPricing(
     offer,

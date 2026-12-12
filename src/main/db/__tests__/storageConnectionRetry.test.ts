@@ -254,7 +254,7 @@ describe('WIFRAN — MVP Publication Storage Connection Hotfix', () => {
     expect(dbTransactionOpened).toBe(false)
   })
 
-  it('5. Protected copy of Hyper Alwafa batch stages sequentially with transient recovery and preserves 92 Ready / 4 Deferred (total 96)', async () => {
+  it('5. Protected copy of Hyper Alwafa batch stages sequentially with transient recovery and preserves 91 Ready / 5 Deferred (total 96)', async () => {
     expect(fs.existsSync(REPO_ALWAFA_DIR)).toBe(true)
     const batchesDir = path.join(tmpRoot, 'batches')
     const batchCopyDir = path.join(batchesDir, HYPER_ALWAFA_BATCH_ID)
@@ -339,9 +339,9 @@ describe('WIFRAN — MVP Publication Storage Connection Hotfix', () => {
     const eligibleKeys = preflight.eligibleOfferKeys || []
     const deferredKeys = preflight.deferredOfferKeys || []
     // Historically 91 Ready / 5 Deferred at original publication (2026-11-29); p004_002 (Panasonic Trimmer)
-    // now qualifies as Ready under current commercial rules, leaving the 4 genuine conflicts/pending deferred.
-    expect(eligibleKeys.length).toBe(92)
-    expect(deferredKeys.length).toBe(4)
+    // qualifies as Ready while WPR-009E-R1 multi-price compound guard retains p003_022 + 4 conflicts/pending = 5 deferred.
+    expect(eligibleKeys.length).toBe(91)
+    expect(deferredKeys.length).toBe(5)
 
     // Verify sequential staging with simulated transient connection exhaustion on every 10th upload
     const base = createInMemoryStorageAdapter()

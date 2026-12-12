@@ -3,6 +3,7 @@ import type { PageSelectionMode, SelectedPdfFile } from '../../../../shared/type
 import type { ExtractionPipelineMode } from '../../../../shared/types/batchExtraction';
 import { parseStrictBatchPageSelection } from '../../../../shared/utils/pageRangeParser';
 import { estimateBatchApiCost } from '../../../../shared/utils/geminiPricingAndCostEstimator';
+import { LEAFLET_AI_CAP_USD } from '../../../../shared/types/costAccounting';
 import {
   B1_MODEL_OPTIONS,
   getAutomaticB1ModelOption,
@@ -767,7 +768,7 @@ export function MultiPdfSelector({
                 </p>
                 <p className="text-[10px] text-slate-400">
                   Selecting PDFs makes zero paid API calls. Each leaflet has a single cumulative lifetime AI allowance of{' '}
-                  <strong className="text-emerald-300">$2.50 USD</strong> across all AI stages combined (zero DB writes until Step 4).
+                  <strong className="text-emerald-300">${LEAFLET_AI_CAP_USD.toFixed(2)} USD</strong> across all AI stages combined (zero DB writes until Step 4).
                 </p>
               </div>
 
@@ -860,7 +861,7 @@ export function MultiPdfSelector({
                     Per-Leaflet Fixed Maximum
                   </span>
                   <div className="px-2.5 py-1 bg-slate-900 border border-emerald-700/70 rounded font-mono text-emerald-300 text-xs font-bold">
-                    $2.50 / leaflet ({selectedFiles.length} leaflet{selectedFiles.length === 1 ? '' : 's'})
+                    ${LEAFLET_AI_CAP_USD.toFixed(2)} / leaflet ({selectedFiles.length} leaflet{selectedFiles.length === 1 ? '' : 's'})
                   </div>
                 </div>
               </div>
@@ -892,7 +893,7 @@ export function MultiPdfSelector({
                 type="button"
                 onClick={() =>
                   onStartExtraction({
-                    approvedMaxBudgetUsd: Number((selectedFiles.length * 2.5).toFixed(2)),
+                    approvedMaxBudgetUsd: Number((selectedFiles.length * LEAFLET_AI_CAP_USD).toFixed(2)),
                     targetDatabaseContext: effectiveTargetDb,
                     forceReextract,
                     b1ModelSelection: B1_MODEL_OPTIONS[selectedB1ModelKey],

@@ -5,11 +5,13 @@ import type { MatchingProposal, MatchingRunManifest } from '../../shared/types/c
 import type { WprResolutionSessionState } from '../../shared/types/productResolutionV2'
 import {
   WOR_INPUT_SCHEMA_VERSION,
+  WOR_INPUT_SCHEMA_VERSION_1_0,
   WOR_POLICY_VERSION,
   WOR_SUPPORTED_ENUMS,
   type WorCatalogEntry,
   type WorExportRecord,
   type WorExportResult,
+  type WorSupportedProtocolVersion,
   type WorInputCandidate,
   type WorInputImage,
   type WorInputManifest,
@@ -21,6 +23,7 @@ import {
   type WorTaxonomyEntry
 } from '../../shared/types/offerRecoveryV1'
 import { summarizeBatchReviewTriage } from '../../shared/utils/reviewTriageClassifier'
+import { computeBatchWorkflowState } from '../../shared/utils/batchWorkflowState'
 import {
   computeDocumentIdFromFingerprint,
   generateDurableItemAnchor
@@ -88,6 +91,7 @@ export function isConfirmedWprNonItem(proposal?: MatchingProposal | null): boole
 export function selectRecoveryCandidates(params: {
   offers: UnifiedBatchOffer[]
   matchingManifest: MatchingRunManifest | null
+  wprSession?: WprResolutionSessionState | null
   overlay?: WorRecoveryOverlayState | null
   includeReviewDecisions?: boolean
 }): {
@@ -95,9 +99,14 @@ export function selectRecoveryCandidates(params: {
   confirmedNonItemOffers: UnifiedBatchOffer[]
   alreadyReadyOffers: UnifiedBatchOffer[]
 } {
-  const { offers, matchingManifest, overlay, includeReviewDecisions = true } = params
+  const { offers, matchingManifest, wprSession, overlay, includeReviewDecisions = true } = params
   // Operate strictly on original source offers (exclude overlay split children from parent selection)
   const sourceOffers = offers.filter((o) => !o.recoveryParentBatchOfferKey)
+  const recoverableExcludedKeys = new Set(
+    (wprSession?.excludedOffers || [])
+      .filter((e) => e.recoverableForReexport === true)
+      .map((e) => e.batchOfferKey)
+  )
   const triage = summarizeBatchReviewTriage({
     offers: sourceOffers,
     manifest: matchingManifest,
@@ -120,11 +129,14 @@ export function selectRecoveryCandidates(params: {
       confirmedNonItemOffers.push(offer)
       continue
     }
+    if (overlayDec?.action === 'promotion_only' || overlayDec?.promotionOnly || offer.promotionOnly) {
+      continue
+    }
     if (isConfirmedWprNonItem(prop)) {
       confirmedNonItemOffers.push(offer)
       continue
     }
-    if (tr?.isPublished || tr?.category === 'ready') {
+    if ((tr?.isPublished || tr?.category === 'ready') && !recoverableExcludedKeys.has(offer.batchOfferKey)) {
       alreadyReadyOffers.push(offer)
       continue
     }
@@ -295,20 +307,58 @@ export class WorBatchExportService {
     batchDir: string
     offers: UnifiedBatchOffer[]
     batchManifest?: BatchManifest | null
-    matchingManifest: MatchingRunManifest | null
+    matchingManifest?: MatchingRunManifest | null
     wprSession?: WprResolutionSessionState | null
     databaseContext: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
     catalogSnapshot: WprCatalogSnapshotData
     pgClient?: SqlQueryable | null
     allowOfflineEmptyCatalog?: boolean
+    protocolVersion?: WorSupportedProtocolVersion
     recoveryIdOverride?: string
     saveToPath?: string | null
   }): Promise<WorExportResult> {
+    const targetProtocol: WorSupportedProtocolVersion = params.protocolVersion === '1.0' ? '1.0' : '1.1'
+    const targetInputSchemaVersion =
+      targetProtocol === '1.0' ? WOR_INPUT_SCHEMA_VERSION_1_0 : WOR_INPUT_SCHEMA_VERSION
+    const wprSession = params.wprSession ?? sharedWprBatchExportService.loadSession(params.batchDir)
+    let effectiveBatchManifest: BatchManifest | null = params.batchManifest ?? null
+    if (!effectiveBatchManifest) {
+      const manifestPath = path.join(params.batchDir, 'batch-manifest.json')
+      if (fs.existsSync(manifestPath)) {
+        try {
+          effectiveBatchManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as BatchManifest
+        } catch {
+          effectiveBatchManifest = null
+        }
+      }
+    }
+
+    const wfState = computeBatchWorkflowState({
+      batchManifest: effectiveBatchManifest,
+      wprSession,
+      matchingManifest: params.matchingManifest,
+      currentOffers: params.offers
+    })
+    if (effectiveBatchManifest && wfState.extraction.isRunning) {
+      throw new Error(
+        'WOR_PREMATURE_EXTRACTION_RUNNING: Cannot compute WOR candidates or export ZIP while extraction is active.'
+      )
+    }
+    if (effectiveBatchManifest && !wfState.extraction.isComplete) {
+      throw new Error(
+        `WOR_PREMATURE_INCOMPLETE_EXTRACTION: Cannot compute WOR candidates or export ZIP while extraction has failed or incomplete pages (${wfState.extraction.blockingReasons.join(', ')}).`
+      )
+    }
+    if (!wfState.wpr.isComplete || !wfState.wor.canEvaluateCandidates) {
+      throw new Error(
+        `WOR_PREMATURE_WPR_INCOMPLETE: WOR candidate selection and ZIP export are blocked until all Product Resolver v2.0 batches are imported, validated, and reconciled (${wfState.wpr.blockingReasons.join(', ')}).`
+      )
+    }
+
     const worDir = this.getWorDir(params.batchDir)
     const exportsDir = path.join(worDir, 'exports')
     if (!fs.existsSync(exportsDir)) fs.mkdirSync(exportsDir, { recursive: true })
 
-    const wprSession = params.wprSession ?? sharedWprBatchExportService.loadSession(params.batchDir)
     const overlay = this.loadOverlay(params.batchDir)
     const existingSession = this.loadSession(params.batchDir)
     const extractionSessionId =
@@ -322,7 +372,8 @@ export class WorBatchExportService {
 
     const { candidates, confirmedNonItemOffers, alreadyReadyOffers } = selectRecoveryCandidates({
       offers: params.offers,
-      matchingManifest: params.matchingManifest,
+      matchingManifest: params.matchingManifest ?? null,
+      wprSession,
       overlay
     })
 
@@ -353,7 +404,7 @@ export class WorBatchExportService {
 
     const triageAll = summarizeBatchReviewTriage({
       offers: params.offers.filter((o) => !o.recoveryParentBatchOfferKey),
-      manifest: params.matchingManifest,
+      manifest: params.matchingManifest ?? null,
       targetDatabaseContext: params.databaseContext
     })
 
@@ -649,6 +700,7 @@ export class WorBatchExportService {
         catalogEpochId: runtimeState.catalogEpochId,
         resetGeneration: runtimeState.resetGeneration,
         policyVersion: WOR_POLICY_VERSION,
+        wprSessionDigest: wfState.wpr.sessionDigest,
         leafletMetaDigest,
         wprReconciledAt: wprSession?.reconciliation?.reconciledAt ?? null,
         candidatesSha: fileShaMap['candidates.json'],
@@ -661,7 +713,9 @@ export class WorBatchExportService {
       extraction_session_id: extractionSessionId,
       catalog_epoch_id: runtimeState.catalogEpochId,
       reset_generation: runtimeState.resetGeneration,
-      state_sha256: stateSha256
+      state_sha256: stateSha256,
+      wpr_session_digest: wfState.wpr.sessionDigest,
+      protocol_version: targetProtocol
     }
 
     const recoveryId =
@@ -675,7 +729,8 @@ export class WorBatchExportService {
     }
 
     const manifest: WorInputManifest = {
-      schema_version: WOR_INPUT_SCHEMA_VERSION,
+      schema_version: targetInputSchemaVersion,
+      protocol_version: targetProtocol,
       batch_id: params.batchId,
       recovery_id: recoveryId,
       snapshot,
@@ -710,6 +765,9 @@ export class WorBatchExportService {
       zipPath,
       inputArchiveSha256,
       snapshot,
+      inputSchemaVersion: targetInputSchemaVersion,
+      protocolVersion: targetProtocol,
+      wprSessionDigest: wfState.wpr.sessionDigest,
       candidateCount: worCandidates.length,
       excludedNonItemCount: confirmedNonItemOffers.length,
       candidateIds: worCandidates.map((c) => c.id),

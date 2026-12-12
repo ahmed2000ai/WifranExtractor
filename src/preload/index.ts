@@ -254,6 +254,15 @@ const api = {
     start: (input: any): Promise<any> => ipcRenderer.invoke('batch:start', input),
     cancel: (batchId: string): Promise<any> => ipcRenderer.invoke('batch:cancel', batchId),
     resume: (input: any): Promise<any> => ipcRenderer.invoke('batch:resume', input),
+    retryFailedPages: (input: {
+      batchId: string;
+      leafletId?: string;
+      hybridV3ExplicitAuthorization?: boolean;
+      hybridV3FeatureEnabled?: boolean;
+      hybridV3ExplicitLiveAuthorization?: boolean;
+      approvedMaxBudgetUsd?: number | null;
+      targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+    }): Promise<any> => ipcRenderer.invoke('batch:retryFailedPages', input),
     runExceptionRecovery: (input: { batchId: string; leafletId?: string; approvedMaxBudgetUsd?: number | null }): Promise<any> =>
       ipcRenderer.invoke('batch:runExceptionRecovery', input),
     getManifest: (batchId: string): Promise<any> => ipcRenderer.invoke('batch:getManifest', batchId),
@@ -369,6 +378,7 @@ const api = {
     exportBatches: (input: {
       batchId: string;
       regenerate?: boolean;
+      supplemental?: boolean;
       excludeAlreadyPublished?: boolean;
       databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
       allowOfflineEmptyCatalog?: boolean;

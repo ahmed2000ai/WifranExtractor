@@ -261,6 +261,39 @@ export function registerBatchExtractionIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('batch:retryFailedPages', async (event, input: {
+    batchId: string;
+    leafletId?: string;
+    hybridV3ExplicitAuthorization?: boolean;
+    hybridV3FeatureEnabled?: boolean;
+    hybridV3ExplicitLiveAuthorization?: boolean;
+    approvedMaxBudgetUsd?: number | null;
+    targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST';
+  }) => {
+    try {
+      const onProgress = (progressEvent: BatchProgressEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('batch:progress', progressEvent);
+        }
+      };
+      return await sharedBatchOrchestrationService.retryFailedPages(
+        input.batchId,
+        {
+          leafletId: input.leafletId,
+          hybridV3ExplicitAuthorization: input.hybridV3ExplicitAuthorization,
+          hybridV3FeatureEnabled: input.hybridV3FeatureEnabled,
+          hybridV3ExplicitLiveAuthorization: input.hybridV3ExplicitLiveAuthorization,
+          approvedMaxBudgetUsd: input.approvedMaxBudgetUsd,
+          targetDatabaseContext: input.targetDatabaseContext || 'PRODUCTION_UI'
+        },
+        onProgress
+      );
+    } catch (err: any) {
+      logError(`batch:retryFailedPages error: ${err.message}`);
+      throw err;
+    }
+  });
+
   ipcMain.handle('batch:runExceptionRecovery', async (_event, input: {
     batchId: string;
     leafletId?: string;

@@ -1,6 +1,6 @@
 import type { UnifiedBatchOffer } from '../types/batchExtraction'
 import type { MatchingProposal, MatchingRunManifest } from '../types/catalogMatching'
-import { computeStableSourceOfferId } from './nonCatalogPublicationPolicy'
+import { assessOfferPublicationOutcome, computeStableSourceOfferId } from './nonCatalogPublicationPolicy'
 import {
   normalizeMeasurementUnitCode,
   resolveCheckoutAndBonusQuantities,
@@ -39,17 +39,24 @@ function normArr(arr?: readonly string[] | null): string {
     .join('|')
 }
 
-function overlapDatesOverlap(
+/**
+ * Requires an established, explicitly equivalent validity scope between two offers.
+ * Overlapping-but-unequal ranges (e.g. partial overlap or different durations) and missing/inverted
+ * dates are NEVER merged so legitimate coverage outside any shared sub-window is preserved.
+ */
+function hasEquivalentValidityWindow(
   aStart?: string | null,
   aEnd?: string | null,
   bStart?: string | null,
   bEnd?: string | null
 ): boolean {
-  const s1 = formatCalendarDateOnly(aStart) || '0000-01-01'
-  const e1 = formatCalendarDateOnly(aEnd) || '9999-12-31'
-  const s2 = formatCalendarDateOnly(bStart) || '0000-01-01'
-  const e2 = formatCalendarDateOnly(bEnd) || '9999-12-31'
-  return s1 <= e2 && s2 <= e1
+  const s1 = formatCalendarDateOnly(aStart)
+  const e1 = formatCalendarDateOnly(aEnd)
+  const s2 = formatCalendarDateOnly(bStart)
+  const e2 = formatCalendarDateOnly(bEnd)
+  if (!s1 || !e1 || !s2 || !e2) return false
+  if (s1 > e1 || s2 > e2) return false
+  return s1 === s2 && e1 === e2
 }
 
 /**
@@ -116,13 +123,53 @@ export function resolveIntraBatchSameProductPriceOverlaps(params: {
     if (promoPrice === null) continue
 
     const prop = manifest?.proposals?.[offer.batchOfferKey] ?? null
-    const wprMeta = (prop as any)?.wprResolution as { nonItem?: boolean; decision?: string } | undefined
-    if (wprMeta?.nonItem || wprMeta?.decision === 'non_item' || (prop as any)?.decision === 'non_item') {
+    const wprMeta = (prop as any)?.wprResolution as
+      | {
+          nonItem?: boolean
+          decision?: string
+          status?: string
+          autoExcludedNonItem?: boolean
+          requiresExceptionalReview?: boolean
+          publicationReady?: boolean
+        }
+      | undefined
+    if (
+      wprMeta?.nonItem ||
+      wprMeta?.decision === 'non_item' ||
+      wprMeta?.status === 'non_item' ||
+      wprMeta?.autoExcludedNonItem ||
+      wprMeta?.status === 'unidentified' ||
+      (prop as any)?.decision === 'non_item' ||
+      wprMeta?.requiresExceptionalReview
+    ) {
       continue
     }
 
     const identityKey = resolveEstablishedProductIdentityKey(prop)
     if (!identityKey) continue
+
+    // Only commercially valid candidates may participate in automatic lowest-price duplicate selection.
+    // An invalid, quarantined, or unresolved lower-priced offer must never suppress a valid higher-priced offer.
+    if (offer.recoveryOverlayAction === 'review') continue
+    if (Array.isArray(offer.blockingErrors) && offer.blockingErrors.length > 0) continue
+    if (Array.isArray(offer.quarantineReasons) && offer.quarantineReasons.length > 0) continue
+    if (Array.isArray(offer.conflictCodes) && offer.conflictCodes.length > 0 && offer.recoveryOverlayAction !== 'keep' && offer.recoveryOverlayAction !== 'correct' && offer.recoveryOverlayAction !== 'split') {
+      continue
+    }
+    const startCal = formatCalendarDateOnly(offer.offerStartDate)
+    const endCal = formatCalendarDateOnly(offer.offerEndDate)
+    if (!startCal || !endCal || startCal > endCal) continue
+    if (!normStr(offer.supermarketId)) continue
+
+    const assessment = assessOfferPublicationOutcome({
+      offer,
+      proposal: prop,
+      temporaryProducts: manifest?.temporaryProducts,
+      approval: manifest?.nonCatalogApprovals?.[offer.batchOfferKey] ?? null
+    })
+    if (assessment.outcome === 'quarantined' || assessment.quarantineReasons.length > 0) {
+      continue
+    }
 
     const saleUnit = normalizeMeasurementUnitCode(offer.sale_unit_type) || normStr(offer.sale_unit_type)
     const eachUnit = normalizeMeasurementUnitCode(offer.each_size_unit) || normStr(offer.each_size_unit)
@@ -177,38 +224,31 @@ export function resolveIntraBatchSameProductPriceOverlaps(params: {
   for (const group of byIdentityAndBasis.values()) {
     if (group.length < 2) continue
 
-    // Partition into connected components whose validity windows overlap
+    // Partition into exact equivalent-validity groups (never transitively chain partial overlaps)
     const visited = new Set<number>()
     for (let i = 0; i < group.length; i++) {
       if (visited.has(i)) continue
-      const compIndices: number[] = []
-      const queue: number[] = [i]
+      const component: EligibleOverlapCandidate[] = [group[i]]
       visited.add(i)
-      while (queue.length > 0) {
-        const curIdx = queue.shift()!
-        compIndices.push(curIdx)
-        const cur = group[curIdx]
-        for (let j = 0; j < group.length; j++) {
-          if (visited.has(j)) continue
-          const other = group[j]
-          if (
-            cur.sourceOfferId !== other.sourceOfferId &&
-            overlapDatesOverlap(
-              cur.offer.offerStartDate,
-              cur.offer.offerEndDate,
-              other.offer.offerStartDate,
-              other.offer.offerEndDate
-            )
-          ) {
-            visited.add(j)
-            queue.push(j)
-          }
+      const anchor = group[i]
+      for (let j = i + 1; j < group.length; j++) {
+        if (visited.has(j)) continue
+        const other = group[j]
+        if (
+          anchor.sourceOfferId !== other.sourceOfferId &&
+          hasEquivalentValidityWindow(
+            anchor.offer.offerStartDate,
+            anchor.offer.offerEndDate,
+            other.offer.offerStartDate,
+            other.offer.offerEndDate
+          )
+        ) {
+          visited.add(j)
+          component.push(other)
         }
       }
 
-      if (compIndices.length < 2) continue
-
-      const component = compIndices.map((idx) => group[idx])
+      if (component.length < 2) continue
       component.sort((a, b) => {
         if (Math.abs(a.promoPrice - b.promoPrice) > 0.0001) {
           return a.promoPrice - b.promoPrice

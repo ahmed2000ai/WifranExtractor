@@ -163,8 +163,8 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
 
     expect(await screen.findByText(/1\. Extraction/i)).toBeInTheDocument();
     expect(screen.getByText(/2\. Metadata Discovery/i)).toBeInTheDocument();
-    expect(screen.getByText(/3\. Offer & Product Crops/i)).toBeInTheDocument();
-    expect(screen.getByText(/4\. Cross-Leaflet Matching/i)).toBeInTheDocument();
+    expect(screen.getByText(/3\. Offer Crops/i)).toBeInTheDocument();
+    expect(screen.queryByText(/4\. Cross-Leaflet Matching/i)).not.toBeInTheDocument();
     expect(screen.getByText(/completed extractions and crops are preserved/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Step 3: Consolidated Review/i }));
@@ -396,9 +396,10 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
 
     expect(await screen.findByText(/Step 3 — Matching & Consolidated Review/i)).toBeInTheDocument();
 
-    // Triage filter shows Ready (1), Needs Review (0), Blocked (1)
+    // Triage filter shows Ready (1), Needs Review (1) and concise Exceptions tab (1)
     expect(screen.getByRole('button', { name: /✓ Ready \(1\)/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /⛔ Blocked \(1\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /⚠ Needs Review \(1\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Exceptions \(1\)/i })).toBeInTheDocument();
 
     // Bulk approve ONLY touches Ready item, NEVER blocked item!
     fireEvent.click(screen.getByRole('button', { name: /Approve Safe Ready Matches \(1\)/i }));
@@ -418,7 +419,7 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
     expect(screen.getByText(/Catalog ID: prod_rice_5kg/i)).toBeInTheDocument();
 
     // Switch back to Offers tab and inspect/edit offer -> surfaces rematch notification!
-    fireEvent.click(screen.getByRole('button', { name: /Offers & Exceptions/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Offers \(2\)/i }));
     const inspectBtns = screen.getAllByRole('button', { name: 'Inspect' });
     fireEvent.click(inspectBtns[0]);
     fireEvent.click(screen.getByRole('button', { name: /Save & Revalidate Corrections/i }));
@@ -485,8 +486,9 @@ describe('WIFRAN-005J-UAT-FIX-07 — UI 4-Step Consolidation, Automatic Stage In
     render(<ProductMatchingReview batchId="b-step4-preflight" offers={[]} onBack={vi.fn()} />);
 
     expect(await screen.findByText(/Step 4 — Pre-Publication Review & Publication/i)).toBeInTheDocument();
-    expect(screen.getByText(/Ready to Publish Now:/i)).toBeInTheDocument();
-    expect(screen.getByText(/Blocked \/ Excluded:/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Publish 0 Ready Offers/i })).toBeDisabled();
+    const step4Summary = screen.getByTestId('step4-authoritative-summary');
+    expect(step4Summary).toHaveTextContent('Total Effective');
+    expect(step4Summary).toHaveTextContent('Ready to Publish');
+    expect(screen.getByRole('button', { name: /Publish 0 Ready Offers \(Dev Test\)/i })).toBeDisabled();
   });
 });

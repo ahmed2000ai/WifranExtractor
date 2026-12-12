@@ -124,6 +124,9 @@ export interface PerLeafletBudgetStatus {
   fileFingerprint: string | null;
   capUsd: number;
   measuredUsd: number;
+  measuredSuccessfulUsd?: number;
+  measuredFailedUsd?: number;
+  releasedReservationsUsd?: number;
   reservedUsd: number;
   uncertainExposureUsd: number;
   totalExposureUsd: number;
@@ -182,7 +185,7 @@ export interface PerOfferCostAllocation {
  * Single authoritative cumulative AI spending ceiling per distinct leaflet/document
  * across its entire processing lifecycle (B1, metadata, B2, recovery, retries, matching).
  */
-export const LEAFLET_AI_CAP_USD = 2.50;
+export const LEAFLET_AI_CAP_USD = 4.85;
 
 /** @deprecated Legacy informational constants retained only for backward compatibility with older historical records. */
 export const DEFAULT_AUXILIARY_AI_CAP_USD = LEAFLET_AI_CAP_USD;

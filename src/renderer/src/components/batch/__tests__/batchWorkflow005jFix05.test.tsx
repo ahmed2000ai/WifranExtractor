@@ -237,7 +237,7 @@ describe('WIFRAN-005J-UAT-FIX-05 — UI 5-Step Workflow, Hybrid V3 Default, No P
       />
     );
 
-    expect(await screen.findByText(/Step 3 — Consolidated Operator Review/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Step 3 — Matching & Consolidated Review/i)).toBeInTheDocument();
     expect(screen.getByText(/Multi-City Scope Evidence: Multiple cities printed/i)).toBeInTheDocument();
     expect(screen.getByText(/⚠ ONE DAY ONLY Exception/i)).toBeInTheDocument();
 

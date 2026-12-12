@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import { GoogleGenAI, ServiceTier, ThinkingLevel } from '@google/genai';
-import { getGeminiApiKey, getVertexAiClient } from './geminiClient';
+import { ServiceTier, ThinkingLevel } from '@google/genai';
+import { getVertexAiClient, isVertexAiConfigured } from './geminiClient';
 import {
   sharedGeminiCostLedgerService,
   estimateConservativeGeminiRequestCostUsd,
@@ -10,6 +10,7 @@ import {
 import { recordApiTraceFromLedgerEntry } from '../trace/liveActivityTraceService';
 import { globalGeminiApiQueue } from './globalGeminiApiQueue';
 import { calculateGeminiCost } from '../../shared/utils/geminiPricingAndCostEstimator';
+import { LEAFLET_AI_CAP_USD } from '../../shared/types/costAccounting';
 import { summarizeBatchReviewTriage } from '../../shared/utils/reviewTriageClassifier';
 import { revalidateOfferItem } from '../../shared/utils/offerRevalidation';
 import {
@@ -440,9 +441,8 @@ export async function executeHydrogenHighRecovery(
   validationErrors: string[] = [],
   options?: HydrogenHighRecoveryOptions
 ): Promise<HydrogenHighRecoveryResult> {
-  const apiKey = getGeminiApiKey();
-  if (!apiKey && !options?.customClient) {
-    throw new Error('GEMINI_DEVELOPER_API_KEY is not configured for Hydrogen High recovery.');
+  if (!isVertexAiConfigured() && !options?.customClient) {
+    throw new Error('VERTEX_AI_NOT_CONFIGURED: GCP_PROJECT_ID and GOOGLE_APPLICATION_CREDENTIALS are required for Hydrogen High recovery.');
   }
 
   if (!fs.existsSync(cropImagePath)) {
@@ -454,10 +454,7 @@ export async function executeHydrogenHighRecovery(
     };
   }
 
-  const ai = options?.customClient || new GoogleGenAI({
-    apiKey: apiKey || 'test_key',
-    httpOptions: { timeout: 900000 } // 15 min Flex queue timeout
-  });
+  const ai = options?.customClient || getVertexAiClient();
 
   const imageBase64 = fs.readFileSync(cropImagePath).toString('base64');
   const ext = path.extname(cropImagePath).toLowerCase();
@@ -618,7 +615,7 @@ Return STRICT JSON:
       requestedMaxOutputTokens: HYDROGEN_RECOVERY_MAX_OUTPUT_TOKENS,
       effectiveMaxOutputTokens: HYDROGEN_RECOVERY_MAX_OUTPUT_TOKENS,
       recoveryReason: validationErrors.join(', ') || 'exception_conflict_recovery',
-      fallbackReason: params.isFallback ? 'gemini_developer_transient_failure' : null,
+      fallbackReason: null,
       apiCompleted: Boolean(params.resp),
       validationOutcome: params.resp ? 'valid' : 'api_error'
     });
@@ -632,11 +629,11 @@ Return STRICT JSON:
       durationMs: Math.max(1, Date.now() - recoveryStartMs),
       startedAt: recoveryStartedAt,
       completedAt: new Date().toISOString(),
-      providerUsed: 'gemini_developer',
+      providerUsed: 'vertex_ai',
       modelUsed: activeModelUsed,
       recordedAttemptRequestIds,
       circuitBroken: true,
-      error: 'CIRCUIT_BREAKER_OPEN: Gemini Developer API capacity circuit breaker open; Vertex fallback not authorized.'
+      error: 'CIRCUIT_BREAKER_OPEN: Vertex AI Flex capacity circuit breaker open; silent tier upgrade is prohibited.'
     };
   }
 
@@ -679,11 +676,11 @@ Return STRICT JSON:
         durationMs: Math.max(1, Date.now() - recoveryStartMs),
         startedAt: recoveryStartedAt,
         completedAt: new Date().toISOString(),
-        providerUsed: 'gemini_developer',
+        providerUsed: 'vertex_ai',
         modelUsed: activeModelUsed,
         recordedAttemptRequestIds,
         budgetPrevented: true,
-        error: recReserve.reason || 'LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $2.50 budget limit reached before recovery attempt.'
+        error: recReserve.reason || `LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $${LEAFLET_AI_CAP_USD.toFixed(2)} budget limit reached before recovery attempt.`
       };
     }
 
@@ -730,7 +727,7 @@ Return STRICT JSON:
         attemptNum: attempt,
         isFallback: false,
         modelId: 'gemini-4-hydrogen',
-        apiProvider: 'gemini_developer',
+        apiProvider: 'vertex_ai',
         requestedTier: 'flex',
         startedAtIso: attStartIso,
         completedAtIso: new Date().toISOString(),
@@ -749,7 +746,7 @@ Return STRICT JSON:
           attemptNum: attempt,
           isFallback: false,
           modelId: 'gemini-4-hydrogen',
-          apiProvider: 'gemini_developer',
+          apiProvider: 'vertex_ai',
           requestedTier: 'flex',
           startedAtIso: attStartIso,
           completedAtIso: new Date().toISOString(),
@@ -780,153 +777,19 @@ Return STRICT JSON:
         continue;
       }
 
-      // Check whether optional Vertex Standard fallback is authorized
-      if (!options?.allowVertexStandardFallback) {
-        return {
-          resolved: false,
-          repairedOffer: offer,
-          auditTrail: [],
-          durationMs: Math.max(1, Date.now() - recoveryStartMs),
-          startedAt: recoveryStartedAt,
-          completedAt: new Date().toISOString(),
-          providerUsed: 'gemini_developer',
-          modelUsed: activeModelUsed,
-          recordedAttemptRequestIds,
-          error: `API call failed: ${err.message}`
-        };
-      }
-
-      // Vertex Standard Fallback (Neon HIGH / Argon HIGH)
-      const fallbackModel = options.fallbackModel || 'gemini-4-neon';
-      const estimatedCostUsd = estimateConservativeGeminiRequestCostUsd({
-        modelId: fallbackModel,
-        stageCategory: 'b2_selective_crop',
-        requestPurpose: 'hydrogen_high_conflict_resolution',
-        thinkingLevel: 'HIGH',
-        maxOutputTokens: HYDROGEN_RECOVERY_MAX_OUTPUT_TOKENS,
-        imageByteLength: Buffer.byteLength(imageBase64, 'base64'),
-        promptCharLength: prompt.length,
-        tierConfirmedAsFlex: false
-      });
-
-      const fallbackReserve = options.batchId
-        ? sharedGeminiCostLedgerService.reserveLeafletBudget({
-            batchId: options.batchId,
-            estimatedCostUsd,
-            operationName: `hydrogen_high_vertex_fallback:${offer.sourceOfferId || 'unknown'}`,
-            leafletId: options.leafletId ?? null,
-            documentId: options.documentId ?? null,
-            fileFingerprint: options.fileFingerprint ?? null,
-            pageNumber: offer.pageNumber ?? null,
-            isPrimaryB1: false,
-            explicitLedgerPath: options.explicitLedgerPath
-          })
-        : { allowed: true as const, reservationId: undefined };
-
-      if (!fallbackReserve.allowed) {
-        return {
-          resolved: false,
-          repairedOffer: offer,
-          auditTrail: [],
-          durationMs: Math.max(1, Date.now() - recoveryStartMs),
-          startedAt: recoveryStartedAt,
-          completedAt: new Date().toISOString(),
-          recordedAttemptRequestIds,
-          budgetPrevented: true,
-          error: fallbackReserve.reason || 'LEAFLET_AI_CAP_EXCEEDED: Per-leaflet $2.50 cap reached before Vertex Standard fallback.'
-        };
-      }
-
-      const fbStartMs = Date.now();
-      const fbStartIso = new Date(fbStartMs).toISOString();
-      let fbDispatched = false;
-      try {
-        const vertexAi = options.customVertexClient || getVertexAiClient();
-        activeModelUsed = fallbackModel;
-        activeTierUsed = 'standard';
-        response = await globalGeminiApiQueue.enqueue(
-          `EXCEPTION_RECOVERY_VERTEX_FALLBACK:${offer.sourceOfferId || 'unknown'}`,
-          () => {
-            fbDispatched = true;
-            return vertexAi.models.generateContent({
-              model: fallbackModel,
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      inlineData: {
-                        mimeType,
-                        data: imageBase64
-                      }
-                    },
-                    {
-                      text: prompt
-                    }
-                  ]
-                }
-              ],
-              config: {
-                maxOutputTokens: HYDROGEN_RECOVERY_MAX_OUTPUT_TOKENS,
-                thinkingConfig: {
-                  thinkingLevel: ThinkingLevel.HIGH
-                }
-              }
-            });
-          }
-        );
-        recordRecoveryAttempt({
-          attemptNum: attempt,
-          isFallback: true,
-          modelId: fallbackModel,
-          apiProvider: 'vertex_ai',
-          requestedTier: 'standard',
-          startedAtIso: fbStartIso,
-          completedAtIso: new Date().toISOString(),
-          durationMs: Math.max(1, Date.now() - fbStartMs),
-          resp: response,
-          reserveId: fallbackReserve.reservationId,
-          estUsd: estimatedCostUsd
-        });
-        break;
-      } catch (vertexErr: any) {
-        if (vertexErr?.settlementFailed) {
-          throw vertexErr;
-        }
-        if (fbDispatched) {
-          recordRecoveryAttempt({
-            attemptNum: attempt,
-            isFallback: true,
-            modelId: fallbackModel,
-            apiProvider: 'vertex_ai',
-            requestedTier: 'standard',
-            startedAtIso: fbStartIso,
-            completedAtIso: new Date().toISOString(),
-            durationMs: Math.max(1, Date.now() - fbStartMs),
-            error: vertexErr,
-            reserveId: fallbackReserve.reservationId,
-            estUsd: estimatedCostUsd
-          });
-        } else if (options.batchId && fallbackReserve.reservationId) {
-          sharedGeminiCostLedgerService.releaseAuxiliaryReservation(
-            options.batchId,
-            fallbackReserve.reservationId,
-            options.explicitLedgerPath
-          );
-        }
-        return {
-          resolved: false,
-          repairedOffer: offer,
-          auditTrail: [],
-          durationMs: Math.max(1, Date.now() - recoveryStartMs),
-          startedAt: recoveryStartedAt,
-          completedAt: new Date().toISOString(),
-          providerUsed: 'vertex_ai',
-          modelUsed: activeModelUsed,
-          recordedAttemptRequestIds,
-          error: `Primary Developer API failed (${err.message}) and Vertex Standard fallback failed: ${vertexErr.message}`
-        };
-      }
+      // No silent tier upgrades under Vertex AI throttling
+      return {
+        resolved: false,
+        repairedOffer: offer,
+        auditTrail: [],
+        durationMs: Math.max(1, Date.now() - recoveryStartMs),
+        startedAt: recoveryStartedAt,
+        completedAt: new Date().toISOString(),
+        providerUsed: 'vertex_ai',
+        modelUsed: activeModelUsed,
+        recordedAttemptRequestIds,
+        error: `API call failed: ${err.message}`
+      };
     }
   }
 
@@ -1004,7 +867,7 @@ Return STRICT JSON:
             costUsd: costCalc?.totalCostUsd
           }
         : {}),
-      providerUsed: activeModelUsed.includes('hydrogen') ? 'gemini_developer' : 'vertex_ai',
+      providerUsed: 'vertex_ai',
       modelUsed: activeModelUsed,
       durationMs,
       startedAt: recoveryStartedAt,
@@ -1131,7 +994,7 @@ Return STRICT JSON:
           costUsd: costCalc?.totalCostUsd
         }
       : {}),
-    providerUsed: activeModelUsed.includes('hydrogen') ? 'gemini_developer' : 'vertex_ai',
+    providerUsed: 'vertex_ai',
     modelUsed: activeModelUsed,
     durationMs,
     startedAt: recoveryStartedAt,

@@ -37,35 +37,39 @@ describe('End-to-End Hydrogen Flex UI Routing Integration', () => {
   // --------------------------------------------------------------------------
   // 1. Client Precedence & Fail-Closed Guard
   // --------------------------------------------------------------------------
-  describe('1. Client Precedence & Fail-Closed Guard', () => {
-    it('initializes Gemini Developer API client as primary default when GEMINI_DEVELOPER_API_KEY is present', () => {
+  describe('1. Client Precedence & Fail-Closed Guard (FO-04 Vertex AI-Only)', () => {
+    it('routes getGeminiClient exclusively to Vertex AI and rejects Developer API', () => {
       process.env.GEMINI_DEVELOPER_API_KEY = 'AIzaSyFakeDevKeyForTesting1234567890';
-      delete process.env.GEMINI_API_BACKEND;
-
-      const client = getGeminiClient();
-      expect(client).toBeDefined();
-      expect((client as any).vertexai).toBeFalsy();
-    });
-
-    it('fails closed with MISSING_GEMINI_DEVELOPER_API_KEY when key is missing, refusing silent fallback to Vertex AI', () => {
-      delete process.env.GEMINI_DEVELOPER_API_KEY;
-      delete process.env.GEMINI_API_KEY;
-      delete process.env.GEMINI_API_BACKEND;
-      // Even if Vertex credentials exist in environment
-      process.env.GOOGLE_APPLICATION_CREDENTIALS = 'f:/fake/service-account.json';
-      process.env.GCP_PROJECT_ID = 'wifran-fake-project';
-
-      expect(() => getGeminiClient()).toThrow(/MISSING_GEMINI_DEVELOPER_API_KEY/);
-      expect(isGeminiConfigured()).toBe(false);
-    });
-
-    it('preserves Vertex AI as an explicitly selectable rollback option when GEMINI_API_BACKEND=vertex', () => {
-      process.env.GEMINI_API_BACKEND = 'vertex';
       delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
       delete process.env.GCP_PROJECT_ID;
 
-      // When requested explicitly without creds, throws MISSING_VERTEX_CREDENTIALS
-      expect(() => getGeminiClient()).toThrow(/MISSING_VERTEX_CREDENTIALS/);
+      // FO-04: Developer API key alone never authenticates operational calls
+      expect(isGeminiConfigured()).toBe(false);
+      expect(() => getGeminiClient('gemini_developer')).toThrow(/DEVELOPER_API_RETIRED/);
+      expect(() => getGeminiClient()).toThrow(/VERTEX_AI_NOT_CONFIGURED/);
+    });
+
+    it('fails closed with VERTEX_AI_NOT_CONFIGURED when Vertex credentials are missing', () => {
+      delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+      delete process.env.GCP_PROJECT_ID;
+
+      expect(() => getGeminiClient()).toThrow(/VERTEX_AI_NOT_CONFIGURED/);
+      expect(isGeminiConfigured()).toBe(false);
+    });
+
+    it('initializes Vertex AI client cleanly when valid service account file and GCP_PROJECT_ID exist', () => {
+      const fakeSa = path.join(process.cwd(), 'temp_test_sa_cred.json');
+      fs.writeFileSync(fakeSa, '{}');
+      try {
+        process.env.GOOGLE_APPLICATION_CREDENTIALS = fakeSa;
+        process.env.GCP_PROJECT_ID = 'wifran-fake-project';
+        const client = getGeminiClient();
+        expect(client).toBeDefined();
+        expect((client as any).vertexai).toBe(true);
+        expect(isGeminiConfigured()).toBe(true);
+      } finally {
+        fs.rmSync(fakeSa, { force: true });
+      }
     });
   });
 
@@ -92,13 +96,12 @@ describe('End-to-End Hydrogen Flex UI Routing Integration', () => {
       expect(standardPricing.thinkingPerMillion).toBe(7.50);
     });
 
-    it('defaults estimateBatchApiCost and batch manifest model to gemini-4-hydrogen', () => {
+    it('defaults estimateBatchApiCost according to scheduled active model and flex tier', () => {
       const estimate = estimateBatchApiCost({
         targetPageCount: 10,
         extractionPipelineMode: 'hybrid_v3'
       });
-      // Should use Hydrogen Flex rates
-      expect(estimate.modelId).toBe('gemini-4-hydrogen');
+      expect(['gemini-3.8-flash', 'gemini-4-hydrogen']).toContain(estimate.modelId);
       expect(estimate.tier).toBe('flex');
     });
   });
@@ -189,6 +192,11 @@ describe('End-to-End Hydrogen Flex UI Routing Integration', () => {
       const testWorkspace = path.join(process.cwd(), 'temp_test_recovery_ws');
       fs.mkdirSync(testWorkspace, { recursive: true });
 
+      const cropPath = path.join(testWorkspace, 'crops');
+      fs.mkdirSync(cropPath, { recursive: true });
+      const sampleCropFile = path.join(cropPath, 'conflicted_item_001.webp');
+      fs.writeFileSync(sampleCropFile, Buffer.from('fake_crop'));
+
       const stagedDraftPath = path.join(testWorkspace, 'staged-draft.json');
       const sampleItem = {
         sourceOfferId: 'conflicted_item_001',
@@ -196,6 +204,7 @@ describe('End-to-End Hydrogen Flex UI Routing Integration', () => {
         titleAr: 'بسكويت غامض',
         priceAfter: 12.5,
         status: 'blocked',
+        croppedEvidenceLocalPath: sampleCropFile,
         conflictCodes: ['EN_AR_WEIGHT_VOLUME_CONFLICT'],
         quarantineReasons: ['EN_AR_WEIGHT_VOLUME_CONFLICT'],
         canonical: {
@@ -209,11 +218,6 @@ describe('End-to-End Hydrogen Flex UI Routing Integration', () => {
         header: { leafletId: 'test_leaflet' },
         items: [sampleItem]
       }, null, 2));
-
-      // Fake crop image
-      const cropPath = path.join(testWorkspace, 'crops');
-      fs.mkdirSync(cropPath, { recursive: true });
-      fs.writeFileSync(path.join(cropPath, 'conflicted_item_001.webp'), Buffer.from('fake_crop'));
 
       const fakeLeaflet: LeafletBatchItem = {
         leafletId: 'test_leaflet',
@@ -284,6 +288,8 @@ describe('End-to-End Hydrogen Flex UI Routing Integration', () => {
         costUsd: 0.0039 // (1200 * 0.75 + 800 * 3.75) / 1M = $0.0039
       };
 
+      const ledgerDir = path.join(process.cwd(), 'Extracts/batches/batch_test_recovery');
+      fs.rmSync(ledgerDir, { recursive: true, force: true });
       try {
         const result = await sharedBatchOrchestrationService.runAutomaticExceptionRecoveryPass(
           fakeLeaflet,
@@ -303,6 +309,7 @@ describe('End-to-End Hydrogen Flex UI Routing Integration', () => {
         expect(updatedDraft.items[0].total_content_value).toBe(540);
       } finally {
         fs.rmSync(testWorkspace, { recursive: true, force: true });
+        fs.rmSync(ledgerDir, { recursive: true, force: true });
       }
     });
   });

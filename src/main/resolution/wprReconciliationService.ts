@@ -29,6 +29,7 @@ import {
 import { parseStrictJsonNoDuplicateKeys, sha256Hex } from './pythonCompatibleSerializer'
 import { parseAndValidateWprOutputJson } from './wprOutputValidator'
 import { getCommonTaxonomyCategory, isNonGroceryTaxonomyId, taxonomyIdToDeterministicUuid } from './taxonomyV1Registry'
+import { countUnexportedWprOffers } from '../../shared/utils/batchWorkflowState'
 import { evaluateBatchEpochStaleness, loadSystemRuntimeState } from './wprSessionEpochGuard'
 
 export class WprReconciliationService {
@@ -333,6 +334,12 @@ export class WprReconciliationService {
       activeBatches.some((b) => b.status !== 'imported' && b.status !== 'reconciled')
     ) {
       throw new Error('WPR_INCOMPLETE_BATCHES: All active resolution batches must be imported and validated before reconciliation.')
+    }
+    const unexportedCount = countUnexportedWprOffers({ currentOffers: params.offers, wprSession: session })
+    if (unexportedCount > 0) {
+      throw new Error(
+        `WPR_SUPPLEMENTAL_EXPORT_REQUIRED: ${unexportedCount} eligible extracted offer(s) are not yet covered by active WPR batches. Export and resolve the supplemental WPR batch before final reconciliation.`
+      )
     }
 
     // Load latest live catalog snapshot if pgClient supplied (required for operational live_db sessions!)
@@ -787,6 +794,28 @@ export class WprReconciliationService {
                 primaryTaxonomy = primaryTaxonomy || link.category
                 existingMatchesCount++
               }
+              if (link.exact_identity_candidate && om.matches.length === 1 && om.scope === 'single') {
+                exactIdentityCandidate = true
+              }
+              const isSufficientReusedIdentity =
+                Boolean(reusedLive) &&
+                reusedLive?.is_active !== false &&
+                reusedModStatus !== 'rejected' &&
+                reusedModStatus !== 'disputed' &&
+                (reusedLive?.identity_quality === 'supported' ||
+                  (reusedLive?.identity_quality == null && reusedLive?.verification_status === 'verified'))
+              if (
+                link.quality === 'supported' &&
+                link.exact_identity_candidate &&
+                om.scope === 'single' &&
+                om.coverage === 'complete' &&
+                om.matches.length === 1 &&
+                !link.source_correction &&
+                isSufficientReusedIdentity &&
+                !commSafeguard.suppressUnitPrice
+              ) {
+                exactComparisonAllowed = true
+              }
               memberLinks.push({
                 targetKind: 'existing',
                 existingProductId: target.id,
@@ -821,6 +850,21 @@ export class WprReconciliationService {
               }
               if (link.exact_identity_candidate && om.matches.length === 1 && om.scope === 'single') {
                 exactIdentityCandidate = true
+              }
+              // Newly created supported single-SKU catalog products are eligible for exact comparison
+              // whenever association quality, scope, coverage, and unit-pricing checks are all satisfied.
+              const isSupportedNewProduct = target.quality === 'supported'
+              if (
+                link.quality === 'supported' &&
+                link.exact_identity_candidate &&
+                om.scope === 'single' &&
+                om.coverage === 'complete' &&
+                om.matches.length === 1 &&
+                !link.source_correction &&
+                isSupportedNewProduct &&
+                !commSafeguard.suppressUnitPrice
+              ) {
+                exactComparisonAllowed = true
               }
               memberLinks.push({
                 targetKind: 'new',
@@ -864,8 +908,8 @@ export class WprReconciliationService {
           reconciledTemporaryKey: primaryTempKey,
           existingProductId: primaryExistingId,
           associationQuality: primaryQual,
-          exactIdentityCandidate,
-          exactComparisonAllowed,
+          exactIdentityCandidate: !requiresExceptionalReview && exactIdentityCandidate,
+          exactComparisonAllowed: !requiresExceptionalReview && exactComparisonAllowed,
           publicationReady,
           requiresExceptionalReview,
           reviewReasons,

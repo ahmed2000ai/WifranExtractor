@@ -14,6 +14,8 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, statSync } from 'fs'
 import { basename, dirname, join } from 'path'
 import { createHash } from 'crypto'
+import { LEAFLET_AI_CAP_USD } from '../../shared/types/costAccounting'
+import { resolveOperationalRootDir, assertSafeOperationalWritePath } from '../config/operationalPaths'
 import { SupabaseClient } from '@supabase/supabase-js'
 import {
   MatchingRunManifest,
@@ -110,6 +112,9 @@ export class CatalogMatchingOrchestrator {
     evidenceOverlay?: MatchingEvidenceOverlayService,
     private customBatchesBaseDir?: string
   ) {
+    if (customBatchesBaseDir) {
+      assertSafeOperationalWritePath(customBatchesBaseDir, 'matching-batches-dir')
+    }
     this.brandGroupingService = brandGroupingService || new BrandGroupingService(evidenceOverlay)
     this.cacheService = cacheService || new VerifiedMatchCacheService(undefined, 'production')
     this.devCacheService = cacheService || new VerifiedMatchCacheService(undefined, 'development')
@@ -119,12 +124,7 @@ export class CatalogMatchingOrchestrator {
   public getMatchingDir(batchId: string): string {
     const base =
       this.customBatchesBaseDir ||
-      join(
-        process.cwd(),
-        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
-          ? 'workspaces_uat/batches'
-          : 'Extracts/batches'
-      )
+      resolveOperationalRootDir('batches')
     return join(base, batchId, 'catalog-matching')
   }
 
@@ -135,12 +135,7 @@ export class CatalogMatchingOrchestrator {
   public getLegacyWprManifestPath(batchId: string): string {
     const base =
       this.customBatchesBaseDir ||
-      join(
-        process.cwd(),
-        process.env.WIFRAN_OFFLINE_UAT === '1' || process.env.WIFRAN_DEV_UAT_HARNESS === '1'
-          ? 'workspaces_uat/batches'
-          : 'Extracts/batches'
-      )
+      resolveOperationalRootDir('batches')
     return join(base, batchId, 'catalog-matching-manifest.json')
   }
 
@@ -1580,7 +1575,7 @@ export class CatalogMatchingOrchestrator {
         if (!activeMultiReserve?.allowed || workingChunkItems.length === 0) {
           const capReason =
             excludedBudgetReasons.join(' | ') ||
-            `LEAFLET_AI_CAP_EXCEEDED: Participating leaflet(s) exhausted the $2.50 AI spending allowance.`
+            `LEAFLET_AI_CAP_EXCEEDED: Participating leaflet(s) exhausted the $${LEAFLET_AI_CAP_USD.toFixed(2)} AI spending allowance.`
           reqRecord.executionStatus = 'cancelled'
           reqRecord.validated = false
           reqRecord.finishedAt = new Date().toISOString()
@@ -1963,7 +1958,7 @@ export class CatalogMatchingOrchestrator {
                   stageCategory: 'catalog_matching',
                   requestPurpose: 'catalog_matching_chunk',
                   modelId: evalResult.usage.modelId || 'gemini-4-hydrogen',
-                  apiProvider: evalResult.usage.apiProvider || (process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'gemini_developer'),
+                  apiProvider: evalResult.usage.apiProvider || (process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'vertex_ai'),
                   requestedTier: evalResult.usage.executionTier || 'flex',
                   startedAt: reqStartedAtIso,
                   completedAt: finishedIso,
@@ -2144,7 +2139,7 @@ export class CatalogMatchingOrchestrator {
                   stageCategory: 'catalog_matching',
                   requestPurpose: 'catalog_matching_chunk',
                   modelId: errUsage?.modelId || 'gemini-4-hydrogen',
-                  apiProvider: errUsage?.apiProvider || (process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'gemini_developer'),
+                  apiProvider: errUsage?.apiProvider || (process.env.WIFRAN_OFFLINE_UAT === '1' ? 'mock' : 'vertex_ai'),
                   requestedTier: errUsage?.executionTier || 'flex',
                   startedAt: reqStartedAtIso,
                   completedAt: finishedIso,

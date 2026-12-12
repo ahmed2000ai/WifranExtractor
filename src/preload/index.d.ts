@@ -258,6 +258,15 @@ declare global {
           autoRunCatalogMatching?: boolean
           targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
         }) => Promise<import('../shared/types/batchExtraction').BatchManifest>
+        retryFailedPages: (input: {
+          batchId: string
+          leafletId?: string
+          hybridV3ExplicitAuthorization?: boolean
+          hybridV3FeatureEnabled?: boolean
+          hybridV3ExplicitLiveAuthorization?: boolean
+          approvedMaxBudgetUsd?: number | null
+          targetDatabaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
+        }) => Promise<import('../shared/types/batchExtraction').BatchManifest>
         runExceptionRecovery: (input: {
           batchId: string
           leafletId?: string
@@ -447,6 +456,7 @@ declare global {
         exportBatches: (input: {
           batchId: string
           regenerate?: boolean
+          supplemental?: boolean
           excludeAlreadyPublished?: boolean
           databaseContext?: 'PRODUCTION_UI' | 'DEVELOPMENT_TEST'
           allowOfflineEmptyCatalog?: boolean

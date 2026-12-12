@@ -12,11 +12,13 @@ const WORKFLOW_STEPS: Array<{ num: BatchWorkflowStepNumber; label: string; short
 interface BatchWorkflowStepperProps {
   currentStep: BatchWorkflowStepNumber;
   onStepClick?: (step: BatchWorkflowStepNumber) => void;
+  disabledSteps?: BatchWorkflowStepNumber[];
 }
 
 export const BatchWorkflowStepper: React.FC<BatchWorkflowStepperProps> = ({
   currentStep,
-  onStepClick
+  onStepClick,
+  disabledSteps = []
 }) => {
   return (
     <nav
@@ -26,7 +28,8 @@ export const BatchWorkflowStepper: React.FC<BatchWorkflowStepperProps> = ({
       {WORKFLOW_STEPS.map((s) => {
         const isCurrent = s.num === currentStep;
         const isDone = s.num < currentStep;
-        const canClick = Boolean(onStepClick && s.num !== currentStep);
+        const isDisabled = disabledSteps.includes(s.num);
+        const canClick = Boolean(onStepClick && s.num !== currentStep && !isDisabled);
 
         return (
           <button

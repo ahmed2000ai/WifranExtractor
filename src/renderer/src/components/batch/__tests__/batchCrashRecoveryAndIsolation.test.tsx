@@ -258,7 +258,7 @@ describe('WIFRAN — White-Screen Failure Diagnosis, ErrorBoundary & UI Stabilit
     );
 
     expect(screen.queryByText(/Unknown \/ Not Yet Verified/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/Developer API FLEX/i)).toBeInTheDocument();
+    expect(screen.getByText(/Vertex AI FLEX/i)).toBeInTheDocument();
     expect(screen.getByText(/✓ Verified/i)).toBeInTheDocument();
   });
 

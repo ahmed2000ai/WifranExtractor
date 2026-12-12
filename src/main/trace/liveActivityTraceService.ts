@@ -1,7 +1,7 @@
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { BrowserWindow } from 'electron';
+import { resolveOperationalRootDir, assertSafeOperationalWritePath } from '../config/operationalPaths';
 
 export type TraceCategory =
   | 'workflow'
@@ -125,16 +125,16 @@ export class LiveActivityTraceService {
   private batchesBaseDir: string;
 
   constructor(customBatchesBaseDir?: string) {
+    if (customBatchesBaseDir) {
+      assertSafeOperationalWritePath(customBatchesBaseDir, 'trace-batches-dir');
+    }
     this.batchesBaseDir =
       customBatchesBaseDir ||
-      (process.env.VITEST === 'true'
-        ? path.join(os.tmpdir(), `wifran-vitest-${process.pid}`, 'batches')
-        : process.env.WIFRAN_OFFLINE_UAT === '1'
-          ? path.join(process.cwd(), 'workspaces_uat', 'batches')
-          : path.join(process.cwd(), 'Extracts', 'batches'));
+      resolveOperationalRootDir('batches');
   }
 
   public setBatchesBaseDir(dir: string): void {
+    assertSafeOperationalWritePath(dir, 'trace-batches-dir');
     this.batchesBaseDir = dir;
   }
 

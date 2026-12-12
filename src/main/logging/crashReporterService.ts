@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as logger from './logger';
+import { resolveOperationalRootDir } from '../config/operationalPaths';
 
 const SENSITIVE_KEY_REGEX = /(key|secret|token|auth|password|credential|bearer)=?[^\s&"']*/gi;
 
@@ -22,10 +23,7 @@ export class CrashReporterService {
     if (customLogPath) {
       this.logFilePath = customLogPath;
     } else {
-      const baseDir =
-        process.env.WIFRAN_OFFLINE_UAT === '1'
-          ? path.join(process.cwd(), 'workspaces_uat', 'logs')
-          : path.join(process.cwd(), 'Extracts', 'logs');
+      const baseDir = path.join(resolveOperationalRootDir('extracts'), 'logs');
       this.logFilePath = path.join(baseDir, 'renderer-diagnostics.log');
     }
   }

@@ -8,12 +8,15 @@ import { PipelineProvider } from './context/PipelineContext'
 import { useAppHealth } from './hooks/useAppHealth'
 import { StatusBadge } from './components/StatusBadge'
 import { ErrorBoundary } from './components/common/ErrorBoundary'
+import { installFindInPage } from './components/common/findInPage'
 
 function App(): JSX.Element {
   const [activeTab, setActiveTab] = useState('import')
   const [importResetNonce, setImportResetNonce] = useState(0)
   const { health } = useAppHealth()
   const isOfflineUat = Boolean(health?.isOfflineUat)
+
+  useEffect(() => installFindInPage(), [])
 
   const handleNavigateTab = (target: string) => {
     if (target === 'import') {

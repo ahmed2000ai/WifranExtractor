@@ -842,7 +842,13 @@ async function resolveLatestUndoTarget(
      FROM public.publication_operations
      WHERE undo_target_operation_id IS NULL
        AND status IN ('completed', 'undo_cleanup_pending', 'undone')
-       AND (inserted_offers_count + updated_offers_count + created_products_count) > 0
+       AND (
+         (inserted_offers_count + updated_offers_count + created_products_count) > 0
+         OR EXISTS (
+           SELECT 1 FROM public.publication_journal_mutations pjm
+           WHERE pjm.publish_operation_id = public.publication_operations.publish_operation_id
+         )
+       )
      ORDER BY completed_at DESC NULLS LAST, started_at DESC
      LIMIT 1`
   )
@@ -884,7 +890,13 @@ async function resolveLatestUndoTarget(
        FROM public.publication_operations
        WHERE undo_target_operation_id IS NULL
          AND status IN ('completed', 'undo_cleanup_pending')
-         AND (inserted_offers_count + updated_offers_count + created_products_count) > 0
+         AND (
+           (inserted_offers_count + updated_offers_count + created_products_count) > 0
+           OR EXISTS (
+             SELECT 1 FROM public.publication_journal_mutations pjm
+             WHERE pjm.publish_operation_id = public.publication_operations.publish_operation_id
+           )
+         )
        ORDER BY completed_at DESC NULLS LAST, started_at DESC
        LIMIT 1`
     )
@@ -979,86 +991,305 @@ async function checkUndoConflictsAndDependencies(params: {
     'brand_aliases'
   ])
 
-  const hasRepairsLedgerRes = await params.client.query<{ reg: string | null }>(
-    `SELECT to_regclass('public.migration_applied_repairs')::text AS reg`
-  )
-  const hasRepairsLedger = Boolean(hasRepairsLedgerRes.rows[0]?.reg)
+  const checkableTables = [
+    'offers',
+    'products',
+    'product_aliases',
+    'product_images',
+    'offer_display_images',
+    'offer_product_associations',
+    'offer_sources',
+    'brands',
+    'brand_aliases'
+  ] as const
+  const checkableSet = new Set<string>(checkableTables)
+  const relevantMutations = params.mutations.filter((m) => checkableSet.has(m.tableName) && !m.reusedExisting)
 
-  const checkDependencyFailClosed = async (
-    tbl: string,
-    col: string,
-    val: string,
-    conflictMsg: string
-  ) => {
-    const existsRes = await params.client.query<{ reg: string | null }>(
-      `SELECT to_regclass($1)::text AS reg`,
-      [`public.${tbl}`]
+  // Track latest mutation id per (tableName, recordPk) cleanly in O(N)
+  const latestMutIdByKey = new Map<string, string>()
+  for (const m of params.mutations) {
+    latestMutIdByKey.set(`${m.tableName}:${m.recordPk}`, m.id)
+  }
+
+  // Bulk preload existing table flags (single query instead of 3+ per offer)
+  const regRes = await params.client.query<{
+    repairs: string | null
+    saved_offers: string | null
+    shopping_list_items: string | null
+    issue_reports: string | null
+    brand_aliases: string | null
+  }>(
+    `SELECT to_regclass('public.migration_applied_repairs')::text AS repairs,
+            to_regclass('public.saved_offers')::text AS saved_offers,
+            to_regclass('public.shopping_list_items')::text AS shopping_list_items,
+            to_regclass('public.issue_reports')::text AS issue_reports,
+            to_regclass('public.brand_aliases')::text AS brand_aliases`
+  )
+  const hasRepairsLedger = Boolean(regRes.rows[0]?.repairs)
+  const optionalTableReg: Record<string, boolean> = {
+    saved_offers: Boolean(regRes.rows[0]?.saved_offers),
+    shopping_list_items: Boolean(regRes.rows[0]?.shopping_list_items),
+    issue_reports: Boolean(regRes.rows[0]?.issue_reports),
+    brand_aliases: Boolean(regRes.rows[0]?.brand_aliases)
+  }
+
+  // Bulk preload live rows once per table
+  const liveRowsByKey = new Map<string, Record<string, any>>()
+  const pksByTable = new Map<string, string[]>()
+  for (const m of relevantMutations) {
+    let arr = pksByTable.get(m.tableName)
+    if (!arr) {
+      arr = []
+      pksByTable.set(m.tableName, arr)
+    }
+    arr.push(m.recordPk)
+  }
+  const sourceIdsNeeded = new Set<string>()
+  const repairKeysNeeded = new Set<string>()
+
+  for (const [tbl, rawPks] of pksByTable.entries()) {
+    const uniquePks = Array.from(new Set(rawPks))
+    if (uniquePks.length === 0) continue
+    const liveRes = await params.client.query<Record<string, any>>(
+      tbl === 'products'
+        ? `SELECT * FROM public.products WHERE id = ANY($1::bigint[])`
+        : `SELECT * FROM public.${tbl} WHERE id::text = ANY($1::text[])`,
+      [tbl === 'products' ? uniquePks.map((v) => Number(v)) : uniquePks]
     )
-    if (!existsRes.rows[0]?.reg) return
+    for (const row of liveRes.rows || []) {
+      const pkStr = String(row.id)
+      liveRowsByKey.set(`${tbl}:${pkStr}`, row)
+      if (tbl === 'offers' && row.source_id) {
+        sourceIdsNeeded.add(String(row.source_id))
+      }
+    }
+  }
+  for (const m of relevantMutations) {
+    if ((m.mutationType === 'insert' || m.mutationType === 'update') && m.postState && typeof m.postState === 'object') {
+      if (latestMutIdByKey.get(`${m.tableName}:${m.recordPk}`) === m.id) {
+        repairKeysNeeded.add(`${m.tableName}:${m.recordPk}`)
+      }
+    }
+  }
+
+  const offerSourcesById = new Map<string, Record<string, any>>()
+  if (sourceIdsNeeded.size > 0) {
+    const srcRes = await params.client.query<Record<string, any>>(
+      `SELECT * FROM public.offer_sources WHERE id::text = ANY($1::text[])`,
+      [Array.from(sourceIdsNeeded)]
+    )
+    for (const row of srcRes.rows || []) {
+      offerSourcesById.set(String(row.id), row)
+    }
+  }
+
+  const repairsByTableAndPk = new Map<string, Array<Record<string, any>>>()
+  if (hasRepairsLedger && repairKeysNeeded.size > 0) {
+    const repRes = await params.client.query<Record<string, any>>(
+      `SELECT table_name, record_pk, pre_state, post_state, repair_reason
+       FROM public.migration_applied_repairs
+       WHERE reverted_at IS NULL
+         AND (table_name || ':' || record_pk) = ANY($1::text[])
+       ORDER BY sequence_no ASC`,
+      [Array.from(repairKeysNeeded)]
+    )
+    for (const r of repRes.rows || []) {
+      const key = `${r.table_name}:${r.record_pk}`
+      let list = repairsByTableAndPk.get(key)
+      if (!list) {
+        list = []
+        repairsByTableAndPk.set(key, list)
+      }
+      list.push({ pre_state: r.pre_state, post_state: r.post_state, repair_reason: r.repair_reason })
+    }
+  }
+
+  // Bulk offer dependency checks across all inserted offers
+  const insertedOfferPks = Array.from(
+    new Set(relevantMutations.filter((m) => m.tableName === 'offers' && m.mutationType === 'insert').map((m) => m.recordPk))
+  )
+  const savedOfferDepSet = new Set<string>()
+  const shoppingListDepSet = new Set<string>()
+  const issueReportDepSet = new Set<string>()
+  const subsequentOpByOfferPk = new Map<string, string>()
+
+  const checkBulkOfferDepFailClosed = async (
+    tbl: 'saved_offers' | 'shopping_list_items' | 'issue_reports',
+    targetSet: Set<string>,
+    failClosedLabel: string
+  ) => {
+    if (insertedOfferPks.length === 0 || !optionalTableReg[tbl]) return
     try {
-      const ref = await params.client.query<{ c: string }>(
-        `SELECT count(*)::text AS c FROM public.${tbl} WHERE ${col} = $1`,
-        [val]
+      const res = await params.client.query<{ offer_id: string }>(
+        `SELECT DISTINCT offer_id::text AS offer_id FROM public.${tbl} WHERE offer_id::text = ANY($1::text[])`,
+        [insertedOfferPks]
       )
-      if (parseInt(ref.rows[0]?.c || '0', 10) > 0) {
-        blockedReasons.push(conflictMsg)
+      for (const r of res.rows || []) {
+        if (r?.offer_id != null) targetSet.add(String(r.offer_id))
       }
     } catch (depErr: any) {
       blockedReasons.push(
-        `DEPENDENCY_CHECK_FAILED: Failed verifying references in public.${tbl} for ${col}=${val} (${depErr?.message || depErr}). Failing closed.`
+        `DEPENDENCY_CHECK_FAILED: Failed verifying references in public.${tbl} for ${failClosedLabel} (${depErr?.message || depErr}). Failing closed.`
       )
     }
   }
 
-  // Verify post-state integrity and external references for every mutated row (REV-07, REV-08, era-aware)
-  for (const m of params.mutations) {
-    if (!['offers', 'products', 'product_aliases', 'product_images', 'offer_display_images', 'offer_product_associations', 'offer_sources', 'brands', 'brand_aliases'].includes(m.tableName)) {
-      continue
-    }
-    if (m.reusedExisting) continue
+  await checkBulkOfferDepFailClosed('saved_offers', savedOfferDepSet, 'inserted offers')
+  await checkBulkOfferDepFailClosed('shopping_list_items', shoppingListDepSet, 'inserted offers')
+  await checkBulkOfferDepFailClosed('issue_reports', issueReportDepSet, 'inserted offers')
 
-    const curRes = await params.client.query<Record<string, any>>(
-      `SELECT * FROM public.${m.tableName} WHERE id = $1 LIMIT 1`,
-      [m.tableName === 'products' ? Number(m.recordPk) : m.recordPk]
+  if (insertedOfferPks.length > 0) {
+    const subMutRes = await params.client.query<{ record_pk: string; publish_operation_id: string }>(
+      `SELECT DISTINCT ON (pjm.record_pk) pjm.record_pk, pjm.publish_operation_id
+       FROM public.publication_journal_mutations pjm
+       JOIN public.publication_operations po ON po.publish_operation_id = pjm.publish_operation_id
+       WHERE pjm.table_name = 'offers'
+         AND pjm.record_pk = ANY($1::text[])
+         AND pjm.publish_operation_id <> $2
+         AND po.status = 'completed'
+         AND po.completed_at > $3::timestamptz
+       ORDER BY pjm.record_pk, po.completed_at DESC`,
+      [insertedOfferPks, params.target.publishOperationId, params.target.completedAt || params.target.startedAt]
     )
+    for (const r of subMutRes.rows || []) {
+      subsequentOpByOfferPk.set(String(r.record_pk), String(r.publish_operation_id))
+    }
+  }
+
+  // Bulk offer_sources external offer check
+  const insertedSourcePks = Array.from(
+    new Set(relevantMutations.filter((m) => m.tableName === 'offer_sources' && m.mutationType === 'insert').map((m) => m.recordPk))
+  )
+  const offersBySourcePk = new Map<string, string[]>()
+  if (insertedSourcePks.length > 0) {
+    const extSrcRes = await params.client.query<{ source_id: string; id: string }>(
+      `SELECT source_id::text AS source_id, id::text AS id FROM public.offers WHERE source_id::text = ANY($1::text[])`,
+      [insertedSourcePks]
+    )
+    for (const r of extSrcRes.rows || []) {
+      const sKey = String(r.source_id)
+      let arr = offersBySourcePk.get(sKey)
+      if (!arr) {
+        arr = []
+        offersBySourcePk.set(sKey, arr)
+      }
+      arr.push(String(r.id))
+    }
+  }
+
+  // Bulk created product external dependency checks
+  const deletingProdNumPks = Array.from(deletingProductIds).map((v) => Number(v))
+  const offerHasProdIdCol = !tableColsMap.get('offers') || tableColsMap.get('offers')!.has('product_id')
+  const offersByProdPk = new Map<string, string[]>()
+  const aliasesByProdPk = new Map<string, string[]>()
+  const imagesByProdPk = new Map<string, string[]>()
+  const assocsByProdPk = new Map<string, string[]>()
+
+  if (deletingProdNumPks.length > 0) {
+    const collectByProd = (rows: Array<{ product_id: any; id: any }>, dest: Map<string, string[]>) => {
+      for (const r of rows) {
+        const pKey = String(r.product_id)
+        let arr = dest.get(pKey)
+        if (!arr) {
+          arr = []
+          dest.set(pKey, arr)
+        }
+        arr.push(String(r.id))
+      }
+    }
+    if (offerHasProdIdCol) {
+      const extOffRes = await params.client.query<{ product_id: string; id: string }>(
+        `SELECT product_id::text AS product_id, id::text AS id FROM public.offers WHERE product_id = ANY($1::bigint[])`,
+        [deletingProdNumPks]
+      )
+      collectByProd(extOffRes.rows || [], offersByProdPk)
+    }
+    const extAlRes = await params.client.query<{ product_id: string; id: string }>(
+      `SELECT product_id::text AS product_id, id::text AS id FROM public.product_aliases WHERE product_id = ANY($1::bigint[])`,
+      [deletingProdNumPks]
+    )
+    collectByProd(extAlRes.rows || [], aliasesByProdPk)
+
+    const extImgRes = await params.client.query<{ product_id: string; id: string }>(
+      `SELECT product_id::text AS product_id, id::text AS id FROM public.product_images WHERE product_id = ANY($1::bigint[])`,
+      [deletingProdNumPks]
+    )
+    collectByProd(extImgRes.rows || [], imagesByProdPk)
+
+    if ((tableColsMap.get('offer_product_associations')?.size || 0) > 0) {
+      const extAssocRes = await params.client.query<{ product_id: string; id: string }>(
+        `SELECT product_id::text AS product_id, id::text AS id FROM public.offer_product_associations WHERE product_id = ANY($1::bigint[])`,
+        [deletingProdNumPks]
+      )
+      collectByProd(extAssocRes.rows || [], assocsByProdPk)
+    }
+  }
+
+  // Bulk created brand external dependency checks
+  const deletingBrandPkList = Array.from(deletingBrandIds)
+  const prodIdsByBrandPk = new Map<string, string[]>()
+  const offerIdsByBrandPk = new Map<string, string[]>()
+  const aliasIdsByBrandPk = new Map<string, string[]>()
+  if (deletingBrandPkList.length > 0) {
+    const collectByBrand = (rows: Array<{ brand_id: any; id: any }>, dest: Map<string, string[]>) => {
+      for (const r of rows) {
+        const bKey = String(r.brand_id)
+        let arr = dest.get(bKey)
+        if (!arr) {
+          arr = []
+          dest.set(bKey, arr)
+        }
+        arr.push(String(r.id))
+      }
+    }
+    const extBpRes = await params.client.query<{ brand_id: string; id: string }>(
+      `SELECT brand_id::text AS brand_id, id::text AS id FROM public.products WHERE brand_id::text = ANY($1::text[])`,
+      [deletingBrandPkList]
+    )
+    collectByBrand(extBpRes.rows || [], prodIdsByBrandPk)
+
+    const offerColsSet = tableColsMap.get('offers')
+    const brandOfferCol = offerColsSet?.has('exception_brand_id')
+      ? 'exception_brand_id'
+      : !offerColsSet || offerColsSet.has('brand_id')
+        ? 'brand_id'
+        : null
+    if (brandOfferCol) {
+      const extBoRes = await params.client.query<{ brand_id: string; id: string }>(
+        `SELECT ${brandOfferCol}::text AS brand_id, id::text AS id FROM public.offers WHERE ${brandOfferCol}::text = ANY($1::text[])`,
+        [deletingBrandPkList]
+      )
+      collectByBrand(extBoRes.rows || [], offerIdsByBrandPk)
+    }
+    if ((tableColsMap.get('brand_aliases')?.size || 0) > 0) {
+      const extBaRes = await params.client.query<{ brand_id: string; id: string }>(
+        `SELECT brand_id::text AS brand_id, id::text AS id FROM public.brand_aliases WHERE brand_id::text = ANY($1::text[])`,
+        [deletingBrandPkList]
+      )
+      collectByBrand(extBaRes.rows || [], aliasIdsByBrandPk)
+    }
+  }
+
+  // Verify post-state integrity and external references for every mutated row using preloaded maps
+  for (const m of relevantMutations) {
+    const liveRow = liveRowsByKey.get(`${m.tableName}:${m.recordPk}`) || null
 
     if (m.mutationType === 'insert' || m.mutationType === 'update') {
-      if (curRes.rows.length === 0) {
+      if (!liveRow) {
         blockedReasons.push(
           `CONCURRENT_MODIFICATION: ${m.tableName}(${m.recordPk}) was externally deleted after publish ${params.target.publishOperationId}.`
         )
         continue
       }
-      const latestOpMutForRow = [...params.mutations]
-        .reverse()
-        .find((cand) => cand.tableName === m.tableName && cand.recordPk === m.recordPk)
-      if (latestOpMutForRow && latestOpMutForRow.id === m.id) {
-        const liveRow = curRes.rows[0]
+      if (latestMutIdByKey.get(`${m.tableName}:${m.recordPk}`) === m.id) {
         const liveCols = tableColsMap.get(m.tableName) || new Set<string>(Object.keys(liveRow))
 
         if (m.postState && typeof m.postState === 'object') {
-          let parentSourceRow: Record<string, any> | null = null
-          if (m.tableName === 'offers' && liveRow.source_id) {
-            const srcRes = await params.client.query<Record<string, any>>(
-              `SELECT * FROM public.offer_sources WHERE id = $1 LIMIT 1`,
-              [liveRow.source_id]
-            )
-            parentSourceRow = srcRes.rows[0] || null
-          }
-
-          let authorizedRepairs: Array<Record<string, any>> = []
-          if (hasRepairsLedger) {
-            const repRes = await params.client.query<Record<string, any>>(
-              `SELECT pre_state, post_state, repair_reason
-               FROM public.migration_applied_repairs
-               WHERE table_name = $1
-                 AND record_pk = $2
-                 AND reverted_at IS NULL
-               ORDER BY sequence_no ASC`,
-              [m.tableName, String(m.recordPk)]
-            )
-            authorizedRepairs = repRes.rows
-          }
+          const parentSourceRow =
+            m.tableName === 'offers' && liveRow.source_id
+              ? offerSourcesById.get(String(liveRow.source_id)) || null
+              : null
+          const authorizedRepairs = repairsByTableAndPk.get(`${m.tableName}:${m.recordPk}`) || []
 
           const sem = evaluateSemanticRowIntegrity({
             tableName: m.tableName,
@@ -1084,73 +1315,43 @@ async function checkUndoConflictsAndDependencies(params: {
     }
 
     if (m.tableName === 'offers' && m.mutationType === 'insert') {
-      await checkDependencyFailClosed(
-        'saved_offers',
-        'offer_id',
-        m.recordPk,
-        `EXTERNAL_DEPENDENCY: Offer ${m.recordPk} is saved/bookmarked by users in saved_offers.`
-      )
-      await checkDependencyFailClosed(
-        'shopping_list_items',
-        'offer_id',
-        m.recordPk,
-        `EXTERNAL_DEPENDENCY: Offer ${m.recordPk} is referenced by shopping_list_items.`
-      )
-      await checkDependencyFailClosed(
-        'issue_reports',
-        'offer_id',
-        m.recordPk,
-        `EXTERNAL_DEPENDENCY: Offer ${m.recordPk} has user issue reports in issue_reports.`
-      )
-
-      const subMutRes = await params.client.query<{ publish_operation_id: string }>(
-        `SELECT pjm.publish_operation_id
-         FROM public.publication_journal_mutations pjm
-         JOIN public.publication_operations po ON po.publish_operation_id = pjm.publish_operation_id
-         WHERE pjm.table_name = 'offers'
-           AND pjm.record_pk = $1
-           AND pjm.publish_operation_id <> $2
-           AND po.status = 'completed'
-           AND po.completed_at > $3::timestamptz
-         LIMIT 1`,
-        [m.recordPk, params.target.publishOperationId, params.target.completedAt || params.target.startedAt]
-      )
-      if (subMutRes.rows.length > 0) {
+      if (savedOfferDepSet.has(m.recordPk)) {
+        blockedReasons.push(`EXTERNAL_DEPENDENCY: Offer ${m.recordPk} is saved/bookmarked by users in saved_offers.`)
+      }
+      if (shoppingListDepSet.has(m.recordPk)) {
+        blockedReasons.push(`EXTERNAL_DEPENDENCY: Offer ${m.recordPk} is referenced by shopping_list_items.`)
+      }
+      if (issueReportDepSet.has(m.recordPk)) {
+        blockedReasons.push(`EXTERNAL_DEPENDENCY: Offer ${m.recordPk} has user issue reports in issue_reports.`)
+      }
+      const subOpId = subsequentOpByOfferPk.get(m.recordPk)
+      if (subOpId) {
         blockedReasons.push(
-          `SUBSEQUENT_OPERATION_DEPENDENCY: Offer ${m.recordPk} was subsequently modified by operation ${subMutRes.rows[0].publish_operation_id}.`
+          `SUBSEQUENT_OPERATION_DEPENDENCY: Offer ${m.recordPk} was subsequently modified by operation ${subOpId}.`
         )
       }
     }
 
     if (m.tableName === 'offer_sources' && m.mutationType === 'insert') {
-      const extSourceOffers = await params.client.query<{ id: string }>(
-        `SELECT id::text FROM public.offers WHERE source_id = $1`,
-        [m.recordPk]
-      )
-      const unownedSrcOffer = extSourceOffers.rows.find((r) => !revertingOfferIds.has(r.id))
-      if (unownedSrcOffer) {
-        warnings.push(`Shared parent offer_sources(${m.recordPk}) remains referenced by unaffected offer ${unownedSrcOffer.id} and will be preserved.`)
+      const extIds = offersBySourcePk.get(m.recordPk) || []
+      const unownedSrcOfferId = extIds.find((id) => !revertingOfferIds.has(id))
+      if (unownedSrcOfferId) {
+        warnings.push(`Shared parent offer_sources(${m.recordPk}) remains referenced by unaffected offer ${unownedSrcOfferId} and will be preserved.`)
       }
     }
 
     if (m.tableName === 'products' && m.mutationType === 'insert' && deletingProductIds.has(m.recordPk)) {
       const prodNum = Number(m.recordPk)
-      const offerHasProdIdCol = !tableColsMap.get('offers') || tableColsMap.get('offers')!.has('product_id')
       if (offerHasProdIdCol) {
-        const extOffers = await params.client.query<{ id: string }>(
-          `SELECT id::text FROM public.offers WHERE product_id = $1`,
-          [prodNum]
-        )
-        // An existing offer temporarily linked to `prodNum` by THIS same operation (later sequence_no)
-        // will be restored to its pre_state product_id before this product DELETE executes in reverse sequence order.
-        const unownedOffer = extOffers.rows.find((r) => {
-          if (revertingOfferIds.has(r.id)) return false
+        const extOfferIds = offersByProdPk.get(m.recordPk) || []
+        const unownedOfferId = extOfferIds.find((id) => {
+          if (revertingOfferIds.has(id)) return false
           const sameOpOfferUpdatesAfterInsert = params.mutations
             .filter(
               (om) =>
                 om.tableName === 'offers' &&
                 om.mutationType === 'update' &&
-                om.recordPk === r.id &&
+                om.recordPk === id &&
                 om.sequenceNo > m.sequenceNo
             )
             .sort((a, b) => a.sequenceNo - b.sequenceNo)
@@ -1159,78 +1360,41 @@ async function checkUndoConflictsAndDependencies(params: {
           const revertedProdId = earliestAfterInsert.preState?.product_id
           return revertedProdId != null && Number(revertedProdId) === prodNum
         })
-        if (unownedOffer) {
+        if (unownedOfferId) {
           blockedReasons.push(
-            `PRODUCT_REFERENCED_EXTERNALLY: Created product ${m.recordPk} is referenced by offer ${unownedOffer.id} outside this operation.`
+            `PRODUCT_REFERENCED_EXTERNALLY: Created product ${m.recordPk} is referenced by offer ${unownedOfferId} outside this operation.`
           )
         }
       }
 
-      const extAliases = await params.client.query<{ id: string }>(
-        `SELECT id::text FROM public.product_aliases WHERE product_id = $1`,
-        [prodNum]
-      )
-      const unownedAlias = extAliases.rows.find((r) => !revertingAliasIds.has(r.id))
-      if (unownedAlias) {
+      const unownedAliasId = (aliasesByProdPk.get(m.recordPk) || []).find((id) => !revertingAliasIds.has(id))
+      if (unownedAliasId) {
         blockedReasons.push(
-          `PRODUCT_ALIAS_REFERENCED_EXTERNALLY: Created product ${m.recordPk} has external alias ${unownedAlias.id}.`
+          `PRODUCT_ALIAS_REFERENCED_EXTERNALLY: Created product ${m.recordPk} has external alias ${unownedAliasId}.`
         )
       }
 
-
-
-      const extImages = await params.client.query<{ id: string }>(
-        `SELECT id::text FROM public.product_images WHERE product_id = $1`,
-        [prodNum]
-      )
-      const unownedImage = extImages.rows.find((r) => !revertingProductImageIds.has(r.id))
-      if (unownedImage) {
+      const unownedImageId = (imagesByProdPk.get(m.recordPk) || []).find((id) => !revertingProductImageIds.has(id))
+      if (unownedImageId) {
         blockedReasons.push(
-          `PRODUCT_IMAGE_DEPENDENCY: Created product ${m.recordPk} has external product_images record ${unownedImage.id}.`
+          `PRODUCT_IMAGE_DEPENDENCY: Created product ${m.recordPk} has external product_images record ${unownedImageId}.`
         )
       }
 
       if ((tableColsMap.get('offer_product_associations')?.size || 0) > 0) {
-        const extAssocs = await params.client.query<{ id: string }>(
-          `SELECT id::text AS id FROM public.offer_product_associations WHERE product_id = $1`,
-          [prodNum]
-        )
-        const unownedAssoc = extAssocs.rows.find((r) => !revertingOfferAssocIds.has(r.id))
-        if (unownedAssoc) {
+        const unownedAssocId = (assocsByProdPk.get(m.recordPk) || []).find((id) => !revertingOfferAssocIds.has(id))
+        if (unownedAssocId) {
           blockedReasons.push(
-            `PRODUCT_ASSOCIATION_DEPENDENCY: Created product ${m.recordPk} has external offer_product_associations record ${unownedAssoc.id}.`
+            `PRODUCT_ASSOCIATION_DEPENDENCY: Created product ${m.recordPk} has external offer_product_associations record ${unownedAssocId}.`
           )
         }
       }
     }
 
     if (m.tableName === 'brands' && m.mutationType === 'insert' && deletingBrandIds.has(m.recordPk)) {
-      const extBrandProducts = await params.client.query<{ id: string }>(
-        `SELECT id::text AS id FROM public.products WHERE brand_id = $1`,
-        [m.recordPk]
-      )
-      const unrelatedBrandProduct = extBrandProducts.rows.find((r) => !deletingProductIds.has(r.id))
-      const offerColsSet = tableColsMap.get('offers')
-      const brandOfferCol = offerColsSet?.has('exception_brand_id')
-        ? 'exception_brand_id'
-        : !offerColsSet || offerColsSet.has('brand_id')
-          ? 'brand_id'
-          : null
-      const extBrandOffers = brandOfferCol
-        ? await params.client.query<{ id: string }>(
-            `SELECT id::text AS id FROM public.offers WHERE ${brandOfferCol} = $1`,
-            [m.recordPk]
-          )
-        : { rows: [] as Array<{ id: string }> }
-      const unrelatedBrandOffer = extBrandOffers.rows.find((r) => !revertingOfferIds.has(r.id))
-      let unrelatedBrandAliasId: string | null = null
-      if ((tableColsMap.get('brand_aliases')?.size || 0) > 0) {
-        const extBrandAliases = await params.client.query<{ id: string }>(
-          `SELECT id::text AS id FROM public.brand_aliases WHERE brand_id = $1`,
-          [m.recordPk]
-        )
-        unrelatedBrandAliasId = extBrandAliases.rows.find((r) => !revertingBrandAliasIds.has(r.id))?.id ?? null
-      }
+      const unrelatedBrandProduct = (prodIdsByBrandPk.get(m.recordPk) || []).find((id) => !deletingProductIds.has(id))
+      const unrelatedBrandOffer = (offerIdsByBrandPk.get(m.recordPk) || []).find((id) => !revertingOfferIds.has(id))
+      const unrelatedBrandAliasId = (aliasIdsByBrandPk.get(m.recordPk) || []).find((id) => !revertingBrandAliasIds.has(id))
       if (unrelatedBrandProduct || unrelatedBrandOffer || unrelatedBrandAliasId) {
         warnings.push(
           `Shared brand(${m.recordPk}) remains referenced by unrelated catalog records and will be preserved.`
@@ -1759,12 +1923,115 @@ export async function undoLastPublish(params: {
       'brand_aliases'
     ])
     await params.client.query(`SET LOCAL wifran.historical_undo_restore = 'true'`)
-    const reverseMutations = [...details.mutations].sort((a, b) => b.sequenceNo - a.sequenceNo)
-    for (const mut of reverseMutations) {
-      await applyMutationReversal(params.client, mut, reversalColsMap)
-      if (!mut.reusedExisting) {
-        revertedCount++
+    const reverseMutations = [...details.mutations]
+      .filter((m) => !m.reusedExisting)
+      .sort((a, b) => b.sequenceNo - a.sequenceNo)
+    const batchableSimpleInsertTables = new Set([
+      'offer_display_images',
+      'offer_product_associations',
+      'offer_status_history',
+      'offer_revision_snapshots',
+      'offers',
+      'product_aliases',
+      'brand_aliases'
+    ])
+    const UNDO_DELETE_CHUNK = 200
+    let idx = 0
+    while (idx < reverseMutations.length) {
+      const mut = reverseMutations[idx]
+      if (mut.mutationType === 'insert' && batchableSimpleInsertTables.has(mut.tableName)) {
+        let end = idx + 1
+        while (
+          end < reverseMutations.length &&
+          reverseMutations[end].mutationType === 'insert' &&
+          reverseMutations[end].tableName === mut.tableName &&
+          end - idx < UNDO_DELETE_CHUNK
+        ) {
+          end++
+        }
+        if (end - idx > 1) {
+          const pks = reverseMutations.slice(idx, end).map((m) => m.recordPk)
+          await params.client.query(`DELETE FROM public.${mut.tableName} WHERE id::text = ANY($1::text[])`, [pks])
+          revertedCount += end - idx
+          idx = end
+          continue
+        }
+      } else if (mut.mutationType === 'insert' && mut.tableName === 'products') {
+        let end = idx + 1
+        while (
+          end < reverseMutations.length &&
+          reverseMutations[end].mutationType === 'insert' &&
+          reverseMutations[end].tableName === 'products' &&
+          end - idx < UNDO_DELETE_CHUNK
+        ) {
+          end++
+        }
+        if (end - idx > 1) {
+          const prodNums = reverseMutations.slice(idx, end).map((m) => Number(m.recordPk))
+          if (!reversalColsMap || reversalColsMap.get('products')?.has('approved_primary_image_id')) {
+            await params.client.query(`UPDATE public.products SET approved_primary_image_id = NULL WHERE id = ANY($1::bigint[])`, [prodNums])
+          }
+          await params.client.query(`DELETE FROM public.products WHERE id = ANY($1::bigint[])`, [prodNums])
+          revertedCount += end - idx
+          idx = end
+          continue
+        }
+      } else if (mut.mutationType === 'insert' && mut.tableName === 'brands') {
+        let end = idx + 1
+        while (
+          end < reverseMutations.length &&
+          reverseMutations[end].mutationType === 'insert' &&
+          reverseMutations[end].tableName === 'brands' &&
+          end - idx < UNDO_DELETE_CHUNK
+        ) {
+          end++
+        }
+        if (end - idx > 1) {
+          const brandPks = reverseMutations.slice(idx, end).map((m) => m.recordPk)
+          const referencedBrands = new Set<string>()
+          const refProdRes = await params.client.query<{ brand_id: string }>(
+            `SELECT DISTINCT brand_id::text AS brand_id FROM public.products WHERE brand_id::text = ANY($1::text[])`,
+            [brandPks]
+          )
+          for (const r of refProdRes.rows || []) referencedBrands.add(String(r.brand_id))
+          const offerColsSet = reversalColsMap?.get('offers')
+          const brandOfferCol = offerColsSet?.has('exception_brand_id')
+            ? 'exception_brand_id'
+            : !offerColsSet || offerColsSet.has('brand_id')
+              ? 'brand_id'
+              : null
+          if (brandOfferCol) {
+            const refOfferRes = await params.client.query<{ brand_id: string }>(
+              `SELECT DISTINCT ${brandOfferCol}::text AS brand_id FROM public.offers WHERE ${brandOfferCol}::text = ANY($1::text[])`,
+              [brandPks]
+            )
+            for (const r of refOfferRes.rows || []) referencedBrands.add(String(r.brand_id))
+          }
+          const brandAliasCols = reversalColsMap?.get('brand_aliases')
+          if (!brandAliasCols || brandAliasCols.size > 0) {
+            const regCheck = await params.client.query<{ reg: string | null }>(
+              `SELECT to_regclass('public.brand_aliases')::text AS reg`
+            )
+            if (regCheck.rows[0]?.reg) {
+              const refAliasRes = await params.client.query<{ brand_id: string }>(
+                `SELECT DISTINCT brand_id::text AS brand_id FROM public.brand_aliases WHERE brand_id::text = ANY($1::text[])`,
+                [brandPks]
+              )
+              for (const r of refAliasRes.rows || []) referencedBrands.add(String(r.brand_id))
+            }
+          }
+          const unrefBrands = brandPks.filter((b) => !referencedBrands.has(b))
+          if (unrefBrands.length > 0) {
+            await params.client.query(`DELETE FROM public.brands WHERE id::text = ANY($1::text[])`, [unrefBrands])
+          }
+          revertedCount += end - idx
+          idx = end
+          continue
+        }
       }
+      await applyMutationReversal(params.client, mut, reversalColsMap)
+      revertedCount++
+      idx++
     }
     await params.client.query(`SET LOCAL wifran.historical_undo_restore = 'false'`)
 

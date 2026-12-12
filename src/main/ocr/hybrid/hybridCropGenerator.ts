@@ -455,6 +455,7 @@ export async function generateOfferAndProductCrops(input: {
   decomposedChildrenCount?: number;
   hasSeparateChildProductBox?: boolean;
   dryRunGeometryOnly?: boolean;
+  generateProductOnlyCrop?: boolean;
 }): Promise<OfferAndProductCropResult> {
   const offerSquareCrop = await generateHybridRegionCrop({
     cropId: 'offer_card_crop',
@@ -468,7 +469,9 @@ export async function generateOfferAndProductCrops(input: {
     dryRunGeometryOnly: input.dryRunGeometryOnly
   });
 
-  const rawProductBox = input.components?.product_graphic_box ?? null;
+  // FO-07: Product-only crop generation is disabled by default during active extraction.
+  const shouldGenerateProductOnly = input.generateProductOnlyCrop === true;
+  const rawProductBox = shouldGenerateProductOnly ? (input.components?.product_graphic_box ?? null) : null;
   const productBox = rawProductBox
     ? excludePromotionalBadgesFromProductBox(rawProductBox, input.components?.promo_price_box)
     : null;
